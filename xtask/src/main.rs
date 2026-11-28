@@ -4,7 +4,8 @@
 //! `ml-models` exports and installs the local-ML models (see `ml_models.rs`); `ml-publish` packs
 //! them for the models release (see `ml_publish.rs`); `browser-thumbs
 //! [id…]` renders the plugin browser's built-in card pictures (see `browser_thumbs.rs`);
-//! `kit-package <folder>` packs a recorded Juke kit for the kits release (see `kit_package.rs`).
+//! `kit-package <folder>` packs a recorded Juke kit for the kits release (see `kit_package.rs`);
+//! `pocket [--out DIR]` builds the pocket web app's static site (see `pocket.rs`).
 
 mod asio;
 mod band_refs;
@@ -15,6 +16,7 @@ mod ico;
 mod kit_package;
 mod ml_models;
 mod ml_publish;
+mod pocket;
 mod version;
 
 use std::path::{Path, PathBuf};
@@ -67,7 +69,7 @@ const LAYERS: &[(&str, u8)] = &[
 /// Standalone format crates: no workspace dependencies at all (publishable on their own).
 const STANDALONE: &[&str] = &["time", "audio-io", "midi", "video", "dsp", "aaf", "ptx"];
 const UI_CRATES: &[&str] = &["craft-ui", "egui", "eframe", "winit", "egui_kittest", "rfd", "egui-wgpu", "egui_glow"];
-const EXEMPT: &[&str] = &["soundcraft", "soundcraft-cli", "soundcraft-scan", "soundcraft-recorder", "xtask"];
+const EXEMPT: &[&str] = &["soundcraft", "soundcraft-cli", "soundcraft-scan", "soundcraft-recorder", "soundcraft-pocket", "xtask"];
 
 fn layers() -> Result<(), String> {
     let out =
@@ -202,8 +204,9 @@ fn main() -> ExitCode {
         Some("ml-models") => ml_models::run(&root(), args.get(1..).unwrap_or(&[])),
         Some("ml-publish") => ml_publish::run(&root(), args.get(1..).unwrap_or(&[])),
         Some("kit-package") => kit_package::run(&root(), args.get(1..).unwrap_or(&[])),
+        Some("pocket") => pocket::run(&root(), args.get(1..).unwrap_or(&[])),
         _ => {
-            Err("usage: cargo xtask <ci|layers|assets|parity|build-asio|version|fidelity-inputs|fidelity-refs <engine>|band-refs [--library <dir>] [name…]|browser-thumbs [id…]|fs-tables <engine>|ml-models [--scripts DIR] [--venv DIR] [--models DIR] [--force] [ids…] | ml-models --copy-from DIR [--models DIR] | ml-publish [--models DIR] [--out DIR] [--base-url URL] [ids…] | kit-package <folder> [--id ID] [--out DIR] [--base-url URL]>"
+            Err("usage: cargo xtask <ci|layers|assets|parity|build-asio|version|fidelity-inputs|fidelity-refs <engine>|band-refs [--library <dir>] [name…]|browser-thumbs [id…]|fs-tables <engine>|ml-models [--scripts DIR] [--venv DIR] [--models DIR] [--force] [ids…] | ml-models --copy-from DIR [--models DIR] | ml-publish [--models DIR] [--out DIR] [--base-url URL] [ids…] | kit-package <folder> [--id ID] [--out DIR] [--base-url URL] | pocket [--out DIR] [--wasm-opt]>"
                 .into())
         }
     };

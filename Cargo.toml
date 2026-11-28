@@ -103,3 +103,11 @@ opt-level = 3
 lto = "thin"
 codegen-units = 16
 debug = 0
+
+# The pocket web app's WebAssembly module (`cargo xtask pocket`): one code unit, whole-program
+# optimisation, and a panic stops the module instead of unwinding (wasm has no unwinding anyway).
+[profile.pocket]
+inherits = "release"
+lto = true
+codegen-units = 1
+panic = "abort"

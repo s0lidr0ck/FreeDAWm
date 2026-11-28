@@ -1,0 +1,29 @@
+[package]
+name = "soundcraft-pocket"
+description = "FreeDAWm Pocket: a small phone web app that plays the built-in synths in the browser's audio thread (a device test: delay and processor load on a phone)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+# A WebAssembly module for the page (`cargo xtask pocket` builds the site); on the desktop it is
+# an ordinary library so its logic is tested natively. Only the wasm build has exports.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soundcraft-dsp.workspace = true
+
+# The wasm exports (`src/ffi.rs`, compiled for wasm32 only) need `#[unsafe(no_mangle)]`, so this
+# crate opts out of the workspace `unsafe_code = "forbid"` for itself only: unsafe is denied
+# everywhere and allowed solely on that module. The rest mirrors `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
