@@ -1,0 +1,128 @@
+# FreeDAWm Pocket (phone test app)
+
+Pocket is a small, separate web app for a phone browser (target: Chrome on Android, portrait and
+landscape). It is **not** the desktop DAW in a browser: that build stays removed. It plays the
+built-in synths **Burley**, **Cicada** and **Steeple** with their factory presets from an
+on-screen keyboard, and shows what the phone does with them. Its job in this first step is to
+answer two questions before any more is built: how long the delay is between touching a key and
+hearing it, and whether the phone's processor keeps up with the synths.
+
+What it has:
+
+- a **Tap to start** screen (browsers only allow sound after a touch);
+- the synth running in the browser's real-time audio thread (an AudioWorklet), the same synth
+  code and factory presets as the desktop, followed by a safety limiter (ceiling −1 dBFS, no
+  added delay) so big chords cannot go past full scale;
+- a synth switcher (Burley, Cicada, Steeple) and preset ‹ › buttons with the preset's name;
+- a multi-touch keyboard filling the lower part of the screen: chords, sliding a finger from key
+  to key, Oct − / Oct + buttons; one octave in portrait, two in landscape (more on a tablet);
+- the readout (below), a **Reset counts** button, the screen kept awake while it is open
+  (Screen Wake Lock, where the browser has it), and the version and commit under the title.
+
+No synth editing yet, no recording, no saving.
+
+## Building
+
+One command, from the repository root (needs the Rust target once:
+`rustup target add wasm32-unknown-unknown`):
+
+```
+cargo xtask pocket
+```
+
+It builds the WebAssembly module (`apps/pocket`, `pocket` profile) and writes a static site to
+`dist/pocket/`:
+
+```
+dist/pocket/vercel.json          the host's settings (cache rules), Vercel reads it
+dist/pocket/public/index.html    the page
+dist/pocket/public/pocket-<hash>.js, worklet-<hash>.js, pocket-<hash>.wasm
+```
+
+`--out DIR` writes somewhere else; `--wasm-opt` also shrinks the module with binaryen's
+`wasm-opt -Oz` if it is installed (optional, untried here). The files have their content's hash in
+their names, so they can be cached for a year and a new build is always fetched fresh.
+
+To try it on a computer, serve `dist/pocket/public` with any static web server and open it in
+Chrome (for example `python3 -m http.server -d dist/pocket/public 8000`, then
+http://localhost:8000). A phone needs **https** (or localhost) for the audio thread, which is what
+the Vercel preview gives.
+
+There is no JavaScript framework or package: the page (`apps/pocket/web/`) is plain HTML, CSS and
+JavaScript, and the module has no glue library either (plain number exports, `src/ffi.rs`). No
+cross-origin isolation headers are needed (nothing uses shared memory).
+
+### Tests
+
+- `cargo test -p soundcraft-pocket`: the keyboard layout and touch-to-note mapping, the octave
+  limits, two fingers on one key, the limiter, preset stepping, and each synth playing a note and
+  an 8-note chord under full scale.
+- `node apps/pocket/tests/browser.mjs [dist/pocket/public] [--shots DIR]` (after
+  `cargo xtask pocket`; needs Node 22 and Chrome or Chromium, no packages): opens the site in
+  headless Chrome emulating a phone with touch, taps start, plays a three-finger chord and a slide
+  on each synth in portrait and landscape, steps presets and octaves, and checks that sound reached
+  the output, the keys let go, and nothing was logged as an error.
+
+## Putting it on a phone (GitHub Actions and Vercel)
+
+The workflow **Actions › Pocket › Run workflow** (`.github/workflows/pocket.yml`) builds the site,
+runs both tests, and uploads the site as the artifact `pocket-site`. If the repository has the
+three secrets below, it also deploys it to Vercel as a **preview** and writes the link in the run's
+summary. Without them it skips that step and still succeeds. It only runs when started by hand.
+
+One-time set-up on Vercel and GitHub:
+
+1. On vercel.com, create a project (Add New › Project). Do not connect it to the GitHub
+   repository (GitHub Actions does the building); if the wizard insists on a repository, choose
+   "Other" as the framework and leave the build settings empty. The site's `vercel.json` sets
+   the framework to "Other" and the output folder to `public`.
+2. Make a token: Account Settings › Tokens › Create (scope: the team that owns the project).
+3. Find the IDs: the project's Settings › General shows the **Project ID**; the team's Settings ›
+   General shows the **Team ID** (for a personal account, the account's ID under Account
+   Settings). Alternatively run `vercel link` in any folder and read `.vercel/project.json`
+   (`orgId`, `projectId`).
+4. On GitHub: the repository's Settings › Secrets and variables › Actions › New repository secret,
+   three times: `VERCEL_TOKEN`, `VERCEL_ORG_ID` (the team or account ID), `VERCEL_PROJECT_ID`.
+5. Run the workflow (Actions › Pocket › Run workflow, pick the branch). The preview link is in the
+   run's summary.
+6. Vercel protects preview links by default (Deployment Protection, "Vercel Authentication"): the
+   phone then has to be signed in to Vercel to open it. Either sign in on the phone, or turn the
+   protection off for previews in the project's Settings › Deployment Protection.
+
+The deploy commands (`vercel pull --yes --environment=preview`, `vercel build`,
+`vercel deploy --prebuilt`) follow Vercel's guide for GitHub Actions; they have not been run from
+here (no Vercel account was used), so the first run is the real test of that step.
+
+## Reading the readout
+
+| Field | What it means | Good / bad |
+|---|---|---|
+| **Delay** | What the browser reports between the audio thread and the speaker: `base` (the browser's own buffering) + `out` (the phone's output path), in milliseconds. "measured" is Chrome's own running average of the delay of the sound actually played, where it reports it. The real touch-to-sound delay is this **plus** the touch screen's own delay (often 10–30 ms on Android) and about one block. | Under ~20 ms feels like an instrument; 20–40 ms is playable for sketching; over ~50 ms feels late. |
+| **Load avg / peak** | How much of each audio block's time the synth takes to render, in the audio thread: the average of the last second and the worst 0.1 s since **Reset counts**. The audio thread only has a millisecond clock, so light loads can read low (even 0 %); heavier loads read truer. **8-note test** is the same synth and preset rendering an 8-note chord on the page's thread, timed with a fine clock, right after each switch: a steady estimate of what a full chord costs. **late blocks**: blocks that certainly took longer than their time. | Under 50 % is comfortable; over ~70 % (or any late blocks) the phone is close to its limit and dropouts will follow. Turns yellow at 40/60 %, red at 70/90 %. |
+| **Dropouts** | Chrome's count of moments the sound card got nothing in time (underruns) since Reset counts, and how many ms of silence it filled in. If the browser does not report them, the late blocks are shown instead with a "?". | Should stay 0 while playing. A dropout when switching presets is expected (the new preset is made in the audio thread). |
+| **Rate / buffer** | The sample rate (Android phones: usually 48 kHz) and the block size the synth renders in (128 frames, about 2.7 ms at 48 kHz); `device ≈` is the browser's buffer worked out from `base` (in frames). | — |
+| **Out / limiter** | The loudest output in the last quarter second (dBFS), and how far the limiter turned it down (now, and the most since Reset counts). | The limiter working now and then on big chords is normal. |
+| **Audio** | `running`, or `suspended` / `interrupted` (the phone paused the sound; tap to resume), or `stalled` (the audio thread stopped answering). Also whether the screen is kept on and how long the last preset switch took in the audio thread. | — |
+
+For a go/no-go: play the heaviest presets you care about (Cicada and Steeple, chords of 6–8
+notes) for a minute, then read Load peak, late blocks and Dropouts; and judge the delay by playing
+quick repeated notes.
+
+## Known limits
+
+- **Background stops the sound.** When the page goes to the background, the screen locks or
+  another app takes the audio, Chrome pauses it; every held note is released. Coming back usually
+  resumes; if not, "Tap to resume" appears.
+- **Bluetooth headphones and speakers add their own delay** (often 100–250 ms), whatever the app
+  does, and Chrome's reported delay may not include all of it. Use the phone's speaker, wired or
+  USB headphones for the test.
+- The reported delay comes from the browser and phone; some phones report 0 or a rough figure for
+  `out`. Trust your ears and the "measured" figure where shown.
+- Switching synth or preset makes the new one in the audio thread; it can click or drop out
+  briefly (the Audio field shows how long it took).
+- Velocity is fixed (100); no sustain pedal; a finger sliding to another key restarts the note
+  there (legato on mono presets).
+- The first visit downloads about 5.5 MB (the module holds all of FreeDAWm's built-in DSP; Vercel
+  sends it compressed, about 2.5 MB). After that the browser keeps it.
+- Tested here only in headless desktop Chrome with phone emulation (no real phone, no real sound
+  card): the numbers on a phone are the point of the test.

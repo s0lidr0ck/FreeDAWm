@@ -1,0 +1,89 @@
+# FreeDAWm Pocket, the phone test web app (apps/pocket, docs/pocket.md). Run by hand only:
+#
+#   Actions › Pocket › Run workflow   builds the static site, tests it (unit tests, then a
+#                                     headless-Chrome check with phone emulation and touch),
+#                                     uploads it as the artifact `pocket-site`, and, when the
+#                                     repository has the secrets VERCEL_TOKEN, VERCEL_ORG_ID and
+#                                     VERCEL_PROJECT_ID, deploys it to Vercel as a *preview* and
+#                                     writes the link in the run's summary.
+#
+# Without those secrets the deploy step says so and the run still succeeds. Nothing is deployed
+# to production. Vercel only serves the files: they are built here (Vercel's build machines have
+# no Rust), then sent with the Vercel CLI's prebuilt flow (vercel pull, vercel build, vercel
+# deploy --prebuilt), as Vercel's guide for GitHub Actions describes.
+name: Pocket
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pocket-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_TOOLCHAIN: "1.97.1"
+  # The Vercel CLI from npm, pinned (a release at least two weeks old when this was written).
+  VERCEL_CLI_VERSION: "65.15.0"
+
+jobs:
+  site:
+    name: Build, test and (with secrets) preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit tests (keyboard layout, limiter, presets, the synths)
+        run: cargo test --locked -p soundcraft-pocket
+
+      - name: Build the site
+        run: cargo xtask pocket --out dist/pocket
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Browser check (headless Chrome, phone emulation, touch)
+        run: node apps/pocket/tests/browser.mjs dist/pocket/public --shots dist/pocket-shots
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pocket-site
+          path: dist/pocket
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pocket-screenshots
+          path: dist/pocket-shots
+          if-no-files-found: ignore
+
+      - name: Deploy a preview to Vercel (only with the secrets)
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -z "$VERCEL_TOKEN" ] || [ -z "$VERCEL_ORG_ID" ] || [ -z "$VERCEL_PROJECT_ID" ]; then
+            echo "No Vercel secrets (VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID): not deployed. The site is in the pocket-site artifact." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          npm install --global "vercel@$VERCEL_CLI_VERSION"
+          cd dist/pocket
+          vercel pull --yes --environment=preview --token="$VERCEL_TOKEN"
+          vercel build --token="$VERCEL_TOKEN"
+          url="$(vercel deploy --prebuilt --token="$VERCEL_TOKEN")"
+          echo "Pocket preview: $url" | tee -a "$GITHUB_STEP_SUMMARY"
