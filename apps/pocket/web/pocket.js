@@ -15,6 +15,11 @@
     preset: 0,
     shift: 0,
     mode: 0, // 0 honeycomb, 1 piano
+    scope: -1, // the browser's list: -1 all, -2 favourites, else a group
+    query: '',
+    entries: 0,
+    groups: [],
+    controls: 0,
     synths: [],
     ctx: null,
     node: null,
@@ -80,7 +85,9 @@
       const b = document.createElement('button');
       b.textContent = name;
       b.setAttribute('aria-pressed', String(i === st.synth));
-      b.addEventListener('click', () => choose(i, 0));
+      b.addEventListener('click', () => {
+        if (i !== st.synth) choose(i, lastPreset(i));
+      });
       box.append(b);
     });
   }
@@ -93,13 +100,301 @@
   }
 
   function choose(synth, preset) {
+    const newSynth = synth !== st.synth;
     st.synth = synth;
     st.preset = preset;
+    rememberPreset(synth, preset);
     showPreset();
     letGoOfKeys();
     if (st.node) st.node.port.postMessage({ load: [synth, preset] });
     benchSoon();
+    if (newSynth) openBrowseData();
+    // Loading a preset starts its quick edit afresh (the sliders show the preset again).
+    st.controls = x.edit_open(synth, preset);
+    if (isOpen('editor')) buildEditor();
+    if (isOpen('browser')) (newSynth ? buildBrowser() : markCurrent());
   }
+
+  // --- each synth's last preset, the favourites -----------------------------------------------------
+
+  function lastPreset(synth) {
+    let all = {};
+    try {
+      all = JSON.parse(store.get('last') || '{}') || {};
+    } catch (_) {
+      all = {};
+    }
+    const i = all[st.synths[synth]];
+    return Number.isInteger(i) && i >= 0 && i < x.preset_count(synth) ? i : 0;
+  }
+  function rememberPreset(synth, preset) {
+    let all = {};
+    try {
+      all = JSON.parse(store.get('last') || '{}') || {};
+    } catch (_) {
+      all = {};
+    }
+    all[st.synths[synth]] = preset;
+    store.set('last', JSON.stringify(all));
+  }
+  // Favourites are kept by preset name, per synth (names stay put when presets are added).
+  function favNames(synth) {
+    try {
+      const v = JSON.parse(store.get('fav.' + st.synths[synth]) || '[]');
+      return Array.isArray(v) ? v : [];
+    } catch (_) {
+      return [];
+    }
+  }
+  function isFav(i) {
+    return favNames(st.synth).includes(entryText(i, 0));
+  }
+  function toggleFav(i) {
+    const name = entryText(i, 0);
+    const list = favNames(st.synth);
+    const at = list.indexOf(name);
+    if (at >= 0) list.splice(at, 1);
+    else list.push(name);
+    store.set('fav.' + st.synths[st.synth], JSON.stringify(list));
+  }
+
+  // --- the preset browser ---------------------------------------------------------------------------
+
+  const entryText = (i, field) => text(x.entry_text(i, field));
+  const encoder = new TextEncoder();
+  function putInput(str) {
+    const bytes = encoder.encode(str.slice(0, 200));
+    const ptr = x.input_buf(bytes.length);
+    if (ptr) new Uint8Array(x.memory.buffer, ptr, bytes.length).set(bytes);
+  }
+  function openBrowseData() {
+    st.entries = x.browse_open(st.synth);
+    st.groups = Array.from({ length: x.group_count() }, (_, g) => text(x.group_name(g)));
+    if (st.scope >= st.groups.length) st.scope = -1;
+  }
+  // The presets the list (and the arrows) go through: the scope and the search, with favourites.
+  function filtered() {
+    const n = st.entries;
+    const names = favNames(st.synth);
+    const ptr = x.fav_buf(n);
+    if (ptr) {
+      const flags = new Uint8Array(x.memory.buffer, ptr, n);
+      for (let i = 0; i < n; i++) flags[i] = names.includes(entryText(i, 0)) ? 1 : 0;
+    }
+    putInput(st.query);
+    const count = x.browse_filter(st.scope);
+    return Array.from(new Uint32Array(x.memory.buffer, x.list_ptr(), count));
+  }
+  function stepPreset(delta) {
+    filtered();
+    const to = x.list_step(st.preset, delta);
+    choose(st.synth, to >= 0 ? to : x.preset_step(st.synth, st.preset, delta));
+  }
+
+  function isOpen(pane) {
+    return !$('sheet').hidden && !$(pane).hidden;
+  }
+  function openSheet(pane) {
+    $('sheet').hidden = false;
+    $('browser').hidden = pane !== 'browser';
+    $('editor').hidden = pane !== 'editor';
+    $('edit').setAttribute('aria-pressed', String(pane === 'editor'));
+    if (pane === 'browser') buildBrowser(true);
+    else buildEditor();
+  }
+  function closeSheet() {
+    $('sheet').hidden = true;
+    $('edit').setAttribute('aria-pressed', 'false');
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  }
+
+  function chip(label, scope) {
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.textContent = label;
+    b.setAttribute('aria-pressed', String(st.scope === scope));
+    b.addEventListener('click', () => {
+      st.scope = scope;
+      buildBrowser();
+    });
+    return b;
+  }
+
+  function buildBrowser(scrollToCurrent) {
+    $('bsynth').textContent = st.synths[st.synth];
+    const chips = $('bgroups');
+    chips.textContent = '';
+    chips.append(chip('All', -1), chip('\u2605 Favourites', -2));
+    st.groups.forEach((g, i) => chips.append(chip(g, i)));
+    const list = $('blist');
+    list.textContent = '';
+    const shown = filtered();
+    let lastHead = null;
+    for (const i of shown) {
+      // A heading wherever the group or tier changes, as in the desktop's preset menu.
+      const head = (st.scope === -1 || st.scope === -2 || st.query ? entryText(i, 1) + ' \u00b7 ' : '') + (entryText(i, 2) || '');
+      if (head && head !== lastHead) {
+        const h = document.createElement('div');
+        h.className = 'bhead';
+        h.textContent = head;
+        list.append(h);
+      }
+      lastHead = head;
+      const row = document.createElement('div');
+      row.className = 'brow';
+      row.dataset.i = String(i);
+      const star = document.createElement('button');
+      star.className = 'star';
+      star.setAttribute('aria-label', 'Favourite');
+      const fav = isFav(i);
+      star.setAttribute('aria-pressed', String(fav));
+      star.textContent = fav ? '\u2605' : '\u2606';
+      star.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleFav(i);
+        const on = isFav(i);
+        star.setAttribute('aria-pressed', String(on));
+        star.textContent = on ? '\u2605' : '\u2606';
+        if (st.scope === -2) buildBrowser();
+      });
+      const body = document.createElement('div');
+      body.className = 'bbody';
+      const name = document.createElement('div');
+      name.className = 'bname';
+      name.textContent = entryText(i, 0);
+      const desc = document.createElement('div');
+      desc.className = 'bdesc';
+      desc.textContent = entryText(i, 3);
+      body.append(name, desc);
+      row.append(star, body);
+      row.addEventListener('click', () => choose(st.synth, i));
+      list.append(row);
+    }
+    if (!shown.length) {
+      const none = document.createElement('div');
+      none.className = 'bnone';
+      none.textContent = st.scope === -2 && !st.query ? 'No favourites yet: tap a star to add one.' : 'Nothing matches.';
+      list.append(none);
+    }
+    markCurrent(scrollToCurrent);
+  }
+  function markCurrent(scroll) {
+    for (const r of $('blist').querySelectorAll('.brow')) {
+      const on = Number(r.dataset.i) === st.preset;
+      r.classList.toggle('current', on);
+      if (on && scroll) r.scrollIntoView({ block: 'center' });
+    }
+  }
+
+  $('pname').addEventListener('click', () => openSheet('browser'));
+  $('bclose').addEventListener('click', closeSheet);
+  $('bsearch').addEventListener('input', (e) => {
+    st.query = e.target.value;
+    buildBrowser();
+  });
+
+  // --- quick edit ------------------------------------------------------------------------------------
+
+  function sendChanges(n) {
+    if (!n) return;
+    const c = new Float32Array(x.memory.buffer, x.changes_ptr(), n * 2).slice();
+    for (let k = 0; k < n; k++) {
+      if (st.node) st.node.port.postMessage({ param: [st.synth, c[k * 2], c[k * 2 + 1]] });
+    }
+  }
+
+  function buildEditor() {
+    $('etitle').textContent = `${st.synths[st.synth]} \u00b7 ${text(x.preset_name(st.synth, st.preset))}`;
+    const list = $('elist');
+    list.textContent = '';
+    const count = st.controls;
+    for (let c = 0; c < count; c++) list.append(slider(c));
+    if (!count) {
+      const none = document.createElement('div');
+      none.className = 'bnone';
+      none.textContent = 'Nothing to edit here.';
+      list.append(none);
+    }
+  }
+
+  // A thumb-sized horizontal slider: the finger's place on the track is the value; the value shows
+  // above the finger while dragging; a double tap puts the preset's value back.
+  function slider(c) {
+    const row = document.createElement('div');
+    row.className = 'srow' + (text(x.control_text(c, 3)) === 'macro' ? ' macro' : '');
+    row.dataset.key = text(x.control_text(c, 2));
+    const top = document.createElement('div');
+    top.className = 'stop';
+    const label = document.createElement('span');
+    label.className = 'slabel';
+    label.textContent = text(x.control_text(c, 0));
+    const val = document.createElement('span');
+    val.className = 'sval';
+    top.append(label, val);
+    const track = document.createElement('div');
+    track.className = 'strack';
+    const fill = document.createElement('div');
+    fill.className = 'sfill';
+    const thumb = document.createElement('div');
+    thumb.className = 'sthumb';
+    const bubble = document.createElement('div');
+    bubble.className = 'sbubble';
+    track.append(fill, thumb, bubble);
+    row.append(top, track);
+    const show = () => {
+      const pos = x.control_pos(c);
+      const t = text(x.control_text(c, 1));
+      val.textContent = t;
+      bubble.textContent = t;
+      fill.style.width = pos * 100 + '%';
+      thumb.style.left = pos * 100 + '%';
+      bubble.style.left = pos * 100 + '%';
+    };
+    const at = (e) => {
+      const r = track.getBoundingClientRect();
+      return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    };
+    let lastUp = 0;
+    let lastX = 0;
+    let dragging = false;
+    track.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      if (performance.now() - lastUp < 350 && Math.abs(e.clientX - lastX) < 30) {
+        sendChanges(x.control_reset(c));
+        lastUp = 0;
+        show();
+        return;
+      }
+      dragging = true;
+      try {
+        track.setPointerCapture(e.pointerId);
+      } catch (_) {
+        /* not every pointer can be captured */
+      }
+      row.classList.add('dragging');
+      sendChanges(x.control_set(c, at(e)));
+      show();
+    });
+    track.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      sendChanges(x.control_set(c, at(e)));
+      show();
+    });
+    const end = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      row.classList.remove('dragging');
+      lastUp = performance.now();
+      lastX = e.clientX;
+    };
+    track.addEventListener('pointerup', end);
+    track.addEventListener('pointercancel', end);
+    show();
+    return row;
+  }
+
+  $('edit').addEventListener('click', () => (isOpen('editor') ? closeSheet() : openSheet('editor')));
+  $('eclose').addEventListener('click', closeSheet);
 
   // The load test: the same synth and preset rendering an 8-note chord here on the page, timed
   // with the page's fine clock (the audio thread only has whole milliseconds). It runs on the
@@ -144,8 +439,9 @@
     slice();
   }
 
-  $('prev').addEventListener('click', () => choose(st.synth, x.preset_step(st.synth, st.preset, -1)));
-  $('next').addEventListener('click', () => choose(st.synth, x.preset_step(st.synth, st.preset, 1)));
+  // The arrows step within the browser's current group, favourites or search.
+  $('prev').addEventListener('click', () => stepPreset(-1));
+  $('next').addEventListener('click', () => stepPreset(1));
 
   // --- keyboard ---------------------------------------------------------------------------------
 
@@ -535,6 +831,9 @@
     mod = await WebAssembly.compile(await resp.arrayBuffer());
     x = new WebAssembly.Instance(mod, {}).exports;
     st.synths = Array.from({ length: x.synth_count() }, (_, i) => text(x.synth_name(i)));
+    st.preset = lastPreset(st.synth);
+    openBrowseData();
+    st.controls = x.edit_open(st.synth, st.preset);
     buildSynths();
     showPreset();
     layoutKeys();
@@ -557,6 +856,15 @@
       bench: st.bench,
       mode: st.mode === 0 ? 'honeycomb' : 'piano',
       fullscreen: !!fsEl(),
+      browserOpen: isOpen('browser'),
+      editorOpen: isOpen('editor'),
+      scope: st.scope,
+      list: x ? filtered() : [],
+      favourites: x ? favNames(st.synth) : [],
+      controls: x
+        ? Array.from({ length: st.controls }, (_, c) => ({ key: text(x.control_text(c, 2)), label: text(x.control_text(c, 0)), value: text(x.control_text(c, 1)), pos: x.control_pos(c) }))
+        : [],
+
       shift: st.shift,
       readoutOpen: st.readoutOpen,
       drops: dropCounts(),
@@ -564,6 +872,11 @@
       errors: st.errors.slice(),
       sampleRate: st.ctx ? st.ctx.sampleRate : 0,
     }),
+    // The quick edit as a desktop-format preset (for the check; saving comes later).
+    editJson: (name) => {
+      putInput(name);
+      return text(x.edit_json());
+    },
     resetHeard: () => {
       st.heard = 0;
     },

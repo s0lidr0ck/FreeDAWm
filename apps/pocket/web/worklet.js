@@ -67,7 +67,8 @@ class PocketProcessor extends AudioWorkletProcessor {
       // Fade the old sound out over a few blocks, then switch (in process()).
       this.pending = m.load;
       this.fade = FADE;
-    } else if (m.panic) this.x.all_off();
+    } else if (m.param) this.x.set_param(m.param[0], m.param[1], m.param[2]);
+    else if (m.panic) this.x.all_off();
     else if (m.reset) this.reset();
   }
 

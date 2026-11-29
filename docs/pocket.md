@@ -13,7 +13,9 @@ What it has:
 - the synth running in the browser's real-time audio thread (an AudioWorklet), the same synth
   code and factory presets as the desktop, followed by a safety limiter (ceiling −1 dBFS, no
   added delay) so big chords cannot go past full scale;
-- a synth switcher (Burley, Cicada, Steeple) and preset ‹ › buttons with the preset's name;
+- a synth switcher (Burley, Cicada, Steeple; each keeps its own last preset) and preset ‹ ›
+  buttons with the preset's name; tapping the name opens the **preset browser**, and **Edit**
+  opens the **quick-edit** sliders (both below);
 - a multi-touch keyboard filling the lower part of the screen, the **honeycomb** by default (below),
   or the earlier piano strip with **Keys: Honeycomb | Piano** (the choice is remembered): chords,
   sliding a finger from key to key, Oct − / Oct + buttons;
@@ -59,7 +61,52 @@ mostly give unwanted notes.
 The geometry is in `apps/pocket/src/honey.rs`, plain Rust with its tests; the page only draws the
 hexagons it is given.
 
-No synth editing yet, no recording, no saving.
+No full synth editors, no recording, no saving yet.
+
+### The preset browser
+
+Tap the preset's name. A sheet opens over the top of the screen (down the left side in
+landscape); the keys below it (to its right in landscape) stay playable, so you can audition
+while you browse.
+
+- The groups are the desktop's: each preset's own group (Basics, Patched, Bass, Lead, Pad, Keys,
+  …, in the order they first appear in the factory list; "Other" for a preset without one), and
+  within a group the presets in their own order, with a heading where the tier changes (Simple,
+  Expected, Special, Wild), as in the desktop's preset menu. **All** lists everything, with the
+  group in the headings; **★ Favourites** lists the starred ones.
+- Each row has the preset's name and its description; tap a row to load it (the browser stays
+  open; the loaded preset is highlighted). The star marks a favourite; favourites are kept in this
+  browser on this phone (by name, per synth).
+- The search box narrows the list to presets whose name, group, tier or description contain
+  every word typed (any case).
+- The ‹ › arrows step within what the browser last showed: the group, the favourites or the
+  search, going round at the ends.
+- **Done** closes it.
+
+### Quick edit
+
+**Edit** opens a panel of large sliders over the top of the screen (left side in landscape;
+the keys stay where they are and keep their size). Drag anywhere on a slider's track; the value
+shows above your finger while you drag and is heard at once; a double tap puts the preset's
+value back. Loading another preset puts every slider back to that preset.
+
+The sliders:
+
+- the preset's **macros**: the ones the preset uses, with the preset's names for them (for
+  example Tone and Thump), working as the desktop's macro knobs (each moves what the preset
+  assigned to it). About half the factory presets use none, so the panel then starts with the
+  synth's own controls;
+- **Burley**: Cutoff, Resonance, Filter Env (how far its envelope opens the filter), Attack,
+  Release, Level;
+- **Cicada**: Position (where in the wavetable it plays: its signature), Warp Amount, Cutoff,
+  Resonance, Attack, Release, Level;
+- **Steeple** (FM: no filter, and every operator has its own envelope): Brightness (the levels of
+  the operators that modulate others in the preset's algorithm, 0–200 % of the preset's), Attack
+  and Release (the envelope times of the operators you hear, ⅛× to 8× the preset's), Level.
+
+Edits are not saved yet; the plumbing keeps every parameter's value and can write the edited
+sound as a preset in the desktop's own preset format, so saving (and more controls, up to a full
+editor) can come without redoing it.
 
 ## Building
 
@@ -94,7 +141,10 @@ cross-origin isolation headers are needed (nothing uses shared memory).
 
 ### Tests
 
-- `cargo test -p soundcraft-pocket`: both keyboard layouts and their touch-to-note mapping (the
+- `cargo test -p soundcraft-pocket`: the browser's groups, search, favourites filter and stepping;
+  each synth's quick-edit controls, the presets' macros, sliders, reset, Steeple's scaled
+  controls, an edit written as a desktop preset and read back, an edit heard through the synth;
+  both keyboard layouts and their touch-to-note mapping (the
   honeycomb's interlocking, no dead gaps, banks, stretch), the octave limits, two fingers on one key, the limiter, preset stepping, and each synth playing a note and
   an 8-note chord under full scale.
 - `node apps/pocket/tests/browser.mjs [dist/pocket/public] [--shots DIR]` (after
@@ -102,6 +152,10 @@ cross-origin isolation headers are needed (nothing uses shared memory).
   headless Chrome emulating a phone with touch, taps start, plays a three-finger chord and a slide
   on each synth on the honeycomb in portrait and landscape (and once on the piano keys), presses
   one note on two banks, touches a gap, steps presets and octaves, folds and opens the readout,
+  browses (groups, a row loaded and auditioned with the browser open, arrows within a group,
+  a favourite, a search), keeps each synth's last preset, drags, double-taps and hears the
+  quick-edit sliders, checks the landscape layout at 800×330, 844×390 and 915×412, the manifest
+  and its icons, and full screen,
   and checks that sound reached the output, the keys let go, and nothing was logged as an error.
 
 ## Putting it on a phone (GitHub Actions and Vercel)

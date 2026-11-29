@@ -120,6 +120,14 @@ impl Engine {
         }
     }
 
+    /// Sets the synth's parameter `index` (its place in the synth's parameter list) to `value`
+    /// (kept in range by the synth): a quick-edit slider. False for no such parameter. Never
+    /// allocates.
+    pub fn set_param_index(&mut self, index: usize, value: f32) -> bool {
+        let Some(p) = self.synth.info().params.get(index) else { return false };
+        self.synth.set_param(p.id, value)
+    }
+
     /// Every note off (the page went to the background, or fingers were lost).
     pub fn all_off(&mut self) {
         let synth = &mut self.synth;

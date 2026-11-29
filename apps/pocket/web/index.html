@@ -100,6 +100,54 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
 .key.hex .lab { bottom: auto; top: 50%; transform: translateY(-50%); font-size: 13px; font-weight: 600; color: #4a4a4c; }
 #kb.honey { background: #18181a; }
 .key .lab { position: absolute; bottom: 6px; left: 0; right: 0; text-align: center; color: #555; font-size: 11px; pointer-events: none; }
+#pname { cursor: pointer; }
+#pname::after { content: "\25BE  browse"; position: absolute; right: 8px; bottom: 4px; font-size: 10px; color: var(--dim); }
+#pname { position: relative; }
+#edit { padding: 0 10px; font-size: 14px; }
+/* The browser and the quick edit: a sheet over the top of the screen; the keys below stay playable. */
+#sheet {
+  position: fixed; left: 0; right: 0; top: 0; height: 58%; z-index: 4; display: flex;
+  background: var(--panel); border-bottom: 2px solid var(--accent-dark); box-shadow: 0 6px 18px rgba(0,0,0,.6);
+  padding: max(6px, env(safe-area-inset-top)) var(--gutter-r) 6px var(--gutter);
+}
+#sheet[hidden], .pane[hidden] { display: none; }
+.pane { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.phead { display: flex; align-items: center; gap: 6px; }
+.ptitle { font-weight: 600; color: var(--lcd-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
+.phint { flex: 1; color: var(--dim); font-size: 11px; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#bsearch {
+  flex: 1; min-width: 0; height: 40px; font: inherit; font-size: 16px; color: var(--text); background: var(--lcd);
+  border: 1px solid var(--line); border-radius: 4px; padding: 0 10px;
+}
+.chips { display: flex; gap: 5px; overflow-x: auto; flex: 0 0 auto; scrollbar-width: none; }
+.chip { flex: 0 0 auto; min-height: 36px; padding: 0 12px; font-size: 13px; border-radius: 18px; }
+.plist { flex: 1; overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid var(--border); }
+.bhead { position: sticky; top: 0; background: var(--panel2); color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; padding: 4px 8px; z-index: 1; }
+.brow { display: flex; align-items: center; gap: 4px; min-height: 52px; border-bottom: 1px solid var(--border); padding-right: 8px; }
+.brow.current { background: var(--accent-dark); }
+.brow.current .bname { color: #fff; }
+.star { min-width: 48px; min-height: 48px; padding: 0; border: 0; background: none; font-size: 22px; color: #6a6a6c; }
+.star[aria-pressed="true"] { color: #e8c547; background: none; }
+.bbody { flex: 1; min-width: 0; }
+.bname { font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bdesc { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.brow.current .bdesc { color: #c8d8ea; }
+.bnone { padding: 16px; color: var(--dim); text-align: center; }
+.srow { padding: 8px 6px 12px; border-bottom: 1px solid var(--border); }
+.stop { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.slabel { font-weight: 600; }
+.srow.macro .slabel { color: var(--lcd-text); }
+.sval { color: var(--dim); font-variant-numeric: tabular-nums; }
+.strack { position: relative; height: 36px; margin: 0 16px; touch-action: none; cursor: pointer; }
+.strack::before { content: ""; position: absolute; left: 0; right: 0; top: 15px; height: 6px; border-radius: 3px; background: #444447; }
+.sfill { position: absolute; left: 0; top: 15px; height: 6px; border-radius: 3px; background: var(--accent); }
+.sthumb { position: absolute; top: 3px; width: 30px; height: 30px; margin-left: -15px; border-radius: 50%; background: #e6e6e4; box-shadow: 0 1px 4px rgba(0,0,0,.6); }
+.sbubble {
+  position: absolute; bottom: 40px; transform: translateX(-50%); background: var(--lcd); color: var(--lcd-text);
+  border: 1px solid var(--accent); border-radius: 4px; padding: 3px 8px; font-weight: 600; white-space: nowrap; display: none;
+}
+.srow.dragging .sbubble { display: block; }
+.srow.dragging .sval { color: var(--lcd-text); }
 #start {
   position: fixed; inset: 0; z-index: 5; display: flex; align-items: center; justify-content: center; text-align: center;
   background: rgba(20, 20, 20, .94); padding: 24px;
@@ -122,7 +170,13 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
   #synths { flex: 1 0 100%; }
   #synths button { flex: 1; padding: 0; font-size: 13px; min-height: 40px; min-width: 0; }
   #preset { flex: 1 0 100%; gap: 4px; }
-  #preset button { width: 40px; min-width: 40px; font-size: 20px; min-height: 44px; }
+  #preset button { width: 36px; min-width: 36px; font-size: 20px; min-height: 44px; }
+  #preset { flex-wrap: wrap; }
+  #pname { flex: 1 1 0; }
+  #preset #edit { flex: 1 0 100%; order: 3; width: auto; min-height: 36px; font-size: 13px; padding: 0; }
+  #pname::after { content: ""; }
+  /* The sheet takes the left side, full height; the right part of the keys stays playable. */
+  #sheet { top: 0; bottom: 0; height: auto; right: auto; width: 56%; border-bottom: 0; border-right: 2px solid var(--accent-dark); }
   #pname { padding: 2px 6px; }
   #ptitle { font-size: 14px; }
   #pnum { font-size: 10px; }
@@ -155,8 +209,9 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
     <div id="synths" role="group" aria-label="Synth"></div>
     <div id="preset">
       <button id="prev" aria-label="Previous preset">&#8249;</button>
-      <div id="pname"><span id="pnum">&nbsp;</span><span id="ptitle">&nbsp;</span></div>
+      <div id="pname" role="button" tabindex="0" aria-label="Browse presets"><span id="pnum">&nbsp;</span><span id="ptitle">&nbsp;</span></div>
       <button id="next" aria-label="Next preset">&#8250;</button>
+      <button id="edit" aria-pressed="false" aria-label="Quick edit">Edit</button>
     </div>
   </div>
   <div id="readout" class="open" aria-live="off">
@@ -179,6 +234,25 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
   </div>
   </div>
   <div id="kb"></div>
+</div>
+<div id="sheet" hidden>
+  <div id="browser" class="pane" hidden>
+    <div class="phead">
+      <span id="bsynth" class="ptitle"></span>
+      <input id="bsearch" type="search" placeholder="Search presets" enterkeyhint="search" autocomplete="off" spellcheck="false">
+      <button id="bclose">Done</button>
+    </div>
+    <div id="bgroups" class="chips" role="group" aria-label="Groups"></div>
+    <div id="blist" class="plist"></div>
+  </div>
+  <div id="editor" class="pane" hidden>
+    <div class="phead">
+      <span id="etitle" class="ptitle"></span>
+      <span class="phint">double-tap: back to the preset</span>
+      <button id="eclose">Done</button>
+    </div>
+    <div id="elist" class="plist"></div>
+  </div>
 </div>
 <div id="start">
   <div>

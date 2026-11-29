@@ -174,6 +174,28 @@ async function keyPoint(note, nth = 0) {
     const f = el.classList.contains('hex') || el.classList.contains('black') ? 0.5 : 0.85;
     return [b.x + b.width / 2, b.y + b.height * f]; })()`);
 }
+// The middle of the first element matching `sel` (with `nth`), or null.
+async function centreOf(sel, nth = 0) {
+  return evaluate(`(() => { const el = document.querySelectorAll(${JSON.stringify(sel)})[${nth}]; if (!el) return null; el.scrollIntoView({ block: 'nearest' });
+    const b = el.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
+}
+async function tapSel(sel, nth = 0) {
+  const c = await centreOf(sel, nth);
+  if (c) await tap(c[0], c[1]);
+  return !!c;
+}
+// The loudest output while one key (the lowest C) is held for a moment.
+async function holdOne() {
+  const c = await lowestC();
+  const p = await keyPoint(c);
+  await evaluate('window.pocket.resetHeard()');
+  await touch('touchStart', [{ id: 1, x: p[0], y: p[1] }]);
+  await sleep(600);
+  await touch('touchEnd', []);
+  await sleep(200);
+  return (await debug()).heard;
+}
+
 // "C3–C5" moved by `k` octaves.
 const moved = (range, k) => range.replace(/-?\d+/g, (o) => String(+o + k));
 const HONEY_RANGES = ['C3–C5', 'C2–C6']; // two one-octave banks, two two-octave or four one-octave banks
@@ -308,6 +330,146 @@ try {
   await tap(honey[0], honey[1]);
   check((await debug()).mode === 'honeycomb', 'and back to the honeycomb');
 
+  // --- the preset browser ---
+  await tapEl('pname');
+  d = await debug();
+  check(d.browserOpen, 'tapping the preset name opens the browser');
+  const chips = await evaluate("[...document.querySelectorAll('#bgroups .chip')].map((c) => c.textContent)");
+  check(chips[0] === 'All' && chips[1].includes('Favourites') && chips.includes('Bass') && chips.includes('Pad'), `groups as on the desktop (${chips.join(', ')})`);
+  check(d.list.length === 81, `All lists every Burley preset (${d.list.length})`);
+  check((await evaluate("document.querySelector('.brow.current .bname').textContent")) === d.preset, 'the current preset is highlighted');
+  if (shots) {
+    const { data } = await page('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(shots, 'browser-390x844.png'), Buffer.from(data, 'base64'));
+  }
+  await tapSel('#bgroups .chip', chips.indexOf('Bass'));
+  d = await debug();
+  const bass = d.list;
+  check(bass.length >= 5 && bass.length < 81, `the Bass group (${bass.length} presets)`);
+  await tapSel('#blist .brow', 1);
+  await sleep(300);
+  d = await debug();
+  check(d.browserOpen && d.presetIndex === bass[1], `tapping a row loads it and the browser stays open (${d.preset})`);
+  check((await evaluate("document.querySelector('.brow.current .bname').textContent")) === d.preset, 'and it is highlighted');
+  await playChord(`audition "${d.preset}" with the browser open`, shots && join(shots, 'browser-audition-390x844.png'));
+  // The arrows step within the group.
+  await tapEl('bclose');
+  await tapEl('next');
+  d = await debug();
+  check(d.presetIndex === bass[2], `the arrow steps to the next Bass preset (${d.preset})`);
+  await tapEl('prev');
+  await tapEl('prev');
+  await tapEl('prev');
+  d = await debug();
+  check(d.presetIndex === bass[bass.length - 1], `and goes round within the group (${d.preset})`);
+  // Favourites.
+  await tapEl('pname');
+  await tapSel('#blist .brow .star', 0);
+  d = await debug();
+  check(d.favourites.length === 1, `a star makes a favourite (${d.favourites})`);
+  await tapSel('#bgroups .chip', 1);
+  d = await debug();
+  check(d.list.length === 1 && d.scope === -2, `the Favourites group lists it (${d.list})`);
+  // Search.
+  await tapSel('#bgroups .chip', 0);
+  await tapEl('bsearch');
+  await page('Input.insertText', { text: 'pad' });
+  await sleep(200);
+  d = await debug();
+  const names = await evaluate("[...document.querySelectorAll('#blist .brow')].map((r) => r.textContent.toLowerCase())");
+  check(d.list.length > 0 && d.list.length < 81 && names.some((n) => n.includes('pad')), `searching "pad" narrows the list (${d.list.length})`);
+  await evaluate("(() => { const s = document.getElementById('bsearch'); s.value = ''; s.dispatchEvent(new Event('input')); })()");
+  check((await debug()).list.length === 81, 'clearing the search shows everything again');
+  await tapEl('bclose');
+  check(!(await debug()).browserOpen, 'Done closes it');
+  // Each synth keeps its own last preset.
+  const burleyNow = (await debug()).presetIndex;
+  await tapSel('#synths button', 1);
+  await sleep(300);
+  await tapEl('next');
+  await tapEl('next');
+  const cicadaNow = (await debug()).presetIndex;
+  await tapSel('#synths button', 0);
+  await sleep(300);
+  check((await debug()).presetIndex === burleyNow, `back on Burley: its last preset (${(await debug()).preset})`);
+  await tapSel('#synths button', 1);
+  await sleep(300);
+  check((await debug()).presetIndex === cicadaNow, `back on Cicada: its last preset (${(await debug()).preset})`);
+  await tapSel('#synths button', 0);
+  await sleep(300);
+
+  // --- quick edit ---
+  await tapEl('edit');
+  d = await debug();
+  check(d.editorOpen, 'Edit opens the quick-edit panel');
+  const ckeys = d.controls.map((c) => c.key);
+  check(['cutoff', 'resonance', 'filter_env_amount', 'amp_attack', 'amp_release', 'level'].every((k) => ckeys.includes(k)), `Burley's controls (${ckeys})`);
+  const macros = d.controls.filter((c) => c.key.startsWith('macro'));
+  report.burleyQuickEdit = d.controls.map((c) => `${c.label}=${c.value}`).join(', ');
+  const cut = ckeys.indexOf('cutoff');
+  const cutBefore = d.controls[cut];
+  const track = await evaluate(`(() => { const r = document.querySelectorAll('#elist .strack')[${cut}]; r.scrollIntoView({ block: 'nearest' }); const b = r.getBoundingClientRect(); return [b.x, b.y + b.height / 2, b.width]; })()`);
+  // Drag the cutoff down to near its bottom, screenshot while the finger is down.
+  await touch('touchStart', [{ id: 5, x: track[0] + track[2] * 0.8, y: track[1] }]);
+  for (let k = 1; k <= 6; k++) {
+    await touch('touchMove', [{ id: 5, x: track[0] + track[2] * (0.8 - 0.12 * k), y: track[1] }]);
+    await sleep(30);
+  }
+  if (shots) {
+    const { data } = await page('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(shots, 'edit-390x844.png'), Buffer.from(data, 'base64'));
+  }
+  await touch('touchEnd', []);
+  await sleep(100);
+  d = await debug();
+  check(d.controls[cut].pos < 0.15 && d.controls[cut].value !== cutBefore.value, `dragging moves the cutoff (${cutBefore.value} -> ${d.controls[cut].value})`);
+  const json = JSON.parse(await evaluate("window.pocket.editJson('Pocket test')"));
+  check(json.name === 'Pocket test' && Math.abs(json.values.cutoff - 20 * Math.pow(1000, d.controls[cut].pos)) < 5, `the edit saves in the desktop's preset format (cutoff ${json.values.cutoff.toFixed(0)} Hz)`);
+  await sleep(450);
+  await tap(track[0] + track[2] * 0.5, track[1]);
+  await sleep(60);
+  await tap(track[0] + track[2] * 0.5, track[1]);
+  await sleep(150);
+  d = await debug();
+  check(Math.abs(d.controls[cut].pos - cutBefore.pos) < 1e-4 && d.controls[cut].value === cutBefore.value, `double tap brings back the preset's value (${d.controls[cut].value})`);
+  // Changes are heard: the Level slider at its bottom makes it nearly silent.
+  const lvl = ckeys.indexOf('level');
+  const loud = await holdOne();
+  const lt = await evaluate(`(() => { const r = document.querySelectorAll('#elist .strack')[${lvl}]; r.scrollIntoView({ block: 'nearest' }); const b = r.getBoundingClientRect(); return [b.x, b.y + b.height / 2]; })()`);
+  await tap(lt[0] + 1, lt[1]);
+  await sleep(400);
+  const quiet = await holdOne();
+  check(loud > 0.01 && quiet < loud / 20, `the Level slider is heard live (${loud.toFixed(3)} -> ${quiet.toFixed(4)})`);
+  // Loading a preset resets the sliders (the panel covers the arrows: close it, step, reopen).
+  await tapEl('eclose');
+  await tapEl('next');
+  await tapEl('prev');
+  await tapEl('edit');
+  d = await debug();
+  const lvlAfter = d.controls.find((c) => c.key === 'level');
+  check(lvlAfter && lvlAfter.pos > 0.5, `loading a preset puts the sliders back to it (level ${lvlAfter && lvlAfter.value})`);
+  report.burleyMacros = macros.map((m) => m.label).join(', ') || '(this preset has none)';
+  // Steeple's and Cicada's panels.
+  for (const [i, name, want] of [[1, 'Cicada', ['position', 'warp_amount', 'cutoff']], [2, 'Steeple', ['attack', 'release', 'level']]]) {
+    await tapEl('eclose');
+    await tapSel('#synths button', i);
+    await sleep(400);
+    await tapEl('edit');
+    d = await debug();
+    const k = d.controls.map((c) => c.key);
+    check(want.every((w) => k.includes(w)), `${name}'s controls (${d.controls.map((c) => c.label).join(', ')})`);
+    report[name.toLowerCase() + 'QuickEdit'] = d.controls.map((c) => `${c.label}=${c.value}`).join(', ');
+  }
+  await tapEl('eclose');
+  check(!(await debug()).editorOpen, 'Done closes the panel');
+  await tapSel('#synths button', 0);
+  await sleep(300);
+  // Back to Burley's first preset for the stepping checks below.
+  await tapEl('pname');
+  await tapSel('#blist .brow', 0);
+  await tapEl('bclose');
+  await sleep(300);
+
   const p0 = (await debug()).preset;
   await tapEl('next');
   d = await debug();
@@ -327,7 +489,7 @@ try {
     await tap(r[0], r[1]);
     await sleep(500);
     d = await debug();
-    check(d.synth === name && d.presetIndex === 0, `switch to ${name} (${d.synth}, ${d.preset})`);
+    check(d.synth === name, `switch to ${name} (its last preset: ${d.preset})`);
     report[name.toLowerCase() + 'DropsAfterSwitch'] = d.drops && d.dropBase ? d.drops.events - d.dropBase.events : null;
     await evaluate("document.getElementById('reset').click()");
     report[name.toLowerCase()] = (await playChord(`${name} portrait`))?.stats;
@@ -364,6 +526,26 @@ try {
     check(g.hexW > portraitHex * 1.2, `${w}x${h}: hexagons larger than in portrait (${g.hexW.toFixed(0)} vs ${portraitHex.toFixed(0)} px)`);
     await playChord(`Steeple landscape ${w}x${h}`, shots && join(shots, `land-${w}x${h}.png`));
   }
+
+  // The browser and the quick edit in landscape: a sheet down the left side, keys on the right.
+  await tapEl('pname');
+  await sleep(300);
+  const sheetW = await evaluate("document.getElementById('sheet').getBoundingClientRect().width");
+  check(sheetW < 915 * 0.7, `landscape: the browser leaves the right of the keys free (${sheetW.toFixed(0)} px)`);
+  if (shots) {
+    const { data } = await page('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(shots, 'browser-915x412.png'), Buffer.from(data, 'base64'));
+  }
+  await tapEl('bclose');
+  await tapEl('edit');
+  await sleep(300);
+  check((await debug()).editorOpen, 'landscape: Edit opens the panel');
+  check(await evaluate("(() => { const s = document.getElementById('side'); return s.scrollWidth <= s.clientWidth + 1; })()"), 'landscape: the control column does not overflow sideways');
+  if (shots) {
+    const { data } = await page('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(shots, 'edit-915x412.png'), Buffer.from(data, 'base64'));
+  }
+  await tapEl('eclose');
 
   // "Add to Home screen": the manifest and its icons are served.
   const manifest = await evaluate(`(async () => { const m = await (await fetch('manifest.webmanifest')).json();
