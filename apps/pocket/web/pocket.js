@@ -2009,7 +2009,7 @@
       g.fillStyle = '#7a7a7e';
       g.font = '13px system-ui, sans-serif';
       g.textAlign = 'center';
-      g.fillText(a.take ? 'Loading the take…' : 'No take yet: press ● to record', w / 2, h / 2 - 8);
+      if (!rec.on) g.fillText(a.take ? 'Loading the take…' : 'No take yet: press ● to record', w / 2, h / 2 - 8);
       g.textAlign = 'start';
     }
     const t = tickNow();
