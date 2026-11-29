@@ -79,6 +79,31 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
 #keymode button { padding: 0 10px; border-radius: 0; font-size: 13px; }
 #keymode button:first-child { border-radius: 4px 0 0 4px; }
 #keymode button:last-child { border-radius: 0 4px 4px 0; }
+#main { display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto; min-height: 0; min-width: 0; }
+.bar { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; overflow-x: auto; scrollbar-width: none; }
+.bar button { min-width: 40px; min-height: 40px; padding: 0 8px; font-size: 14px; flex: 0 0 auto; }
+.bar select, #bpm {
+  height: 40px; font: inherit; font-size: 14px; color: var(--text); background: var(--button);
+  border: 1px solid var(--border); border-radius: 4px; flex: 0 0 auto;
+}
+#bpm { width: 58px; text-align: center; background: var(--lcd); color: var(--lcd-text); font-weight: 600; }
+#play[aria-pressed="true"] { background: #2f6b3a; border-color: #5ab36a; }
+#rec { color: #e05a4a; font-size: 18px; }
+#rec[aria-pressed="true"] { background: #7a2a22; border-color: #e05a4a; color: #fff; }
+#view { margin-left: auto; min-width: 56px; }
+#editbar { flex-wrap: wrap; overflow-x: visible; }
+#editbar button { padding: 0 7px; min-width: 38px; }
+#rollpane { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; min-height: 0; }
+#rollpane[hidden] { display: none; }
+#rollbox { position: relative; flex: 1 1 auto; min-height: 120px; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+#roll { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
+#countin { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 64px; font-weight: 700; color: rgba(224,90,74,.85); pointer-events: none; }
+#countin[hidden] { display: none; }
+#velrow { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; padding: 0 4px; }
+#velrow[hidden] { display: none; }
+#velrow .strack { flex: 1; }
+.vlabel { color: var(--dim); font-size: 12px; }
+#clear.sure { background: #7a2a22; color: #fff; }
 #kb {
   position: relative; flex: 1 1 auto; min-height: 140px; touch-action: none; overflow: hidden;
   background: var(--border); border: 1px solid var(--border); border-radius: 4px;
@@ -192,11 +217,19 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
   #range { font-size: 12px; }
   #keymode { order: 3; flex: 1 0 100%; }
   #keymode button { flex: 1; min-height: 36px; font-size: 12px; }
-  #kb { height: 100%; min-height: 0; }
+  #kb { flex: 1 1 auto; height: auto; min-height: 0; }
 }
 @media (orientation: portrait) {
   #kb { flex-basis: 48%; }
   #preset { flex-basis: 100%; }
+  body.rollview #kb { flex: 0 0 30%; min-height: 150px; }
+  body.rollview #readout { display: none; }
+}
+/* Landscape: the roll takes the keys' place (Keys | Roll). */
+@media (orientation: landscape) and (max-height: 520px) {
+  body.rollview #kb { display: none; }
+  .bar button { min-height: 36px; }
+  .bar select, #bpm { height: 36px; }
 }
 </style>
 </head>
@@ -233,7 +266,36 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
     <button id="octup" aria-label="Octave up">Oct +</button>
   </div>
   </div>
-  <div id="kb"></div>
+  <div id="main">
+    <div id="transport" class="bar">
+      <button id="play" aria-pressed="false" aria-label="Play">&#9654;</button>
+      <button id="rec" aria-pressed="false" aria-label="Record">&#9679;</button>
+      <input id="bpm" type="number" inputmode="numeric" min="40" max="240" step="1" value="120" aria-label="Tempo">
+      <button id="tap" aria-label="Tap tempo">Tap</button>
+      <select id="bars" aria-label="Pattern length"><option value="1">1 bar</option><option value="2" selected>2 bars</option><option value="4">4 bars</option><option value="8">8 bars</option></select>
+      <button id="click" aria-pressed="false">Click</button>
+      <button id="view" aria-label="Show the piano roll">Roll</button>
+    </div>
+    <div id="rollpane" hidden>
+      <div id="editbar" class="bar">
+        <select id="grid" aria-label="Grid"></select>
+        <button id="snap" aria-pressed="true">Snap</button>
+        <button id="qrec" aria-pressed="true" title="Quantize what you record to the grid">Q&#8209;rec</button>
+        <button id="undo" aria-label="Undo">&#8630;</button>
+        <button id="redo" aria-label="Redo">&#8631;</button>
+        <button id="fit">Fit</button>
+        <button id="del" aria-label="Delete the selected note">Del</button>
+        <button id="clear">Clear</button>
+      </div>
+      <div id="rollbox"><canvas id="roll"></canvas><div id="countin" hidden></div></div>
+      <div id="velrow" hidden>
+        <span class="vlabel">Velocity</span>
+        <div id="veltrack" class="strack"><div class="sfill"></div><div class="sthumb"></div></div>
+        <span id="velval" class="sval"></span>
+      </div>
+    </div>
+    <div id="kb"></div>
+  </div>
 </div>
 <div id="sheet" hidden>
   <div id="browser" class="pane" hidden>

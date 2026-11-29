@@ -3,6 +3,7 @@
 
 use crate::keys::Held;
 use crate::limiter::Limiter;
+use crate::sched::{Event, Sequencer};
 use soundcraft_dsp::Plugin;
 use soundcraft_dsp::plugins::fs::factory_presets;
 use soundcraft_dsp::plugins::preset_lab;
@@ -74,6 +75,45 @@ pub struct Engine {
     out: Vec<f32>,
     limiter: Limiter,
     peak: f32,
+    /// The pattern's player.
+    pub seq: Sequencer,
+    click: Click,
+}
+
+/// The metronome's click: a short decaying sine, higher on a bar's first beat.
+#[derive(Debug, Clone, Copy, Default)]
+struct Click {
+    left: usize,
+    total: usize,
+    phase: f32,
+    step: f32,
+}
+
+impl Click {
+    const SECS: f32 = 0.03;
+    const LEVEL: f32 = 0.35;
+
+    fn start(&mut self, rate: f32, accent: bool) {
+        self.total = (Self::SECS * rate) as usize;
+        self.left = self.total;
+        self.phase = 0.0;
+        self.step = std::f32::consts::TAU * if accent { 1760.0 } else { 1320.0 } / rate;
+    }
+
+    /// Adds the click to `l`/`r` from sample `from` on.
+    fn mix(&mut self, l: &mut [f32], r: &mut [f32], from: usize) {
+        for (a, b) in l.iter_mut().zip(r.iter_mut()).skip(from) {
+            if self.left == 0 {
+                break;
+            }
+            let env = self.left as f32 / self.total.max(1) as f32;
+            let v = Self::LEVEL * env * env * self.phase.sin();
+            *a += v;
+            *b += v;
+            self.phase += self.step;
+            self.left -= 1;
+        }
+    }
 }
 
 impl Engine {
@@ -93,6 +133,8 @@ impl Engine {
             out: vec![0.0; BLOCK * 2],
             limiter: Limiter::new(rate),
             peak: 0.0,
+            seq: Sequencer::new(rate),
+            click: Click::default(),
         })
     }
 
@@ -104,20 +146,57 @@ impl Engine {
         self.synth_index = synth;
         self.preset_index = preset;
         self.held.clear(|_| {});
+        // The new synth has no notes: the pattern's sounding notes are forgotten (it carries on
+        // with its next ones).
+        self.seq.forget_sounding();
         self.limiter.reset();
         true
     }
 
+    /// A key goes down (and is recorded into the pattern when recording).
     pub fn note_on(&mut self, note: u8, velocity: u8) {
-        if note <= 127 && self.held.press(note) {
+        if note > 127 {
+            return;
+        }
+        self.seq.key_down(note, velocity.clamp(1, 127));
+        if self.held.press(note) {
             self.synth.note_on(0, note, velocity.clamp(1, 127));
         }
     }
 
     pub fn note_off(&mut self, note: u8) {
+        self.seq.key_up(note);
         if self.held.release(note) {
             self.synth.note_off(0, note);
         }
+    }
+
+    /// A note heard but not recorded: the roll's audition (a tapped note, the pitch strip).
+    pub fn preview_on(&mut self, note: u8, velocity: u8) {
+        if note <= 127 && self.held.press(note) {
+            self.synth.note_on(0, note, velocity.clamp(1, 127));
+        }
+    }
+
+    pub fn preview_off(&mut self, note: u8) {
+        if self.held.release(note) {
+            self.synth.note_off(0, note);
+        }
+    }
+
+    /// Starts the pattern (with a bar of count-in clicks first when `count_in`).
+    pub fn play(&mut self, count_in: bool) {
+        self.seq.play(count_in);
+    }
+
+    /// Stops the pattern; its sounding notes are let go.
+    pub fn stop(&mut self) {
+        let (seq, held, synth) = (&mut self.seq, &mut self.held, &mut self.synth);
+        seq.stop(|p| {
+            if held.release(p) {
+                synth.note_off(0, p);
+            }
+        });
     }
 
     /// Sets the synth's parameter `index` (its place in the synth's parameter list) to `value`
@@ -132,6 +211,7 @@ impl Engine {
     pub fn all_off(&mut self) {
         let synth = &mut self.synth;
         self.held.clear(|n| synth.note_off(0, n));
+        self.seq.forget_sounding();
     }
 
     /// Renders the next block; returns it as [left × BLOCK, right × BLOCK]. Never allocates or
@@ -140,11 +220,37 @@ impl Engine {
         for c in &mut self.io {
             c.fill(0.0);
         }
+        // The pattern's notes for this block, at their samples; the click's start.
+        let mut click_at: Option<(usize, bool)> = None;
+        for e in self.seq.block(BLOCK) {
+            match *e {
+                Event::On { at, pitch, velocity } => {
+                    if self.held.press(pitch) {
+                        self.synth.note_on(at, pitch, velocity);
+                    }
+                }
+                Event::Off { at, pitch } => {
+                    if self.held.release(pitch) {
+                        self.synth.note_off(at, pitch);
+                    }
+                }
+                Event::Click { at, accent } => click_at = Some((at, accent)),
+            }
+        }
         self.synth.process(&mut self.io, BLOCK);
         let (l, r) = self.out.split_at_mut(BLOCK);
         if let [a, b] = self.io.as_slice() {
             l.copy_from_slice(a);
             r.copy_from_slice(b);
+        }
+        // A click still ringing from the last block, then one starting in this one.
+        match click_at {
+            Some((at, accent)) => {
+                self.click.mix(&mut l[..at], &mut r[..at], 0);
+                self.click.start(self.rate, accent);
+                self.click.mix(l, r, at);
+            }
+            None => self.click.mix(l, r, 0),
         }
         self.limiter.process(l, r);
         for x in self.out.iter() {
@@ -260,6 +366,52 @@ mod tests {
         e.all_off();
         play(&mut e, 48_000 * 4 / BLOCK);
         assert!(play(&mut e, 20).0 < 1e-3);
+    }
+
+    #[test]
+    fn the_pattern_plays_through_the_synth_and_stops_cleanly() {
+        let mut e = Engine::new(48_000.0, 0, 0).unwrap();
+        let n = e.seq.stage(1);
+        assert_eq!(n, 1);
+        e.seq.staging.copy_from_slice(&[960.0, 480.0, 60.0, 100.0]);
+        e.seq.load_staged(crate::pattern::BAR);
+        e.play(false);
+        // Silent until beat 2 (24 000 samples at 120 bpm), then sounding.
+        let quiet = play(&mut e, 24_000 / BLOCK - 1).0;
+        assert_eq!(quiet, 0.0, "nothing before the note");
+        let loud = play(&mut e, 40).0;
+        assert!(loud > 0.01, "the note plays: {loud}");
+        e.stop();
+        play(&mut e, 48_000 * 4 / BLOCK);
+        assert!(play(&mut e, 20).0 < 1e-3, "stop lets the note go");
+        // The click alone: heard while playing with the click on.
+        let mut e = Engine::new(48_000.0, 0, 0).unwrap();
+        e.seq.click = true;
+        e.play(false);
+        assert!(play(&mut e, 20).0 > 0.1, "the click on beat 1");
+        // Switching synth while a pattern note sounds leaves nothing stuck.
+        let mut e = Engine::new(48_000.0, 0, 0).unwrap();
+        e.seq.stage(1);
+        e.seq.staging.copy_from_slice(&[0.0, 3000.0, 60.0, 100.0]);
+        e.seq.load_staged(crate::pattern::BAR);
+        e.play(false);
+        play(&mut e, 10);
+        assert!(e.load(2, 0));
+        e.stop();
+        play(&mut e, 48_000 * 4 / BLOCK);
+        assert!(play(&mut e, 20).0 < 1e-3);
+    }
+
+    #[test]
+    fn keys_played_while_recording_come_back_as_notes() {
+        let mut e = Engine::new(48_000.0, 0, 0).unwrap();
+        e.seq.recording = true;
+        e.play(false);
+        play(&mut e, 375); // 48 000 samples: tick 1920
+        e.note_on(64, 90);
+        play(&mut e, 375);
+        e.note_off(64);
+        assert_eq!(e.seq.recorded(), &[(64, 1920, 1920, 90)]);
     }
 
     #[test]

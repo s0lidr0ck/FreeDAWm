@@ -43,8 +43,8 @@ so a tall stack reads as separate rows.
   a 390–412 px wide phone four banks, C2 to C6, hexagons about 46–50 px (7–8 mm) wide. When there
   is height to spare the hexagons are stretched upwards a little (up to 1.4×) and the keyboard
   sits at the bottom, near the thumbs.
-- **Landscape:** every control moves into a narrow column at the left and the keys get the whole
-  height: two banks, the hexagons as large as the height allows (but at least an octave across),
+- **Landscape:** every control moves into a narrow column at the left and the keys get the
+  height below the transport bar: two banks, the hexagons as large as the height allows (but at least an octave across),
   and as many naturals across as fit the width, starting on C (not necessarily whole octaves);
   the upper bank is the same span one octave higher. On phones with the browser's bar showing
   (800×330, 844×390, 915×412) that is one octave and its C per bank, C3 to C5, with hexagons
@@ -61,7 +61,58 @@ mostly give unwanted notes.
 The geometry is in `apps/pocket/src/honey.rs`, plain Rust with its tests; the page only draws the
 hexagons it is given.
 
-No full synth editors, no recording, no saving yet.
+No full synth editors, no audio recording, no saving of sounds yet.
+
+### The pattern and the piano roll
+
+One looping pattern of notes, played by the current synth (changing synth or preset keeps the
+pattern: it is the notes, not the sound).
+
+**The transport bar** (above the keys; at the top of the keys' side in landscape):
+
+- **▶ / ■** plays the pattern from its start, round and round, and stops it. Notes are placed on
+  their exact samples inside the audio thread (`apps/pocket/src/sched.rs`), never by the page's
+  timers, so busy screens do not shift them. Every note still sounding is let go at the loop's
+  end and on Stop.
+- **●** records what you play on the keys into the pattern while it plays (overdub: nothing is
+  replaced). From stopped it counts in one bar with the click (the count shows big on the roll),
+  then records. Your notes are written as early as the output's reported delay, because you play
+  to what you hear. With **Q-rec** on (the default) each recorded note's start goes to the
+  nearest grid line.
+- the tempo (40–240; type it, or **Tap** it a few times), the length (1, 2, 4 or 8 bars of 4/4),
+  **Click** (a metronome on the beats, higher on each bar's first), and **Roll / Keys** to show or
+  hide the piano roll.
+
+**The piano roll** (Roll): time runs left to right with bar numbers, beats and the grid; pitch
+runs up, the rows shaded like piano keys, and the pitch strip at the left (C rows labelled) sounds
+a pitch while you hold it. In portrait the roll takes the top of the screen and a strip of the
+keys stays below it (the readout is hidden there to make room); in landscape it takes the keys'
+place.
+
+| Gesture | What it does |
+|---|---|
+| tap an empty place | adds a note there, one grid step long, and plays it (on the finger lifting, so a scroll never adds one) |
+| tap a note | selects it and plays it; its velocity slider appears under the roll |
+| double-tap a note | deletes it |
+| drag a note | moves it in time (on the grid) and pitch; you hear the pitch as it changes |
+| drag a note's right end (a grip shows on the selected note) | changes its length |
+| drag empty space | scrolls |
+| pinch | zooms: spread sideways for time, up-and-down for the pitch rows |
+| pitch strip | hold to hear a pitch; slide to play up and down |
+
+The edit bar: the **grid** (1/4, 1/8, 1/16, 1/32 and the triplets 1/4T, 1/8T, 1/16T), **Snap**
+(on by default; off places notes where the finger is), **Q-rec**, **↶ ↷** undo and redo (every
+add, move, length change, delete, velocity change, recorded note and clear is one step), **Fit**
+(the whole pattern across the width and its notes' pitches down the height; it also turns the
+playhead-following back on), **Del** (deletes the selected note) and **Clear** (asks: tap it
+again within three seconds). While playing the roll scrolls to follow the playhead, unless you
+have scrolled or zoomed it yourself.
+
+The pattern, its tempo, length and grid are kept in the browser on this phone and come back after
+a reload. The notes are the desktop's own MIDI notes (`soundcraft_midi::Note`: start and length in
+ticks at 960 per beat, pitch, velocity), stored in the same JSON form as a desktop MIDI clip's
+notes, so a pattern can go into a desktop session without conversion (exporting it is not built
+yet). Pitch names here call middle C (60) C4; the desktop's own note names call it C3.
 
 ### The preset browser
 
@@ -141,7 +192,12 @@ cross-origin isolation headers are needed (nothing uses shared memory).
 
 ### Tests
 
-- `cargo test -p soundcraft-pocket`: the browser's groups, search, favourites filter and stepping;
+- `cargo test -p soundcraft-pocket`: the pattern model (adding, moving, lengths, deleting,
+  velocity, undo/redo, recording with and without quantize, the stored form), the roll's
+  touch-to-tick/pitch/note mapping, zoom, scroll, fit and following, tap tempo; the player (notes
+  on their exact samples whatever the block size, the loop's wrap, note-offs at the loop's end,
+  a tempo change mid-play, the click and count-in, note-offs before note-ons, nothing stuck on
+  Stop or a synth switch, recording with the delay taken off); the browser's groups, search, favourites filter and stepping;
   each synth's quick-edit controls, the presets' macros, sliders, reset, Steeple's scaled
   controls, an edit written as a desktop preset and read back, an edit heard through the synth;
   both keyboard layouts and their touch-to-note mapping (the
@@ -154,7 +210,11 @@ cross-origin isolation headers are needed (nothing uses shared memory).
   one note on two banks, touches a gap, steps presets and octaves, folds and opens the readout,
   browses (groups, a row loaded and auditioned with the browser open, arrows within a group,
   a favourite, a search), keeps each synth's last preset, drags, double-taps and hears the
-  quick-edit sliders, checks the landscape layout at 800×330, 844×390 and 915×412, the manifest
+  quick-edit sliders; on the piano roll adds, moves, lengthens, deletes (double tap and Del), undoes
+  and redoes notes, sets a velocity, scrolls without adding, pinch-zooms, plays a pattern and
+  checks it is silent before its first note and sounding after it, loads a preset while it plays,
+  records a note from the keys after the count-in, and keeps the pattern through a reload; checks
+  the landscape layout at 800×330, 844×390 and 915×412, the manifest
   and its icons, and full screen,
   and checks that sound reached the output, the keys let go, and nothing was logged as an error.
 
@@ -223,7 +283,11 @@ quick repeated notes.
   here, none for the other two). Not fixed in this step: the cure is to build Cicada once and reuse
   it, or build it off the audio thread.
 - In landscape the control column scrolls when the readout is opened (the keys keep their size).
-- Velocity is fixed (100); no sustain pedal; a finger sliding to another key restarts the note
+- The pattern plays through the same synth as the keys: a pattern note and a held key on the
+  same pitch share one voice (the note sounds until both have let go).
+- Keys recorded while recording are placed to within one audio block (about 3 ms), plus whatever
+  the phone's touch screen adds; the output's reported delay is taken off.
+- Velocity from the keys is fixed (100); no sustain pedal; a finger sliding to another key restarts the note
   there (legato on mono presets). Nothing here stands in the way of a piano roll later: the
   keyboard only turns touches into note numbers, and the synth takes notes from anywhere.
 - The first visit downloads about 5.5 MB (the module holds all of FreeDAWm's built-in DSP; Vercel

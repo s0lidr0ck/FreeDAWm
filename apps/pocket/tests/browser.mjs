@@ -164,7 +164,7 @@ async function tap(x, y) {
   await sleep(150);
 }
 async function tapEl(id) {
-  const r = await evaluate(`(() => { const b = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
+  const r = await evaluate(`(() => { const el = document.getElementById(${JSON.stringify(id)}); el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); const b = el.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
   await tap(r[0], r[1]);
 }
 // Where to put a finger on `note` (the `nth` key with that note: a C can be on both banks): the
@@ -520,7 +520,7 @@ try {
       return { kbH: kb.height, kbX: kb.x, sideW: side.width, sideBottom: side.bottom, hexW: hex.width + 3,
         n: document.querySelectorAll('.key.hex').length }; })()`);
     report[`land${w}x${h}`] = `${(await debug()).range}, ${g.n} keys, hexagons ${g.hexW.toFixed(0)} px (portrait ${portraitHex.toFixed(0)})`;
-    check(g.kbH >= h - 20, `${w}x${h}: the keys get the whole height (${g.kbH.toFixed(0)} of ${h})`);
+    check(g.kbH >= h - 70, `${w}x${h}: the keys get the height below the transport bar (${g.kbH.toFixed(0)} of ${h})`);
     check(g.kbX >= g.sideW && g.sideW <= 220, `${w}x${h}: the controls sit in a column at the left (${g.sideW.toFixed(0)} px)`);
     check(g.sideBottom <= h + 1, `${w}x${h}: the folded controls fit the height`);
     check(g.hexW > portraitHex * 1.2, `${w}x${h}: hexagons larger than in portrait (${g.hexW.toFixed(0)} vs ${portraitHex.toFixed(0)} px)`);
@@ -553,6 +553,172 @@ try {
     return { display: m.display, name: m.name, icons, linked: !!document.querySelector('link[rel=manifest]') }; })()`);
   check(manifest.linked && manifest.display === 'standalone' && manifest.name === 'FreeDAWm Pocket', `the web-app manifest (${JSON.stringify(manifest)})`);
   check(manifest.icons.length >= 3 && manifest.icons.every((c) => c === 200), 'its icons are there');
+
+  // --- the pattern and the piano roll ---
+  await phone(390, 844);
+  await sleep(400);
+  await tapEl('view');
+  await sleep(300);
+  d = await debug();
+  check(d.view === 'roll', `Roll shows the piano roll (${d.view})`);
+  await tapEl('fit');
+  const STRIP = 44;
+  // Where (tick, pitch) is on the page, `dt` ticks into the cell.
+  const cell = async (tick, pitch, dt = 0) => {
+    const v = (await debug()).rollView;
+    const r = await evaluate("(() => { const b = document.getElementById('roll').getBoundingClientRect(); return [b.x, b.y]; })()");
+    return [r[0] + STRIP + (tick + dt - v.xTick) / v.tpp, r[1] + (v.top - pitch - 1) * v.row + v.row / 2];
+  };
+  const drag = async (from, to, steps = 8) => {
+    await touch('touchStart', [{ id: 3, x: from[0], y: from[1] }]);
+    for (let k = 1; k <= steps; k++) {
+      await touch('touchMove', [{ id: 3, x: from[0] + ((to[0] - from[0]) * k) / steps, y: from[1] + ((to[1] - from[1]) * k) / steps }]);
+      await sleep(20);
+    }
+    await touch('touchEnd', []);
+    await sleep(150);
+  };
+  const notesOf = async () => (await debug()).notes.map((n) => n.join(','));
+  let c = await cell(0, 60, 60);
+  await tap(c[0], c[1]);
+  c = await cell(1920, 64, 60);
+  await tap(c[0], c[1]);
+  c = await cell(3840, 67, 60);
+  await tap(c[0], c[1]);
+  check(JSON.stringify(await notesOf()) === JSON.stringify(['0,240,60,100', '1920,240,64,100', '3840,240,67,100']), `taps add notes on the 1/16 grid (${await notesOf()})`);
+  // Move: the first note a beat later and a semitone up.
+  const v0 = (await debug()).rollView;
+  await drag(await cell(0, 60, 120), [(await cell(0, 60, 120))[0] + 960 / v0.tpp, (await cell(0, 60, 120))[1] - v0.row]);
+  check((await notesOf())[0] === '960,240,61,100', `dragging a note moves it in time and pitch (${(await notesOf())[0]})`);
+  // Length: the second note's right edge out to a quarter note.
+  await drag(await cell(1920, 64, 236), await cell(2880, 64, 0));
+  check((await notesOf())[1] === '1920,960,64,100', `dragging the right edge changes the length (${(await notesOf())[1]})`);
+  // Delete: a double tap; undo brings it back; select + Del deletes it too.
+  c = await cell(3840, 67, 120);
+  await tap(c[0], c[1]);
+  await sleep(80);
+  await tap(c[0], c[1]);
+  check((await notesOf()).length === 2, 'a double tap deletes a note');
+  await tapEl('undo');
+  check((await notesOf()).length === 3, 'undo brings it back');
+  await tapEl('redo');
+  check((await notesOf()).length === 2, 'redo deletes it again');
+  await tapEl('undo');
+  await sleep(400);
+  await tap(c[0], c[1]);
+  check((await debug()).selected === 2, 'a tap selects a note');
+  check(!(await evaluate("document.getElementById('velrow').hidden")), 'its velocity slider shows');
+  const vt = await evaluate("(() => { const b = document.getElementById('veltrack').getBoundingClientRect(); return [b.x, b.y + b.height / 2, b.width]; })()");
+  await tap(vt[0] + vt[2] * 0.25, vt[1]);
+  const vel = +(await notesOf())[2].split(',')[3];
+  check(vel > 25 && vel < 40, `the slider sets its velocity (${vel})`);
+  await tapEl('del');
+  check((await notesOf()).length === 2, 'Del deletes the selected note');
+  // A drag on empty space scrolls and never adds a note.
+  const vBefore = (await debug()).rollView;
+  const e0 = await cell(5000, 50);
+  await drag(e0, [e0[0], e0[1] + 120]);
+  const vAfter = (await debug()).rollView;
+  check((await notesOf()).length === 2 && vAfter.top !== vBefore.top, `dragging empty space scrolls without adding notes (top ${vBefore.top.toFixed(1)} -> ${vAfter.top.toFixed(1)})`);
+  // Pinch: two fingers spreading zoom time in.
+  const pc = await evaluate("(() => { const b = document.getElementById('roll').getBoundingClientRect(); return [b.x + b.width / 2 + 22, b.y + b.height / 2]; })()");
+  await touch('touchStart', [{ id: 1, x: pc[0] - 40, y: pc[1] }]);
+  await touch('touchStart', [{ id: 1, x: pc[0] - 40, y: pc[1] }, { id: 2, x: pc[0] + 40, y: pc[1] }]);
+  for (let k = 1; k <= 6; k++) {
+    await touch('touchMove', [{ id: 1, x: pc[0] - 40 - 15 * k, y: pc[1] }, { id: 2, x: pc[0] + 40 + 15 * k, y: pc[1] }]);
+    await sleep(20);
+  }
+  await touch('touchEnd', []);
+  await sleep(150);
+  const zoomed = (await debug()).rollView;
+  check(zoomed.tpp < vAfter.tpp * 0.7 && (await notesOf()).length === 2, `a pinch zooms time (${vAfter.tpp.toFixed(1)} -> ${zoomed.tpp.toFixed(1)} ticks/px)`);
+  await tapEl('fit');
+
+  // Play: one note on beat 3 (1 s in at 120 bpm): silence before it, sound after it.
+  await tapEl('clear');
+  await tapEl('clear');
+  check((await notesOf()).length === 0, 'Clear (asked twice) empties the pattern');
+  for (const [t, p] of [[1920, 60], [2880, 64], [3840, 67], [4800, 72], [5760, 67], [6720, 64]]) {
+    c = await cell(t, p, 60);
+    await tap(c[0], c[1]);
+  }
+  await sleep(1200);
+  await evaluate('window.pocket.resetHeard()');
+  await tapEl('play');
+  await sleep(650);
+  const early = (await debug()).heard;
+  await evaluate('window.pocket.resetHeard()');
+  await sleep(800);
+  d = await debug();
+  check(d.playing && early < 0.003 && d.heard > 0.01, `the pattern plays in time: silent before beat 3 (${early.toFixed(4)}), sounding after (${d.heard.toFixed(3)})`);
+  check(d.tick !== null && d.tick > 960, `the playhead moves (${d.tick && d.tick.toFixed(0)})`);
+  if (shots) {
+    await sleep(500);
+    const { data } = await page('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(shots, 'roll-390x844.png'), Buffer.from(data, 'base64'));
+  }
+  // The browser and Edit sheets work while it plays.
+  await tapEl('pname');
+  await tapSel('#blist .brow', 3);
+  await sleep(500);
+  d = await debug();
+  check(d.playing && d.presetIndex === (d.list[3] ?? 3), `loading a preset while the pattern plays (${d.preset}): it keeps playing`);
+  await tapEl('bclose');
+  await tapEl('play');
+  await sleep(300);
+  check(!(await debug()).playing, 'Stop stops it');
+  await sleep(1500);
+  await evaluate('window.pocket.resetHeard()');
+  await sleep(400);
+  check((await debug()).heard < 0.003, `and nothing keeps sounding (${(await debug()).heard.toFixed(4)})`);
+
+  // Record from the keys: Rec from stopped counts in a bar, then what is played is written.
+  const countBefore = (await notesOf()).length;
+  await tapEl('rec');
+  await sleep(300);
+  check(!(await evaluate("document.getElementById('countin').hidden")), 'Rec from stopped counts in');
+  await sleep(2200);
+  const kc = await lowestC();
+  const kp = await keyPoint(kc + 2);
+  await touch('touchStart', [{ id: 4, x: kp[0], y: kp[1] }]);
+  await sleep(300);
+  await touch('touchEnd', []);
+  await sleep(600);
+  await tapEl('play');
+  await sleep(400);
+  const recNotes = (await debug()).notes;
+  check(recNotes.length === countBefore + 1 && recNotes.some((n) => n[2] === kc + 2), `a key played while recording is written into the pattern (${recNotes.map((n) => n.join(','))})`);
+  const recorded = recNotes.find((n) => n[2] === kc + 2);
+  check(recorded && recorded[0] % 240 === 0, `quantized to the grid (start ${recorded && recorded[0]})`);
+  await tapEl('rec');
+  check(!(await debug()).armed, 'Rec off');
+
+  // Landscape: the roll takes the keys' place.
+  await phone(844, 390);
+  await sleep(500);
+  const kbShown = await evaluate("getComputedStyle(document.getElementById('kb')).display !== 'none'");
+  check(!kbShown && (await debug()).view === 'roll', 'landscape: the roll in place of the keys');
+  await tapEl('fit');
+  await tapEl('play');
+  await sleep(1300);
+  if (shots) {
+    const { data } = await page('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(shots, 'roll-844x390.png'), Buffer.from(data, 'base64'));
+  }
+  await tapEl('play');
+  await tapEl('view');
+  check((await debug()).view === 'keys', 'Keys brings the keys back');
+  const kept = await notesOf();
+
+  // A reload keeps the pattern, its tempo and length.
+  await page('Page.reload', {});
+  await sleep(800);
+  await until('the page reloads', async () => (await evaluate("!!(document.getElementById('start') && document.getElementById('start').classList.contains('ready') && window.pocket && window.pocket.debug().state === 'none')")));
+  const reloaded = await notesOf();
+  check(JSON.stringify(reloaded) === JSON.stringify(kept), `the pattern survives a reload (${kept.length} notes: ${kept} / ${reloaded})`);
+  await tap(422, 195);
+  await until('the sound starts again', async () => (await debug()).state === 'running');
+  await holdOne();
 
   // Full screen, where the browser has it.
   if (!(await evaluate("document.getElementById('fs').hidden"))) {

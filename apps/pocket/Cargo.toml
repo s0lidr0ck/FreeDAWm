@@ -15,6 +15,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 soundcraft-dsp.workspace = true
+# The desktop's MIDI note type and quantize, so a pattern is a desktop clip's notes as they are.
+soundcraft-midi.workspace = true
 # Reading the presets' JSON for the browser and writing edits back (already used by soundcraft-dsp).
 serde_json.workspace = true
 

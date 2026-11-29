@@ -36,6 +36,8 @@ class PocketProcessor extends AudioWorkletProcessor {
     this.ring = new Float64Array(RING);
     this.peakAll = 0;
     this.pending = null; // a synth/preset switch waiting for its fade-out
+    this.untilPos = 0;
+    this.wasPlaying = false;
     this.fade = 0;
     this.reset();
     this.port.onmessage = (e) => this.message(e.data);
@@ -70,6 +72,40 @@ class PocketProcessor extends AudioWorkletProcessor {
     } else if (m.param) this.x.set_param(m.param[0], m.param[1], m.param[2]);
     else if (m.panic) this.x.all_off();
     else if (m.reset) this.reset();
+    else if (m.aud_on !== undefined) this.x.preview_on(m.aud_on, m.vel === undefined ? 100 : m.vel);
+    else if (m.aud_off !== undefined) this.x.preview_off(m.aud_off);
+    else if (m.pattern) {
+      // The pattern's notes into the module's own room for them (made beforehand: no allocation).
+      const n = m.pattern.length / 4;
+      const ptr = this.x.seq_stage(n);
+      if (ptr) new Float64Array(this.x.memory.buffer, ptr, n * 4).set(m.pattern);
+      this.x.seq_load(m.length);
+    } else if (m.tempo !== undefined) this.x.seq_tempo(m.tempo);
+    else if (m.play !== undefined) {
+      this.x.seq_play(m.play ? 1 : 0);
+      this.untilPos = 0;
+    } else if (m.stop) {
+      this.x.seq_stop();
+      this.untilPos = 0;
+    } else if (m.click !== undefined) this.x.seq_click(m.click ? 1 : 0);
+    else if (m.record !== undefined) this.x.seq_record(m.record ? 1 : 0, m.delay || 0);
+  }
+
+  // Where the pattern is, for the page's playhead (the tick at the start of the next block and
+  // that block's first frame), and the notes recorded from the keys.
+  transport(frames) {
+    if (--this.untilPos > 0) return;
+    this.untilPos = 8;
+    const playing = this.x.seq_playing() === 1;
+    if (playing || this.wasPlaying) this.port.postMessage({ pos: this.x.seq_pos(), frame: currentFrame + frames, playing });
+    this.wasPlaying = playing;
+    const n = this.x.rec_count();
+    if (n > 0) {
+      const rec = [];
+      for (let i = 0; i < n; i++) rec.push([0, 1, 2, 3].map((f) => this.x.rec_get(i, f)));
+      this.x.rec_clear();
+      this.port.postMessage({ rec });
+    }
   }
 
   process(_inputs, outputs) {
@@ -125,6 +161,7 @@ class PocketProcessor extends AudioWorkletProcessor {
       this.winMs = 0;
       this.winBlocks = 0;
     }
+    this.transport(frames);
     if (--this.untilReport <= 0) {
       this.untilReport = this.every;
       let sum = 0;

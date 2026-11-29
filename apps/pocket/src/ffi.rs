@@ -11,6 +11,7 @@ use crate::browse;
 use crate::edit::{Change, Edit};
 use crate::engine::{self, Engine};
 use crate::keys::{self, Layout, Mode};
+use crate::pattern::{self, Roll};
 use std::cell::RefCell;
 
 thread_local! {
@@ -34,6 +35,12 @@ thread_local! {
     static EDIT: RefCell<Option<Edit>> = const { RefCell::new(None) };
     /// The last parameter changes: index, value per change, read with `changes_ptr`.
     static CHANGES: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    /// The pattern and the piano roll (the page's instance).
+    static ROLL: RefCell<Option<Roll>> = const { RefCell::new(None) };
+    /// The roll's notes for drawing and for the audio thread: start, length, pitch, velocity.
+    static NOTES: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    /// Tap-tempo times, seconds.
+    static TAPS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
 }
 
 fn set_text(s: &str) -> u32 {
@@ -280,12 +287,15 @@ pub extern "C" fn input_buf(len: u32) -> *mut u8 {
     INPUT.with(|t| match t.try_borrow_mut() {
         Ok(mut t) => {
             t.clear();
-            t.resize(idx(len).min(4096), 0);
+            t.resize(idx(len).min(MAX_INPUT), 0);
             t.as_mut_ptr()
         }
         Err(_) => std::ptr::null_mut(),
     })
 }
+
+/// The most text the page hands in at once (a pattern of many notes as JSON).
+pub const MAX_INPUT: usize = 1 << 20;
 
 fn input_text() -> String {
     INPUT.with(|t| t.try_borrow().map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default())
@@ -483,4 +493,332 @@ pub extern "C" fn edit_json() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn set_param(synth: u32, index: u32, value: f32) -> u32 {
     with_engine(0, |e| u32::from(e.synth_index == idx(synth) && e.set_param_index(idx(index), value)))
+}
+
+// --- the pattern's player (the audio thread's instance) ---------------------------------------
+
+/// Room for `n` pattern notes (4 numbers each: start, length, pitch, velocity); the page writes
+/// them there, then calls `seq_load`. Never more than the player was made for.
+#[unsafe(no_mangle)]
+pub extern "C" fn seq_stage(n: u32) -> *mut f64 {
+    with_engine(std::ptr::null_mut(), |e| {
+        e.seq.stage(idx(n));
+        e.seq.staging.as_mut_ptr()
+    })
+}
+
+/// Takes the staged notes as the pattern, `length` ticks long.
+#[unsafe(no_mangle)]
+pub extern "C" fn seq_load(length: f64) {
+    with_engine((), |e| e.seq.load_staged(if length.is_finite() { length as i64 } else { 0 }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn seq_tempo(bpm: f32) {
+    with_engine((), |e| e.seq.set_tempo(bpm));
+}
+
+/// Plays the pattern from its start (1: after a bar of count-in).
+#[unsafe(no_mangle)]
+pub extern "C" fn seq_play(count_in: u32) {
+    with_engine((), |e| e.play(count_in != 0));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn seq_stop() {
+    with_engine((), Engine::stop);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn seq_click(on: u32) {
+    with_engine((), |e| e.seq.click = on != 0);
+}
+
+/// Records the keys into the pattern (1) or not (0); `delay` is the output's delay in seconds.
+#[unsafe(no_mangle)]
+pub extern "C" fn seq_record(on: u32, delay: f64) {
+    with_engine((), |e| {
+        e.seq.recording = on != 0;
+        e.seq.rec_delay = if delay.is_finite() { delay.clamp(0.0, 1.0) } else { 0.0 };
+    });
+}
+
+/// Where the next block starts, in ticks (below 0 while counting in).
+#[unsafe(no_mangle)]
+pub extern "C" fn seq_pos() -> f64 {
+    with_engine(0.0, |e| e.seq.pos())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn seq_playing() -> u32 {
+    with_engine(0, |e| u32::from(e.seq.playing))
+}
+
+/// How many recorded notes wait for the page.
+#[unsafe(no_mangle)]
+pub extern "C" fn rec_count() -> u32 {
+    with_engine(0, |e| u32::try_from(e.seq.recorded().len()).unwrap_or(0))
+}
+
+/// Recorded note `i`'s `field`: 0 pitch, 1 start, 2 length, 3 velocity.
+#[unsafe(no_mangle)]
+pub extern "C" fn rec_get(i: u32, field: u32) -> f64 {
+    with_engine(0.0, |e| {
+        e.seq.recorded().get(idx(i)).map_or(0.0, |&(p, s, l, v)| match field {
+            0 => f64::from(p),
+            1 => s as f64,
+            2 => l as f64,
+            _ => f64::from(v),
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rec_clear() {
+    with_engine((), |e| e.seq.clear_recorded());
+}
+
+// --- the pattern and the piano roll (the page's instance) -------------------------------------
+
+fn with_roll<R>(f: impl FnOnce(&mut Roll) -> R) -> Option<R> {
+    ROLL.with(|r| {
+        let mut r = r.try_borrow_mut().ok()?;
+        Some(f(r.get_or_insert_with(Roll::default)))
+    })
+}
+
+/// Restores the pattern from the JSON the page put in `input_buf`: 1 if it read.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_load() -> u32 {
+    let json = input_text();
+    with_roll(|r| u32::from(r.load_json(&json))).unwrap_or(0)
+}
+
+/// The pattern as JSON (the desktop's note format), as text.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_json() -> u32 {
+    set_text(&with_roll(|r| r.to_json()).unwrap_or_default())
+}
+
+/// The notes now, for drawing and for the audio thread; returns how many (read with
+/// `roll_notes_ptr`, 4 numbers each).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_notes() -> u32 {
+    let raw = with_roll(|r| r.raw()).unwrap_or_default();
+    let n = raw.len() / 4;
+    NOTES.with(|b| {
+        if let Ok(mut b) = b.try_borrow_mut() {
+            *b = raw;
+        }
+    });
+    u32::try_from(n).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_notes_ptr() -> *const f64 {
+    NOTES.with(|b| b.try_borrow().map_or(std::ptr::null(), |b| b.as_ptr()))
+}
+
+/// A setting or a piece of the view: 0 bars, 1 bpm, 2 grid, 3 snap, 4 selected (−1 none),
+/// 5 length in ticks, 6 x_tick, 7 ticks per px, 8 top pitch, 9 row px, 10 can undo, 11 can redo,
+/// 12 notes.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_get(field: u32) -> f64 {
+    with_roll(|r| match field {
+        0 => f64::from(r.bars),
+        1 => f64::from(r.bpm),
+        2 => r.grid as f64,
+        3 => f64::from(u8::from(r.snap)),
+        4 => r.selected.map_or(-1.0, |i| i as f64),
+        5 => r.length() as f64,
+        6 => r.view.x_tick,
+        7 => r.view.tpp,
+        8 => f64::from(r.view.top),
+        9 => f64::from(r.view.row),
+        10 => f64::from(u8::from(r.can_undo())),
+        11 => f64::from(u8::from(r.can_redo())),
+        _ => r.notes.len() as f64,
+    })
+    .unwrap_or(0.0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_resize(width: f32, height: f32) {
+    with_roll(|r| r.resize(width, height));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_fit() {
+    with_roll(Roll::fit);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_scroll(dx: f32, dy: f32) {
+    with_roll(|r| r.scroll(dx, dy));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_zoom(factor: f32, x: f32, fy: f32, y: f32) {
+    with_roll(|r| r.zoom(factor, x, fy, y));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_follow(tick: f64) {
+    with_roll(|r| r.follow(tick));
+}
+
+/// What is under (`x`, `y`): 0 nothing, 1 + 2i note i's body, 2 + 2i its right edge.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_hit(x: f32, y: f32) -> i32 {
+    with_roll(|r| r.hit(x, y).code()).unwrap_or(0)
+}
+
+/// The pitch row under `y`, or −1.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_pitch_at(y: f32) -> i32 {
+    with_roll(|r| r.view.pitch_at(y).map_or(-1, i32::from)).unwrap_or(-1)
+}
+
+/// A tap on an empty place: adds a note there; returns its index or −1.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_add(x: f32, y: f32) -> i32 {
+    with_roll(|r| r.add_at(x, y).and_then(|i| i32::try_from(i).ok()).unwrap_or(-1)).unwrap_or(-1)
+}
+
+/// Selects note `i` (−1: none).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_select(i: i32) {
+    with_roll(|r| r.select(usize::try_from(i).ok()));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_begin(i: u32) {
+    with_roll(|r| r.begin(idx(i)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_end() {
+    with_roll(Roll::end);
+}
+
+/// Drags note `i` by (`dx`, `dy`) px from the gesture's start; returns its pitch now (or −1).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_move(i: u32, dx: f32, dy: f32) -> i32 {
+    with_roll(|r| r.drag_move(idx(i), dx, dy).map_or(-1, i32::from)).unwrap_or(-1)
+}
+
+/// Drags note `i`'s right edge to `x`.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_edge(i: u32, x: f32) {
+    with_roll(|r| r.drag_edge(idx(i), x));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_delete(i: u32) -> u32 {
+    with_roll(|r| u32::from(r.delete(idx(i)))).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_velocity(i: u32, velocity: u32) {
+    with_roll(|r| r.set_velocity(idx(i), u8::try_from(velocity.min(127)).unwrap_or(100)));
+}
+
+/// Note `i`'s pitch (or −1).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_note_pitch(i: u32) -> i32 {
+    with_roll(|r| r.notes.get(idx(i)).map_or(-1, |n| i32::from(n.pitch))).unwrap_or(-1)
+}
+
+/// Note `i`'s velocity (or 0).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_note_velocity(i: u32) -> u32 {
+    with_roll(|r| r.notes.get(idx(i)).map_or(0, |n| u32::from(n.velocity))).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_clear() {
+    with_roll(Roll::clear);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_undo() -> u32 {
+    with_roll(|r| u32::from(r.undo())).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_redo() -> u32 {
+    with_roll(|r| u32::from(r.redo())).unwrap_or(0)
+}
+
+/// Sets the pattern's length in bars (1, 2, 4 or 8): 1 if it changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_bars(bars: u32) -> u32 {
+    with_roll(|r| u32::from(r.set_bars(bars))).unwrap_or(0)
+}
+
+/// Sets the grid (ticks: one of the offered sizes).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_grid(ticks: u32) {
+    with_roll(|r| {
+        if let Some((t, _)) = pattern::GRIDS.iter().find(|(t, _)| *t == i64::from(ticks)) {
+            r.grid = *t;
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_snap(on: u32) {
+    with_roll(|r| r.snap = on != 0);
+}
+
+/// Sets the tempo; returns it as kept (40–240).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_bpm(bpm: f32) -> f32 {
+    with_roll(|r| {
+        r.bpm = pattern::clamp_bpm(bpm);
+        r.bpm
+    })
+    .unwrap_or(120.0)
+}
+
+/// A tap of the tempo button at `now` seconds: the tempo from the last taps (also set), or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn tap(now: f64) -> f32 {
+    let bpm = TAPS.with(|t| {
+        let mut t = t.try_borrow_mut().ok()?;
+        t.push(now);
+        if t.len() > 8 {
+            t.remove(0);
+        }
+        pattern::tap_tempo(&t)
+    });
+    match bpm {
+        Some(b) => roll_bpm(b),
+        None => 0.0,
+    }
+}
+
+/// A note recorded from the keys: pitch, start and length (ticks), velocity, quantized to the
+/// grid when `quantize` is 1. 1 if added.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_recorded(pitch: u32, start: f64, length: f64, velocity: u32, quantize: u32) -> u32 {
+    let (Some(p), true, true) = (note(pitch), start.is_finite(), length.is_finite()) else { return 0 };
+    let v = u8::try_from(velocity.min(127)).unwrap_or(100);
+    with_roll(|r| u32::from(r.add_recorded(p, start as i64, length as i64, v, quantize != 0))).unwrap_or(0)
+}
+
+/// A note heard but not recorded (the roll's audition).
+#[unsafe(no_mangle)]
+pub extern "C" fn preview_on(n: u32, velocity: u32) {
+    if let Some(n) = note(n) {
+        let v = u8::try_from(velocity.min(127)).unwrap_or(engine::VELOCITY);
+        with_engine((), |e| e.preview_on(n, v));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn preview_off(n: u32) {
+    if let Some(n) = note(n) {
+        with_engine((), |e| e.preview_off(n));
+    }
 }

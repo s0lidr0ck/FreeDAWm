@@ -17,6 +17,8 @@ pub mod engine;
 pub mod honey;
 pub mod keys;
 pub mod limiter;
+pub mod pattern;
+pub mod sched;
 
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]

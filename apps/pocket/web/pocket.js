@@ -163,7 +163,7 @@
   const entryText = (i, field) => text(x.entry_text(i, field));
   const encoder = new TextEncoder();
   function putInput(str) {
-    const bytes = encoder.encode(str.slice(0, 200));
+    const bytes = encoder.encode(str).subarray(0, 1 << 20); // the module takes at most 1 MB
     const ptr = x.input_buf(bytes.length);
     if (ptr) new Uint8Array(x.memory.buffer, ptr, bytes.length).set(bytes);
   }
@@ -667,6 +667,7 @@
         ctx.onstatechange = showState;
         await ready;
         await resumed;
+        seqInit();
         benchSoon();
         setInterval(tick, 250);
         setInterval(listen, 50);
@@ -688,6 +689,8 @@
   $('start').addEventListener('click', start);
 
   function onWorklet(m) {
+    if (m.pos !== undefined) return onTransport(m);
+    if (m.rec) return onRecorded(m.rec);
     if (m.loaded) {
       st.switchMs = m.ms;
       return;
@@ -820,6 +823,591 @@
     $('rsum-t').classList.toggle('warn', high);
   }
 
+
+  // --- the pattern: transport, piano roll, recording ---------------------------------------------
+  //
+  // The page keeps the pattern (in the module's Roll: the desktop's note format, 960 ticks a beat)
+  // and sends it to the audio thread whenever it changes; the audio thread plays it on exact
+  // samples. Gestures on the roll: tap an empty place to add a note (on the finger lifting, so a
+  // scroll never adds one), tap a note to select it, double-tap to delete it, drag a note to move
+  // it, drag its right edge to change its length, drag empty space to scroll, pinch to zoom.
+
+  const roll = $('roll');
+  const STRIP = 44; // the pitch strip at the roll's left, px
+  const SLOP = 8; // px a finger may wander before a tap becomes a drag
+  const seq = {
+    playing: false,
+    armed: false,
+    view: 'keys',
+    follow: true,
+    pos: 0,
+    frame: 0,
+    posAt: 0,
+    click: false,
+    qrec: true,
+    dirty: false,
+  };
+  const rget = (f) => x.roll_get(f);
+  const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+  const isBlack = (p) => [1, 3, 6, 8, 10].includes(p % 12);
+
+  function notesNow() {
+    const n = x.roll_notes();
+    return new Float64Array(x.memory.buffer, x.roll_notes_ptr(), n * 4).slice();
+  }
+  // After every change: the audio thread gets the notes, the page redraws, the pattern is kept.
+  function patternChanged() {
+    sendPattern();
+    drawRoll();
+    showRollButtons();
+    savePatternSoon();
+  }
+  function sendPattern() {
+    if (!st.node) return;
+    const notes = notesNow();
+    st.node.port.postMessage({ pattern: notes, length: rget(5) }, [notes.buffer]);
+  }
+  let saveTimer = 0;
+  function savePatternSoon() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => store.set('pattern', text(x.roll_json())), 300);
+  }
+  function savePrefs() {
+    store.set('seqprefs', JSON.stringify({ click: seq.click, qrec: seq.qrec, view: seq.view }));
+  }
+
+  function rollInit() {
+    const saved = store.get('pattern');
+    if (saved) {
+      putInput(saved);
+      x.roll_load();
+    }
+    try {
+      const p = JSON.parse(store.get('seqprefs') || '{}') || {};
+      seq.click = !!p.click;
+      seq.qrec = p.qrec !== false;
+      if (p.view === 'roll') seq.view = 'roll';
+    } catch (_) {
+      /* defaults */
+    }
+    const grid = $('grid');
+    grid.textContent = '';
+    for (const [t, name] of [[960, '1/4'], [480, '1/8'], [240, '1/16'], [120, '1/32'], [640, '1/4T'], [320, '1/8T'], [160, '1/16T']]) {
+      const o = document.createElement('option');
+      o.value = String(t);
+      o.textContent = name;
+      grid.append(o);
+    }
+    grid.value = String(rget(2));
+    $('bars').value = String(rget(0));
+    $('bpm').value = String(Math.round(rget(1)));
+    showView();
+    showRollButtons();
+  }
+
+  function seqInit() {
+    sendPattern();
+    st.node.port.postMessage({ tempo: rget(1) });
+    st.node.port.postMessage({ click: seq.click });
+  }
+
+  function showRollButtons() {
+    if (!x) return;
+    $('snap').setAttribute('aria-pressed', String(rget(3) === 1));
+    $('qrec').setAttribute('aria-pressed', String(seq.qrec));
+    $('click').setAttribute('aria-pressed', String(seq.click));
+    $('undo').disabled = rget(10) !== 1;
+    $('redo').disabled = rget(11) !== 1;
+    const sel = rget(4);
+    $('del').disabled = sel < 0;
+    $('velrow').hidden = sel < 0;
+    if (sel >= 0) showVelocity(x.roll_note_velocity(sel));
+    $('play').setAttribute('aria-pressed', String(seq.playing));
+    $('play').innerHTML = seq.playing ? '&#9632;' : '&#9654;';
+    $('rec').setAttribute('aria-pressed', String(seq.armed));
+  }
+
+  function showView() {
+    document.body.classList.toggle('rollview', seq.view === 'roll');
+    $('rollpane').hidden = seq.view !== 'roll';
+    $('view').textContent = seq.view === 'roll' ? 'Keys' : 'Roll';
+    $('view').setAttribute('aria-label', seq.view === 'roll' ? 'Show only the keys' : 'Show the piano roll');
+    requestAnimationFrame(() => {
+      sizeRoll();
+      layoutKeys();
+    });
+  }
+  $('view').addEventListener('click', () => {
+    seq.view = seq.view === 'roll' ? 'keys' : 'roll';
+    savePrefs();
+    showView();
+  });
+
+  // --- transport ---
+  function play(countIn) {
+    if (!st.node) return;
+    seq.playing = true;
+    seq.follow = true;
+    if (seq.armed) setRecording(true);
+    st.node.port.postMessage({ play: !!countIn });
+    showRollButtons();
+  }
+  function stop() {
+    if (!st.node) return;
+    seq.playing = false;
+    setRecording(false);
+    st.node.port.postMessage({ stop: 1 });
+    $('countin').hidden = true;
+    showRollButtons();
+    drawRoll();
+  }
+  function setRecording(on) {
+    if (!st.node) return;
+    // The player plays to what they hear: their notes are written that much earlier.
+    const delay = on && st.ctx ? (st.ctx.baseLatency || 0) + (st.ctx.outputLatency || 0) : 0;
+    st.node.port.postMessage({ record: on, delay });
+  }
+  $('play').addEventListener('click', () => (seq.playing ? stop() : play(seq.armed)));
+  $('rec').addEventListener('click', () => {
+    seq.armed = !seq.armed;
+    if (seq.playing) setRecording(seq.armed);
+    else if (seq.armed) play(true); // from stopped: a bar of count-in, then recording
+    showRollButtons();
+  });
+  $('click').addEventListener('click', () => {
+    seq.click = !seq.click;
+    if (st.node) st.node.port.postMessage({ click: seq.click });
+    savePrefs();
+    showRollButtons();
+  });
+  function setTempo(bpm) {
+    const kept = x.roll_bpm(bpm);
+    $('bpm').value = String(Math.round(kept));
+    if (st.node) st.node.port.postMessage({ tempo: kept });
+    savePatternSoon();
+  }
+  $('bpm').addEventListener('change', (e) => setTempo(Number(e.target.value)));
+  $('tap').addEventListener('click', () => {
+    const bpm = x.tap(performance.now() / 1000);
+    if (bpm > 0) setTempo(bpm);
+  });
+  $('bars').addEventListener('change', (e) => {
+    x.roll_bars(Number(e.target.value));
+    x.roll_resize(roll.clientWidth - STRIP, roll.clientHeight);
+    patternChanged();
+  });
+  $('grid').addEventListener('change', (e) => {
+    x.roll_grid(Number(e.target.value));
+    savePatternSoon();
+    drawRoll();
+  });
+  $('snap').addEventListener('click', () => {
+    x.roll_snap(rget(3) === 1 ? 0 : 1);
+    savePatternSoon();
+    showRollButtons();
+  });
+  $('qrec').addEventListener('click', () => {
+    seq.qrec = !seq.qrec;
+    savePrefs();
+    showRollButtons();
+  });
+  $('undo').addEventListener('click', () => {
+    if (x.roll_undo()) patternChanged();
+  });
+  $('redo').addEventListener('click', () => {
+    if (x.roll_redo()) patternChanged();
+  });
+  $('fit').addEventListener('click', () => {
+    x.roll_fit();
+    seq.follow = true;
+    drawRoll();
+  });
+  $('del').addEventListener('click', () => {
+    const sel = rget(4);
+    if (sel >= 0 && x.roll_delete(sel)) patternChanged();
+  });
+  // Clear asks once: the button turns red, a second tap within three seconds clears.
+  let clearTimer = 0;
+  $('clear').addEventListener('click', () => {
+    const b = $('clear');
+    if (!b.classList.contains('sure')) {
+      b.classList.add('sure');
+      b.textContent = 'Sure?';
+      clearTimer = setTimeout(() => {
+        b.classList.remove('sure');
+        b.textContent = 'Clear';
+      }, 3000);
+      return;
+    }
+    clearTimeout(clearTimer);
+    b.classList.remove('sure');
+    b.textContent = 'Clear';
+    x.roll_clear();
+    patternChanged();
+  });
+
+  // --- the playhead ---
+  function onTransport(m) {
+    seq.pos = m.pos;
+    seq.frame = m.frame;
+    seq.posAt = performance.now();
+    if (!m.playing && seq.playing) {
+      seq.playing = false;
+      showRollButtons();
+    }
+  }
+  // The tick being heard now: the audio thread's last report moved on by the audio clock, less
+  // the output's delay.
+  function tickNow() {
+    if (!st.ctx || !seq.playing) return null;
+    const sr = st.ctx.sampleRate;
+    const tps = (rget(1) * 960) / 60 / sr;
+    const lat = ((st.ctx.baseLatency || 0) + (st.ctx.outputLatency || 0)) * sr;
+    return seq.pos + (st.ctx.currentTime * sr - seq.frame - lat) * tps;
+  }
+  function animate() {
+    if (seq.playing) {
+      const t = tickNow();
+      if (t !== null) {
+        const len = rget(5);
+        const ci = $('countin');
+        if (t < 0) {
+          ci.hidden = false;
+          ci.textContent = String(Math.min(4, Math.floor((t + 3840) / 960) + 1));
+        } else ci.hidden = true;
+        if (t >= 0 && seq.follow && seq.view === 'roll') x.roll_follow(t % len);
+      }
+      drawRoll();
+    }
+    requestAnimationFrame(animate);
+  }
+
+  // --- recorded notes from the keys ---
+  function onRecorded(rec) {
+    for (const [p, start, len, vel] of rec) x.roll_recorded(p, start, len, vel, seq.qrec ? 1 : 0);
+    patternChanged();
+  }
+
+  // --- drawing ---
+  let dpr = 1;
+  function sizeRoll() {
+    if (seq.view !== 'roll') return;
+    dpr = window.devicePixelRatio || 1;
+    const w = roll.clientWidth;
+    const h = roll.clientHeight;
+    if (!w || !h) return;
+    roll.width = Math.round(w * dpr);
+    roll.height = Math.round(h * dpr);
+    const first = !seq.sized;
+    x.roll_resize(w - STRIP, h);
+    if (first) {
+      x.roll_fit();
+      seq.sized = true;
+    }
+    drawRoll();
+  }
+  new ResizeObserver(() => sizeRoll()).observe($('rollbox'));
+
+  function drawRoll() {
+    if (!x || seq.view !== 'roll' || !roll.width) return;
+    const g = roll.getContext('2d');
+    const W = roll.width / dpr;
+    const H = roll.height / dpr;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const xt = rget(6);
+    const tpp = rget(7);
+    const top = rget(8);
+    const row = rget(9);
+    const len = rget(5);
+    const grid = rget(2);
+    const X = (t) => STRIP + (t - xt) / tpp;
+    const Y = (p) => (top - p - 1) * row;
+    g.fillStyle = '#18181a';
+    g.fillRect(0, 0, W, H);
+    // Rows, shaded like the keys.
+    const pHi = Math.min(127, Math.ceil(top));
+    const pLo = Math.max(0, Math.floor(top - H / row) - 1);
+    for (let p = pLo; p <= pHi; p++) {
+      const y = Y(p);
+      g.fillStyle = isBlack(p) ? '#1f1f22' : '#28282b';
+      g.fillRect(STRIP, y, W - STRIP, row);
+      if (p % 12 === 0) {
+        g.fillStyle = '#3c3c40';
+        g.fillRect(STRIP, y + row - 1, W - STRIP, 1);
+      }
+    }
+    // Past the pattern's end.
+    const endX = X(len);
+    if (endX < W) {
+      g.fillStyle = 'rgba(0,0,0,.45)';
+      g.fillRect(Math.max(STRIP, endX), 0, W - Math.max(STRIP, endX), H);
+    }
+    // The grid: its lines faint, beats stronger, bars strongest.
+    const t0 = Math.max(0, Math.floor(xt / grid) * grid);
+    const t1 = Math.min(len, xt + (W - STRIP) * tpp);
+    const step = grid / tpp < 5 ? 960 : grid;
+    for (let t = t0 - (t0 % step); t <= t1; t += step) {
+      const lx = Math.round(X(t)) + 0.5;
+      if (lx < STRIP) continue;
+      g.fillStyle = t % 3840 === 0 ? '#5a5a60' : t % 960 === 0 ? '#3d3d42' : '#2e2e33';
+      g.fillRect(lx, 0, 1, H);
+      if (t % 3840 === 0) {
+        g.fillStyle = '#8a8a90';
+        g.font = '10px system-ui, sans-serif';
+        g.fillText(String(t / 3840 + 1), lx + 3, 11);
+      }
+    }
+    // Notes: brighter when louder; the selected one outlined, with a grip on its right edge.
+    const notes = notesNow();
+    const sel = rget(4);
+    for (let i = 0; i < notes.length / 4; i++) {
+      const [start, nl, p, vel] = notes.subarray(i * 4, i * 4 + 4);
+      const nx = X(start);
+      const nw = Math.max(3, nl / tpp);
+      const ny = Y(p);
+      if (nx > W || nx + nw < STRIP || ny > H || ny + row < 0) continue;
+      const a = 0.45 + (0.55 * vel) / 127;
+      g.fillStyle = i === sel ? `rgba(143,184,226,${a})` : `rgba(64,132,196,${a})`;
+      g.fillRect(Math.max(STRIP, nx) + 0.5, ny + 1, nw - 1 - Math.max(0, STRIP - nx), row - 2);
+      if (i === sel) {
+        g.strokeStyle = '#ffffff';
+        g.lineWidth = 1.5;
+        g.strokeRect(nx + 0.5, ny + 1, nw - 1, row - 2);
+        g.fillStyle = '#ffffff';
+        g.fillRect(nx + nw - 5, ny + row * 0.25, 3, row * 0.5);
+      }
+    }
+    // The playhead.
+    const t = tickNow();
+    if (t !== null && t >= 0) {
+      const px = X(t % len);
+      if (px >= STRIP && px <= W) {
+        g.fillStyle = '#68dc78';
+        g.fillRect(px - 1, 0, 2, H);
+      }
+    }
+    // The pitch strip (does not scroll sideways): tap it to hear a pitch.
+    for (let p = pLo; p <= pHi; p++) {
+      const y = Y(p);
+      g.fillStyle = isBlack(p) ? '#161617' : '#d8d8d6';
+      g.fillRect(0, y, STRIP - 2, row - (isBlack(p) ? 1 : 1));
+      if (p % 12 === 0 && row >= 11) {
+        g.fillStyle = '#4a4a4c';
+        g.font = `${Math.min(12, row - 2)}px system-ui, sans-serif`;
+        g.fillText(NAMES[p % 12] + (Math.floor(p / 12) - 1), 4, y + row - 3);
+      }
+    }
+    if (strip.on >= 0) {
+      g.fillStyle = 'rgba(64,132,196,.8)';
+      g.fillRect(0, Y(strip.on), STRIP - 2, row - 1);
+    }
+  }
+
+  // --- touches on the roll ---
+  const touches = new Map(); // pointerId -> {x, y}
+  let gesture = null; // {kind, id, x0, y0, hit, note, lastX, lastY, pitch}
+  const strip = { on: -1, id: null };
+  let lastTap = { t: 0, note: -1 };
+  const local = (e) => {
+    const r = roll.getBoundingClientRect();
+    return [e.clientX - r.left, e.clientY - r.top];
+  };
+  function audition(p, ms) {
+    if (!st.node || p < 0) return;
+    st.node.port.postMessage({ aud_on: p });
+    setTimeout(() => st.node.port.postMessage({ aud_off: p }), ms);
+  }
+  function stripTo(p) {
+    if (p === strip.on) return;
+    if (strip.on >= 0 && st.node) st.node.port.postMessage({ aud_off: strip.on });
+    strip.on = p;
+    if (p >= 0 && st.node) st.node.port.postMessage({ aud_on: p });
+    drawRoll();
+  }
+  function pinchState() {
+    const [a, b] = [...touches.values()];
+    return { dx: Math.abs(a.x - b.x), dy: Math.abs(a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+  }
+  function endDrag() {
+    if (gesture && (gesture.kind === 'move' || gesture.kind === 'edge')) {
+      x.roll_end();
+      if (gesture.pitch >= 0 && st.node) st.node.port.postMessage({ aud_off: gesture.pitch });
+      patternChanged();
+    }
+  }
+
+  roll.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (!x) return;
+    try {
+      roll.setPointerCapture(e.pointerId);
+    } catch (_) {
+      /* not every pointer can be captured */
+    }
+    const [lx, ly] = local(e);
+    touches.set(e.pointerId, { x: lx, y: ly });
+    if (touches.size === 2) {
+      // A second finger: pinch (whatever the first was doing ends here).
+      endDrag();
+      stripTo(-1);
+      gesture = { kind: 'pinch', last: pinchState() };
+      return;
+    }
+    if (touches.size > 2) return;
+    if (lx < STRIP) {
+      strip.id = e.pointerId;
+      stripTo(x.roll_pitch_at(ly));
+      gesture = { kind: 'strip', id: e.pointerId };
+      return;
+    }
+    gesture = { kind: 'pending', id: e.pointerId, x0: lx, y0: ly, lastX: lx, lastY: ly, hit: x.roll_hit(lx - STRIP, ly), pitch: -1 };
+  });
+
+  roll.addEventListener('pointermove', (e) => {
+    if (!touches.has(e.pointerId) || !gesture) return;
+    const [lx, ly] = local(e);
+    touches.set(e.pointerId, { x: lx, y: ly });
+    if (gesture.kind === 'pinch') {
+      if (touches.size < 2) return;
+      const now = pinchState();
+      const last = gesture.last;
+      const fx = last.dx > 30 && now.dx > 30 ? now.dx / last.dx : 1;
+      const fy = last.dy > 30 && now.dy > 30 ? now.dy / last.dy : 1;
+      x.roll_zoom(fx, now.cx - STRIP, fy, now.cy);
+      x.roll_scroll(now.cx - last.cx, now.cy - last.cy);
+      gesture.last = now;
+      seq.follow = false;
+      drawRoll();
+      return;
+    }
+    if (gesture.id !== e.pointerId) return;
+    if (gesture.kind === 'strip') {
+      stripTo(x.roll_pitch_at(ly));
+      return;
+    }
+    if (gesture.kind === 'pending') {
+      if (Math.hypot(lx - gesture.x0, ly - gesture.y0) < SLOP) return;
+      const h = gesture.hit;
+      if (h > 0) {
+        const i = Math.floor((h - 1) / 2);
+        gesture.note = i;
+        gesture.kind = h % 2 === 1 ? 'move' : 'edge';
+        x.roll_begin(i);
+        gesture.pitch = x.roll_note_pitch(i);
+        if (gesture.kind === 'move' && st.node) st.node.port.postMessage({ aud_on: gesture.pitch });
+        showRollButtons();
+      } else gesture.kind = 'scroll';
+    }
+    if (gesture.kind === 'move') {
+      const p = x.roll_move(gesture.note, lx - gesture.x0, ly - gesture.y0);
+      if (p >= 0 && p !== gesture.pitch && st.node) {
+        // Hear the pitch change while dragging.
+        st.node.port.postMessage({ aud_off: gesture.pitch });
+        st.node.port.postMessage({ aud_on: p });
+        gesture.pitch = p;
+      }
+      drawRoll();
+    } else if (gesture.kind === 'edge') {
+      x.roll_edge(gesture.note, lx - STRIP);
+      drawRoll();
+    } else if (gesture.kind === 'scroll') {
+      x.roll_scroll(lx - gesture.lastX, ly - gesture.lastY);
+      seq.follow = false;
+      drawRoll();
+    }
+    gesture.lastX = lx;
+    gesture.lastY = ly;
+  });
+
+  const rollUp = (e) => {
+    if (!touches.has(e.pointerId)) return;
+    touches.delete(e.pointerId);
+    if (!gesture) return;
+    if (gesture.kind === 'pinch') {
+      if (touches.size === 0) gesture = null;
+      return;
+    }
+    if (gesture.id !== e.pointerId) return;
+    if (gesture.kind === 'strip') stripTo(-1);
+    else if (gesture.kind === 'pending' && e.type === 'pointerup') {
+      // A tap: on a note, select it (twice quickly: delete it); on an empty place, add a note.
+      const h = gesture.hit;
+      if (h > 0) {
+        const i = Math.floor((h - 1) / 2);
+        const now = performance.now();
+        if (lastTap.note === i && now - lastTap.t < 350) {
+          x.roll_delete(i);
+          lastTap = { t: 0, note: -1 };
+          patternChanged();
+        } else {
+          x.roll_select(i);
+          lastTap = { t: now, note: i };
+          audition(x.roll_note_pitch(i), 200);
+          showRollButtons();
+          drawRoll();
+        }
+      } else {
+        const i = x.roll_add(gesture.x0 - STRIP, gesture.y0);
+        if (i >= 0) {
+          lastTap = { t: performance.now(), note: i };
+          audition(x.roll_note_pitch(i), 250);
+          patternChanged();
+        } else {
+          x.roll_select(-1);
+          showRollButtons();
+          drawRoll();
+        }
+      }
+    } else endDrag();
+    gesture = null;
+  };
+  roll.addEventListener('pointerup', rollUp);
+  roll.addEventListener('pointercancel', rollUp);
+  roll.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // --- velocity of the selected note ---
+  function showVelocity(v) {
+    const pos = (v - 1) / 126;
+    const t = $('veltrack');
+    t.querySelector('.sfill').style.width = pos * 100 + '%';
+    t.querySelector('.sthumb').style.left = pos * 100 + '%';
+    $('velval').textContent = String(v);
+  }
+  {
+    const t = $('veltrack');
+    let on = false;
+    const set = (e) => {
+      const r = t.getBoundingClientRect();
+      const v = Math.round(1 + 126 * Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)));
+      const sel = rget(4);
+      if (sel < 0) return;
+      x.roll_velocity(sel, v);
+      showVelocity(v);
+      drawRoll();
+    };
+    t.addEventListener('pointerdown', (e) => {
+      const sel = rget(4);
+      if (sel < 0) return;
+      on = true;
+      try {
+        t.setPointerCapture(e.pointerId);
+      } catch (_) {
+        /* fine */
+      }
+      x.roll_begin(sel);
+      set(e);
+    });
+    t.addEventListener('pointermove', (e) => on && set(e));
+    const up = () => {
+      if (!on) return;
+      on = false;
+      x.roll_end();
+      patternChanged();
+    };
+    t.addEventListener('pointerup', up);
+    t.addEventListener('pointercancel', up);
+  }
+
   // --- start-up ------------------------------------------------------------------------------------
 
   async function boot() {
@@ -836,7 +1424,9 @@
     st.controls = x.edit_open(st.synth, st.preset);
     buildSynths();
     showPreset();
+    rollInit();
     layoutKeys();
+    requestAnimationFrame(animate);
     $('start').classList.add('ready');
     say('Tap to start', 'Then play the keys. Use wired headphones or the speaker: Bluetooth adds its own delay.');
   }
@@ -857,6 +1447,13 @@
       mode: st.mode === 0 ? 'honeycomb' : 'piano',
       fullscreen: !!fsEl(),
       browserOpen: isOpen('browser'),
+      view: seq.view,
+      playing: seq.playing,
+      armed: seq.armed,
+      tick: tickNow(),
+      notes: x ? (() => { const f = notesNow(); return Array.from({ length: f.length / 4 }, (_, i) => Array.from(f.subarray(i * 4, i * 4 + 4))); })() : [],
+      selected: x ? rget(4) : -1,
+      rollView: x ? { xTick: rget(6), tpp: rget(7), top: rget(8), row: rget(9), bars: rget(0), bpm: rget(1), grid: rget(2) } : null,
       editorOpen: isOpen('editor'),
       scope: st.scope,
       list: x ? filtered() : [],
