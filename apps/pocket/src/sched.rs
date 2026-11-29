@@ -2,7 +2,8 @@
 //! inside the block and at which sample, so timing is sample-accurate whatever the page is doing.
 //! It loops the pattern (every note still sounding is let go at the loop's end), follows tempo
 //! changes from the next block, plays a click on the beats (and a bar of count-in before
-//! recording), and records notes played on the keys while it runs.
+//! recording), and records notes played on the keys while it runs. Every note belongs to a layer
+//! (up to [`crate::idea::MAX_LAYERS`]); its events say which, so each layer's synth gets its own.
 //!
 //! Nothing here allocates once made: the notes, the sounding notes and the recorded notes live in
 //! storage sized when the player is made.
@@ -15,17 +16,21 @@ const MAX_ACTIVE: usize = 256;
 const MAX_EVENTS: usize = 512;
 /// Recorded notes waiting for the page, at most.
 const MAX_RECORDED: usize = 256;
+/// Numbers per staged note: start, length, pitch, velocity, layer.
+pub const STRIDE: usize = 5;
 
 /// Something the player wants done at a sample of the block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
-    /// Let go of `pitch` (sorted before note-ons at the same sample).
+    /// Let go of `pitch` on `layer` (sorted before note-ons at the same sample).
     Off {
         at: usize,
+        layer: u8,
         pitch: u8,
     },
     On {
         at: usize,
+        layer: u8,
         pitch: u8,
         velocity: u8,
     },
@@ -58,6 +63,7 @@ struct PNote {
     end: i64,
     pitch: u8,
     velocity: u8,
+    layer: u8,
 }
 
 /// A note being recorded (key down, not up yet).
@@ -65,12 +71,13 @@ struct PNote {
 struct Open {
     start: i64,
     velocity: u8,
+    layer: u8,
 }
 
 pub struct Sequencer {
     rate: f64,
     notes: Vec<PNote>,
-    /// The raw numbers the page hands in (start, length, pitch, velocity each).
+    /// The raw numbers the page hands in ([`STRIDE`] each: start, length, pitch, velocity, layer).
     pub staging: Vec<f64>,
     length: i64,
     bpm: f64,
@@ -78,8 +85,8 @@ pub struct Sequencer {
     /// Where the next block starts, in ticks: from 0 to the pattern's length; below 0 while
     /// counting in.
     pos: f64,
-    /// Pattern notes sounding: pitch, and the tick (on `pos`'s scale) where they end.
-    active: Vec<(u8, f64)>,
+    /// Pattern notes sounding: layer, pitch, and the tick (on `pos`'s scale) where they end.
+    active: Vec<(u8, u8, f64)>,
     events: Vec<Event>,
     pub click: bool,
     pub recording: bool,
@@ -87,7 +94,9 @@ pub struct Sequencer {
     /// the player plays to what they hear).
     pub rec_delay: f64,
     open: [Option<Open>; 128],
-    recorded: Vec<(u8, i64, i64, u8)>,
+    recorded: Vec<(u8, i64, i64, u8, u8)>,
+    /// The layer the keys play (and record into).
+    pub key_layer: u8,
 }
 
 impl Sequencer {
@@ -96,7 +105,7 @@ impl Sequencer {
         Sequencer {
             rate,
             notes: Vec::with_capacity(MAX_NOTES),
-            staging: Vec::with_capacity(MAX_NOTES * 4),
+            staging: Vec::with_capacity(MAX_NOTES * STRIDE),
             length: 2 * BAR,
             bpm: 120.0,
             playing: false,
@@ -108,6 +117,7 @@ impl Sequencer {
             rec_delay: 0.0,
             open: [None; 128],
             recorded: Vec::with_capacity(MAX_RECORDED),
+            key_layer: 0,
         }
     }
 
@@ -133,7 +143,7 @@ impl Sequencer {
     pub fn stage(&mut self, n: usize) -> usize {
         let n = n.min(MAX_NOTES);
         self.staging.clear();
-        self.staging.resize(n * 4, 0.0);
+        self.staging.resize(n * STRIDE, 0.0);
         n
     }
 
@@ -142,9 +152,9 @@ impl Sequencer {
     pub fn load_staged(&mut self, length: i64) {
         self.length = length.clamp(BEAT, 64 * BAR);
         self.notes.clear();
-        for c in self.staging.chunks_exact(4) {
-            let (start, len, pitch, vel) = (c[0], c[1], c[2], c[3]);
-            if !(start.is_finite() && len.is_finite() && (0.0..=127.0).contains(&pitch)) {
+        for c in self.staging.chunks_exact(STRIDE) {
+            let (start, len, pitch, vel, layer) = (c[0], c[1], c[2], c[3], c[4]);
+            if !(start.is_finite() && len.is_finite() && (0.0..=127.0).contains(&pitch) && (0.0..64.0).contains(&layer)) {
                 continue;
             }
             let start = start as i64;
@@ -152,7 +162,7 @@ impl Sequencer {
                 continue;
             }
             let end = (start + (len as i64).max(1)).min(self.length);
-            self.notes.push(PNote { start, end, pitch: pitch as u8, velocity: vel.clamp(1.0, 127.0) as u8 });
+            self.notes.push(PNote { start, end, pitch: pitch as u8, velocity: vel.clamp(1.0, 127.0) as u8, layer: layer as u8 });
         }
         if self.pos >= self.length as f64 {
             self.pos = self.pos.rem_euclid(self.length as f64);
@@ -165,10 +175,11 @@ impl Sequencer {
         self.playing = true;
     }
 
-    /// Stops: every sounding note is let go (`off`), notes being recorded are written.
-    pub fn stop(&mut self, mut off: impl FnMut(u8)) {
-        for (p, _) in self.active.drain(..) {
-            off(p);
+    /// Stops: every sounding note is let go (`off(layer, pitch)`), notes being recorded are
+    /// written.
+    pub fn stop(&mut self, mut off: impl FnMut(u8, u8)) {
+        for (l, p, _) in self.active.drain(..) {
+            off(l, p);
         }
         self.finish_recording();
         self.playing = false;
@@ -178,6 +189,31 @@ impl Sequencer {
     /// Forgets the sounding notes without letting go of them (the synth was replaced: it has none).
     pub fn forget_sounding(&mut self) {
         self.active.clear();
+    }
+
+    /// [`Sequencer::forget_sounding`] for one layer (its synth was replaced, or it was muted).
+    pub fn forget_layer(&mut self, layer: u8) {
+        self.active.retain(|a| a.0 != layer);
+    }
+
+    /// After layer `layer` was removed: its sounding notes are forgotten and the layers above it
+    /// move down one.
+    pub fn layer_removed(&mut self, layer: u8) {
+        self.forget_layer(layer);
+        for a in &mut self.active {
+            if a.0 > layer {
+                a.0 -= 1;
+            }
+        }
+        for o in self.open.iter_mut() {
+            if o.is_some_and(|o| o.layer == layer) {
+                *o = None;
+            } else if let Some(o) = o.as_mut()
+                && o.layer > layer
+            {
+                o.layer -= 1;
+            }
+        }
     }
 
     fn push(&mut self, e: Event) {
@@ -238,10 +274,10 @@ impl Sequencer {
                 let n = self.notes[i];
                 let t = base + n.start as f64;
                 if t > a && t <= b {
-                    self.push(Event::On { at: at(t), pitch: n.pitch, velocity: n.velocity });
+                    self.push(Event::On { at: at(t), layer: n.layer, pitch: n.pitch, velocity: n.velocity });
                     if self.active.len() < MAX_ACTIVE {
                         // At least a sample long, so its note-off never comes before its note-on.
-                        self.active.push((n.pitch, (base + n.end as f64).max(t + tps)));
+                        self.active.push((n.layer, n.pitch, (base + n.end as f64).max(t + tps)));
                     }
                 }
             }
@@ -250,10 +286,10 @@ impl Sequencer {
         // Note ends in the block (a note ends by its loop's end at the latest).
         let mut k = 0;
         while k < self.active.len() {
-            let (p, e) = self.active[k];
+            let (l, p, e) = self.active[k];
             if e <= b {
                 self.active.swap_remove(k);
-                self.push(Event::Off { at: at(e), pitch: p });
+                self.push(Event::Off { at: at(e), layer: l, pitch: p });
             } else {
                 k += 1;
             }
@@ -264,7 +300,7 @@ impl Sequencer {
             let wrap = (next / len).floor() * len;
             next -= wrap;
             for a in &mut self.active {
-                a.1 -= wrap;
+                a.2 -= wrap;
             }
         }
         self.pos = next;
@@ -283,10 +319,11 @@ impl Sequencer {
         Some((t.round() as i64).rem_euclid(self.length.max(1)))
     }
 
-    /// A key went down: start recording it (when recording).
+    /// A key went down: start recording it into the keys' layer (when recording).
     pub fn key_down(&mut self, pitch: u8, velocity: u8) {
+        let layer = self.key_layer;
         if let (Some(t), Some(slot)) = (self.rec_tick(), self.open.get_mut(usize::from(pitch))) {
-            *slot = Some(Open { start: t, velocity });
+            *slot = Some(Open { start: t, velocity, layer });
         }
     }
 
@@ -299,7 +336,7 @@ impl Sequencer {
             None => MIN_LENGTH,
         };
         if self.recorded.len() < MAX_RECORDED {
-            self.recorded.push((pitch, o.start, len.max(MIN_LENGTH), o.velocity));
+            self.recorded.push((pitch, o.start, len.max(MIN_LENGTH), o.velocity, o.layer));
         }
     }
 
@@ -311,8 +348,8 @@ impl Sequencer {
         }
     }
 
-    /// Notes recorded since the last call: pitch, start, length, velocity each.
-    pub fn recorded(&self) -> &[(u8, i64, i64, u8)] {
+    /// Notes recorded since the last call: pitch, start, length, velocity, layer each.
+    pub fn recorded(&self) -> &[(u8, i64, i64, u8, u8)] {
         &self.recorded
     }
 
@@ -332,7 +369,7 @@ mod tests {
         let mut s = Sequencer::new(RATE);
         let n = s.stage(notes.len());
         for (k, (start, len, pitch)) in notes.iter().take(n).enumerate() {
-            s.staging[k * 4..k * 4 + 4].copy_from_slice(&[*start as f64, *len as f64, f64::from(*pitch), 100.0]);
+            s.staging[k * STRIDE..k * STRIDE + STRIDE].copy_from_slice(&[*start as f64, *len as f64, f64::from(*pitch), 100.0, 0.0]);
         }
         s.load_staged(bars * BAR);
         s
@@ -410,7 +447,7 @@ mod tests {
         s.play(false);
         run(&mut s, 10, 128);
         let mut off = Vec::new();
-        s.stop(|p| off.push(p));
+        s.stop(|_, p| off.push(p));
         off.sort_unstable();
         assert_eq!(off, vec![60, 64]);
         assert!(!s.playing && s.block(128).is_empty());
@@ -462,13 +499,13 @@ mod tests {
         s.key_down(64, 80);
         run(&mut s, 375, 128); // another 1920 ticks
         s.key_up(64);
-        assert_eq!(s.recorded(), &[(64, 1824, 1920, 80)]);
+        assert_eq!(s.recorded(), &[(64, 1824, 1920, 80, 0)]);
         s.clear_recorded();
         // A key held across the loop's end, then stop: written with a wrapped length.
         run(&mut s, 375, 128);
         s.key_down(67, 100);
         run(&mut s, 750, 128);
-        s.stop(|_| {});
+        s.stop(|_, _| {});
         assert_eq!(s.recorded().len(), 1);
         assert_eq!(s.recorded()[0].0, 67);
     }
@@ -476,11 +513,75 @@ mod tests {
     #[test]
     fn hostile_pattern_numbers_are_dropped() {
         let mut s = Sequencer::new(f32::NAN);
-        let n = s.stage(4);
-        s.staging[..16].copy_from_slice(&[f64::NAN, 10.0, 60.0, 100.0, -5.0, 10.0, 60.0, 100.0, 0.0, 10.0, 300.0, 100.0, 0.0, 10.0, 60.0, 100.0]);
-        assert_eq!(n, 4);
+        let n = s.stage(5);
+        s.staging[..25].copy_from_slice(&[
+            f64::NAN,
+            10.0,
+            60.0,
+            100.0,
+            0.0, // no start
+            -5.0,
+            10.0,
+            60.0,
+            100.0,
+            0.0, // before the start
+            0.0,
+            10.0,
+            300.0,
+            100.0,
+            0.0, // no such pitch
+            0.0,
+            10.0,
+            60.0,
+            100.0,
+            99.0, // no such layer
+            0.0,
+            10.0,
+            60.0,
+            100.0,
+            2.0, // fine
+        ]);
+        assert_eq!(n, 5);
         s.load_staged(BAR);
         assert_eq!(s.notes.len(), 1);
+        assert_eq!(s.notes[0].layer, 2);
         assert_eq!(s.stage(1_000_000), MAX_NOTES);
+    }
+
+    #[test]
+    fn each_layer_gets_its_own_notes_and_stop_lets_go_of_each() {
+        let mut s = Sequencer::new(RATE);
+        s.stage(2);
+        s.staging.copy_from_slice(&[0.0, 3000.0, 60.0, 100.0, 0.0, 0.0, 3000.0, 60.0, 90.0, 3.0]);
+        s.load_staged(BAR);
+        s.play(false);
+        let ev: Vec<Event> = s.block(128).to_vec();
+        assert!(ev.contains(&Event::On { at: 0, layer: 0, pitch: 60, velocity: 100 }));
+        assert!(ev.contains(&Event::On { at: 0, layer: 3, pitch: 60, velocity: 90 }));
+        let mut off = Vec::new();
+        s.stop(|l, p| off.push((l, p)));
+        off.sort_unstable();
+        assert_eq!(off, vec![(0, 60), (3, 60)]);
+        // Removing layer 1 moves layer 3's notes down to 2.
+        s.play(false);
+        s.block(128);
+        s.layer_removed(1);
+        let mut off = Vec::new();
+        s.stop(|l, p| off.push((l, p)));
+        off.sort_unstable();
+        assert_eq!(off, vec![(0, 60), (2, 60)]);
+    }
+
+    #[test]
+    fn keys_record_into_their_layer() {
+        let mut s = Sequencer::new(RATE);
+        s.recording = true;
+        s.key_layer = 4;
+        s.play(false);
+        s.block(128);
+        s.key_down(62, 70);
+        s.block(128);
+        s.key_up(62);
+        assert_eq!(s.recorded()[0].4, 4);
     }
 }

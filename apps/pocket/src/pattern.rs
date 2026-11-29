@@ -369,6 +369,27 @@ impl Roll {
 
     /// A note recorded from the keys: its start on the grid when `quantize` (the nearest line, as
     /// the desktop's quantize does, keeping its length), wrapped into the pattern.
+    /// [`Roll::add_recorded`] into layer `layer` (the selected one, or another: the keys may
+    /// have been recording into a layer since left).
+    pub fn add_recorded_to(&mut self, layer: usize, pitch: u8, start: i64, length: i64, velocity: u8, quantize_it: bool) -> bool {
+        if layer == self.current {
+            return self.add_recorded(pitch, start, length, velocity, quantize_it);
+        }
+        let len = self.length();
+        let grid = self.grid;
+        let Some(l) = self.layers.get_mut(layer) else { return false };
+        if l.notes.len() >= MAX_NOTES || pitch > 127 {
+            return false;
+        }
+        let mut n = [note(pitch, start.rem_euclid(len.max(1)), length.clamp(MIN_LENGTH, len.max(MIN_LENGTH)), velocity)];
+        if quantize_it {
+            quantize(&mut n, &QuantizeOptions { grid_ticks: grid, ..QuantizeOptions::default() });
+            n[0].start = n[0].start.rem_euclid(len.max(1));
+        }
+        l.notes.push(n[0]);
+        true
+    }
+
     pub fn add_recorded(&mut self, pitch: u8, start: i64, length: i64, velocity: u8, quantize_it: bool) -> bool {
         if self.notes.len() >= MAX_NOTES || pitch > 127 {
             return false;
@@ -409,6 +430,102 @@ impl Roll {
     /// The selected layer.
     pub fn layer(&self) -> Option<&Layer> {
         self.layers.get(self.current)
+    }
+
+    /// Selects layer `i` for editing (the roll then shows and edits its notes; undo starts again).
+    pub fn select_layer(&mut self, i: usize) -> bool {
+        if i >= self.layers.len() || i == self.current {
+            return false;
+        }
+        self.layers = self.layers_now();
+        self.current = i;
+        self.notes = self.layers[i].notes.clone();
+        self.selected = None;
+        self.undo.clear();
+        self.redo.clear();
+        true
+    }
+
+    fn colours(&self) -> Vec<[u8; 3]> {
+        self.layers.iter().map(|l| l.color).collect()
+    }
+
+    /// Adds a layer playing `synth`'s `preset`, in a colour of its own; its index, or `None` when
+    /// the idea has [`MAX_LAYERS`].
+    pub fn add_layer(&mut self, synth: usize, preset: usize) -> Option<usize> {
+        if self.layers.len() >= MAX_LAYERS {
+            return None;
+        }
+        let l = Layer::new(synth, preset, &self.colours());
+        self.layers.push(l);
+        Some(self.layers.len() - 1)
+    }
+
+    /// Adds a copy of layer `i` (its sound, slider changes, mix and notes) in a colour of its own.
+    pub fn duplicate_layer(&mut self, i: usize) -> Option<usize> {
+        if self.layers.len() >= MAX_LAYERS {
+            return None;
+        }
+        let mut l = self.layers_now().get(i)?.clone();
+        l.color = soundcraft_model::palette::most_distinct(&self.colours());
+        l.solo = false;
+        self.layers.push(l);
+        Some(self.layers.len() - 1)
+    }
+
+    /// Removes layer `i` (never the last one left); the selection moves to keep pointing at the
+    /// same layer, or the one before.
+    pub fn remove_layer(&mut self, i: usize) -> bool {
+        if i >= self.layers.len() || self.layers.len() == 1 {
+            return false;
+        }
+        self.layers = self.layers_now();
+        self.layers.remove(i);
+        if self.current > i || self.current >= self.layers.len() {
+            self.current = self.current.saturating_sub(1);
+        }
+        self.notes = self.layers[self.current].notes.clone();
+        self.selected = None;
+        self.undo.clear();
+        self.redo.clear();
+        true
+    }
+
+    /// Layer `i`'s volume (dB), mute and solo.
+    pub fn set_mix(&mut self, i: usize, volume_db: f32, mute: bool, solo: bool) -> bool {
+        let Some(l) = self.layers.get_mut(i) else { return false };
+        l.volume_db = volume_db;
+        l.mute = mute;
+        l.solo = solo;
+        l.sanitize();
+        true
+    }
+
+    /// Every layer's notes for the audio thread: start, length, pitch, velocity, layer each.
+    pub fn all_raw(&self) -> Vec<f64> {
+        self.layers_now()
+            .iter()
+            .enumerate()
+            .flat_map(|(k, l)| {
+                l.notes
+                    .iter()
+                    .filter(|n| !n.muted)
+                    .map(move |n| [n.start as f64, n.length as f64, f64::from(n.pitch), f64::from(n.velocity), k as f64])
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// The other layers' notes, to draw faintly behind the selected one's: start, length, pitch,
+    /// layer each.
+    pub fn others(&self) -> Vec<f64> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| *k != self.current)
+            .flat_map(|(k, l)| l.notes.iter().map(move |n| [n.start as f64, n.length as f64, f64::from(n.pitch), k as f64]))
+            .flatten()
+            .collect()
     }
 
     /// Gives layer `i` a new sound: `synth`'s `preset`, with no slider changes (loading a preset
@@ -480,14 +597,30 @@ impl Roll {
     /// octave) when there are none, else on middle C.
     pub fn fit(&mut self, centre: Option<u8>) {
         let len = self.length() as f64;
-        let mid = match (self.notes.iter().map(|n| n.pitch).min(), self.notes.iter().map(|n| n.pitch).max()) {
-            (Some(lo), Some(hi)) => (f32::from(lo) + f32::from(hi) + 1.0) / 2.0,
-            _ => f32::from(centre.unwrap_or(60)) + 0.5,
+        let row = (self.view.height / FIT_ROWS).clamp(FIT_ROW_MIN, FIT_ROW_MAX);
+        let rows = self.view.height / row;
+        let span =
+            |ps: &mut dyn Iterator<Item = u8>| ps.fold(None, |r: Option<(u8, u8)>, p| Some(r.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p)))));
+        let own = span(&mut self.notes.iter().map(|n| n.pitch));
+        // The other layers' notes too, when they fit in the same view.
+        let cur = self.current;
+        let others = span(&mut self.layers.iter().enumerate().filter(|&(i, _)| i != cur).flat_map(|(_, l)| l.notes.iter().map(|n| n.pitch)));
+        let all = match (own, others) {
+            (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+            (o, None) | (None, o) => o,
+        };
+        let pick = match all {
+            Some((lo, hi)) if f32::from(hi - lo) + 1.0 <= rows => all,
+            _ => own.or(all),
+        };
+        let mid = match pick {
+            Some((lo, hi)) => (f32::from(lo) + f32::from(hi) + 1.0) / 2.0,
+            None => f32::from(centre.unwrap_or(60)) + 0.5,
         };
         let v = &mut self.view;
         v.x_tick = 0.0;
         v.tpp = (len / f64::from(v.width.max(1.0))).max(0.5);
-        v.row = (v.height / FIT_ROWS).clamp(FIT_ROW_MIN, FIT_ROW_MAX);
+        v.row = row;
         v.top = mid + v.height / v.row / 2.0;
         self.clamp_view();
     }
@@ -714,6 +847,47 @@ mod tests {
     }
 
     #[test]
+    fn layers_are_selected_added_copied_and_removed() {
+        let mut r = roll();
+        r.notes.push(note(60, 0, 240, 100));
+        assert_eq!(r.add_layer(2, 4), Some(1));
+        assert_ne!(r.layers[1].color, r.layers[0].color, "a colour of its own");
+        assert!(r.select_layer(1));
+        assert!(r.notes.is_empty(), "the new layer's notes");
+        r.notes.push(note(72, 480, 240, 90));
+        assert!(r.select_layer(0));
+        assert_eq!(r.notes, vec![note(60, 0, 240, 100)]);
+        assert_eq!(r.layers[1].notes, vec![note(72, 480, 240, 90)], "kept when another is selected");
+        let raw = r.all_raw();
+        assert_eq!(raw, vec![0.0, 240.0, 60.0, 100.0, 0.0, 480.0, 240.0, 72.0, 90.0, 1.0]);
+        assert_eq!(r.others(), vec![480.0, 240.0, 72.0, 1.0]);
+        assert_eq!(r.duplicate_layer(1), Some(2));
+        assert_eq!(r.layers[2].notes, r.layers[1].notes);
+        assert!(r.set_mix(2, -9.0, true, false));
+        assert!(r.select_layer(2));
+        assert!(r.remove_layer(0));
+        assert_eq!((r.current, r.layers.len()), (1, 2), "still the same layer");
+        assert!(r.layers[1].mute);
+        for _ in 0..10 {
+            r.add_layer(0, 0);
+        }
+        assert_eq!(r.layers.len(), MAX_LAYERS);
+        assert!(r.add_layer(0, 0).is_none() && r.duplicate_layer(0).is_none());
+        while r.layers.len() > 1 {
+            assert!(r.remove_layer(r.layers.len() - 1));
+        }
+        assert!(!r.remove_layer(0), "never the last one");
+        // A note recorded into a layer that is not selected goes there.
+        r.add_layer(1, 0);
+        assert!(r.add_recorded_to(1, 64, 250, 300, 100, true));
+        assert_eq!(r.layers[1].notes[0].start, 240);
+        // And the idea keeps its layers through the stored form.
+        let mut back = Roll::default();
+        assert!(back.load_json(&r.to_json()));
+        assert_eq!(back.layers_now(), r.layers_now());
+    }
+
+    #[test]
     fn tap_tempo_averages_the_last_taps() {
         assert_eq!(tap_tempo(&[0.0]), None);
         assert_eq!(tap_tempo(&[0.0, 0.5, 1.0, 1.5]), Some(120.0));
@@ -745,6 +919,18 @@ mod tests {
         assert_eq!(s.view.row, FIT_ROW_MIN);
         r.zoom(2.0, 200.0, 1.0, 0.0);
         assert!((r.view.tick_at(200.0) - 3840.0).abs() < 1e-6, "zoomed around the fingers");
+        // The other layers' notes are framed too when they fit; else the selected layer's.
+        let mut m = roll();
+        m.notes.push(note(48, 0, 240, 100));
+        assert_eq!(m.add_layer(0, 0), Some(1));
+        assert!(m.select_layer(1));
+        m.notes.push(note(60, 0, 240, 100));
+        m.fit(None);
+        let mid = |r: &Roll| (r.view.pitch_at(0.0).unwrap() + r.view.pitch_at(r.view.height - 1.0).unwrap()) / 2;
+        assert!((53..=55).contains(&mid(&m)), "both layers: {}", mid(&m));
+        m.layers[0].notes.push(note(100, 0, 240, 100));
+        m.fit(None);
+        assert!((59..=61).contains(&mid(&m)), "too far apart: the selected layer's: {}", mid(&m));
         r.scroll(-100.0, 0.0);
         assert!(r.view.x_tick > 0.0);
         r.scroll(1e9, 0.0);

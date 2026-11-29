@@ -152,6 +152,20 @@ body.fs #app { padding-top: 4px; }
 #synths button { min-height: 64px; font-size: 18px; font-weight: 600; }
 .mscroll { flex: 1; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; }
 #readout #rsum { display: none; }
+.ldot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: middle; flex: 0 0 auto; }
+#synth { display: inline-flex; align-items: center; }
+#synth small { color: var(--dim); font-weight: 400; margin-left: 3px; }
+#layerstrip { overflow-x: auto; scrollbar-width: none; }
+.lchip { min-height: 36px !important; padding: 0 10px !important; font-size: 13px !important; border-radius: 18px; display: inline-flex; align-items: center; }
+.lchip.muted { opacity: .45; }
+body.rollview #layerstrip { display: none; }
+.lrow { display: flex; align-items: center; gap: 5px; min-height: 52px; border-bottom: 1px solid var(--border); padding: 0 4px; }
+.lrow.current { background: var(--accent-dark); }
+.lswatch { width: 14px; height: 36px; border-radius: 3px; flex: 0 0 auto; }
+.lname { flex: 1 1 auto; min-width: 0; text-align: left; background: none; border: 0; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lm, .ls, .ldup, .ldel { min-width: 38px; padding: 0 !important; flex: 0 0 auto; }
+.ldel.sure { background: #7a2a22; color: #fff; min-width: 56px; }
+.lvol { width: 76px; flex: 0 0 auto; accent-color: var(--accent); }
 #ideaname { flex: 1; min-width: 0; height: 40px; font: inherit; font-size: 16px; color: var(--text); background: var(--lcd); border: 1px solid var(--line); border-radius: 4px; padding: 0 10px; }
 #ideadel.sure { background: #7a2a22; color: #fff; }
 #idealist button { min-height: 36px; border-radius: 18px; padding: 0 12px; font-size: 13px; flex: 0 0 auto; }
@@ -208,6 +222,7 @@ body.fs #app { padding-top: 4px; }
 }
 /* Landscape phone: the header and the transport share one row; the keys or the roll get the rest. */
 @media (orientation: landscape) and (max-height: 520px) {
+  #layerstrip { display: none; }
   #heads { flex-direction: row; align-items: center; }
   #top { flex: 1 1 auto; }
   #transport { flex: 0 0 auto; }
@@ -235,6 +250,7 @@ body.fs #app { padding-top: 4px; }
       <button id="edit" aria-pressed="false" aria-label="Quick edit">Edit</button>
       <button id="menu" aria-label="More">&#8943;</button>
     </div>
+    <div id="layerstrip" class="bar" aria-label="Layers"></div>
     <div id="transport" class="bar">
       <button id="play" aria-pressed="false" aria-label="Play">&#9654;</button>
       <button id="rec" aria-pressed="false" aria-label="Record">&#9679;</button>
@@ -311,6 +327,11 @@ body.fs #app { padding-top: 4px; }
       </div>
     </div>
   </div>
+  <div id="layerpane" class="pane" hidden>
+    <div class="phead"><span class="ptitle">Layers</span><span class="phint">tap one to play, edit and record it</span><button id="lclose">Done</button></div>
+    <div id="layerlist" class="plist"></div>
+    <div class="mrow"><button id="layeradd">+ Add layer</button><button id="layersynth">Synth of this layer&hellip;</button></div>
+  </div>
   <div id="synthpane" class="pane" hidden>
     <div class="phead"><span class="ptitle">Synth</span><span class="phint">each keeps its own last preset</span><button id="sclose">Done</button></div>
     <div id="synths" role="group" aria-label="Synth"></div>
@@ -322,6 +343,7 @@ body.fs #app { padding-top: 4px; }
       <button id="fit">Fit</button>
       <button id="tap" aria-label="Tap tempo">Tap tempo</button>
       <button id="clear">Clear pattern</button>
+      <button id="ghosts" aria-pressed="true">Show other layers</button>
     </div>
   </div>
   <div id="browser" class="pane" hidden>

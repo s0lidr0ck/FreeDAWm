@@ -119,6 +119,35 @@ a reload. The notes are the desktop's own MIDI notes (`soundcraft_midi::Note`: s
 ticks at 960 per beat, pitch, velocity), stored in the same JSON form as a desktop MIDI clip's
 notes.
 
+### Layers
+
+An idea holds up to **8 layers**. Each layer is its own sound (a synth, a preset and the
+quick-edit changes over it) with its own notes, its volume, mute and solo, and a colour from the
+desktop's track palette (the one a new desktop track would get), so a layer looks like the track
+it becomes. All layers share the pattern's length and tempo and play together; the audio thread
+mixes them and the safety limiter works on the sum.
+
+- The header's first button is the **selected layer**: its colour, its synth, and which of how
+  many (`2/3`). Tap it for the **Layers** sheet: a row per layer (tap the name to select it; **M**
+  mute, **S** solo, a volume slider, **⧉** duplicate, **✕** delete, which asks), **+ Add layer**
+  (the current synth's first preset) and **Synth of this layer…**.
+- In the keys view (portrait) a strip of layer chips sits above the transport: tap one to select
+  it (hold it for the Layers sheet), **+** to add one. The roll view leaves it out, to keep three
+  rows above the roll.
+- The keys, the roll, the preset browser, Edit and Record all act on the selected layer. The roll
+  shows the other layers' notes faintly behind the selected layer's, in their colours (**⋯ › Show
+  other layers** turns that off).
+- Each layer's synth is made once and kept while the layer lives, so selecting another layer
+  never rebuilds anything, and a preset on the same synth is loaded into the synth already there
+  (Cicada no longer rebuilds its wavetables for that).
+- Two guards keep the sound from breaking up: a layer sounds at most **8 notes** at once, and
+  the whole idea at most a budget weighted by what each synth's note costs: 48 Burley notes, 32
+  Cicada notes or 8 Steeple notes (mixed layers share it). Notes past either are not started.
+  Measured in headless Chrome on a desktop processor with an eight-note chord held on every layer,
+  before the budget: Burley 10% of the audio time (4 layers) and 21% (8), Cicada 19% and 31%,
+  Steeple 71% and 128% (it could not keep up). A phone is slower, so the budget is set to about a
+  sixth of the time here.
+
 ### Ideas
 
 An **idea** is what you are working on: its pattern (or layers), tempo, length, grid, and each
@@ -138,8 +167,8 @@ own session types and writer (`apps/pocket/src/export.rs`), so it is in the form
 writes today:
 
 - the idea's tempo, 4/4, 48 kHz;
-- one instrument track per layer, named after its preset, in its colour, with its volume, mute
-  and solo;
+- one instrument track per layer (up to eight), named after its preset, in its colour, with its
+  volume, mute and solo;
 - each track's instrument is the built-in synth exactly as the desktop's own preset menu sets it
   up (every parameter, the preset's name and its modulation patch), with the quick-edit slider
   changes and the macro values on top;
@@ -258,7 +287,12 @@ cross-origin isolation headers are needed (nothing uses shared memory).
   quick-edit sliders; on the piano roll adds, moves, lengthens, deletes (double tap and Del), undoes
   and redoes notes, sets a velocity, scrolls without adding, pinch-zooms, plays a pattern and
   checks it is silent before its first note and sounding after it, loads a preset while it plays,
-  records a note from the keys after the count-in, and keeps the pattern through a reload; checks
+  records a note from the keys after the count-in, and keeps the pattern through a reload; keeps
+  ideas (new, rename, duplicate, delete) and hands over a FreeDAWm session and a MIDI file; adds,
+  selects, mutes, solos, turns down, duplicates and deletes layers, gives one its own synth,
+  records into the selected layer, checks stepping Cicada's presets and selecting layers cause no
+  dropouts, plays the layers together, exports a track per layer, and measures the load of 4 and
+  8 layers of each synth; checks
   the landscape layout at 800×330, 844×390 and 915×412, the manifest
   and its icons, and full screen,
   and checks that sound reached the output, the keys let go, and nothing was logged as an error.
@@ -321,12 +355,12 @@ quick repeated notes.
   USB headphones for the test.
 - The reported delay comes from the browser and phone; some phones report 0 or a rough figure for
   `out`. Trust your ears and the "measured" figure where shown.
-- Switching synth or preset fades the old sound out (about 10 ms), then makes the new one in the
-  audio thread. Burley and Steeple are made in well under a millisecond; **Cicada builds its
-  wavetables each time** (about 120 ms on a desktop processor, longer on a phone), so switching to
-  Cicada or between Cicada presets causes a burst of dropouts (about 26 counted in headless Chrome
-  here, none for the other two). Not fixed in this step: the cure is to build Cicada once and reuse
-  it, or build it off the audio thread.
+- Switching a layer's synth or preset fades the sound out (about 10 ms) first. A preset on the
+  same synth reuses that synth; a different synth is made in the audio thread: Burley and Steeple
+  in well under a millisecond, **Cicada builds its wavetables** (about 120 ms on a desktop
+  processor, longer on a phone), so turning a layer into Cicada (adding a Cicada layer, opening
+  an idea with Cicada layers) still causes a burst of dropouts. Selecting layers and stepping
+  through Cicada's presets no longer do.
 - In full screen Pocket keeps only a small top margin: Android reports its status-bar strip as a
   safe area even when nothing is drawn there. A phone whose camera hole sits in the top edge
   could cover the top of the header row a little there (untested on a real phone).

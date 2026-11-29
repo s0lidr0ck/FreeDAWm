@@ -69,16 +69,31 @@ class PocketProcessor extends AudioWorkletProcessor {
       // Fade the old sound out over a few blocks, then switch (in process()).
       this.pending = m.load;
       this.fade = FADE;
-    } else if (m.param) this.x.set_param(m.param[0], m.param[1], m.param[2]);
+    } else if (m.param) this.x.set_param(m.param[0], m.param[1], m.param[2], m.param[3]);
+    else if (m.keys_off) this.x.keys_off();
+    else if (m.layers) {
+      // The idea's layers, all at once (a reload, another idea): layer 0 takes the first sound,
+      // the others are made again.
+      while (this.x.layer_count() > 1) this.x.layer_remove(this.x.layer_count() - 1);
+      m.layers.forEach((l, i) => {
+        if (i === 0) this.x.load_layer(0, l[0], l[1]);
+        else this.x.layer_add(l[0], l[1]);
+        this.x.layer_mix(i, l[2], l[3] ? 1 : 0, l[4] ? 1 : 0);
+      });
+      this.x.layer_select(m.sel);
+    } else if (m.layer_add) this.x.layer_add(m.layer_add[0], m.layer_add[1]);
+    else if (m.layer_remove !== undefined) this.x.layer_remove(m.layer_remove);
+    else if (m.layer_select !== undefined) this.x.layer_select(m.layer_select);
+    else if (m.layer_mix) this.x.layer_mix(m.layer_mix[0], m.layer_mix[1], m.layer_mix[2] ? 1 : 0, m.layer_mix[3] ? 1 : 0);
     else if (m.panic) this.x.all_off();
     else if (m.reset) this.reset();
     else if (m.aud_on !== undefined) this.x.preview_on(m.aud_on, m.vel === undefined ? 100 : m.vel);
     else if (m.aud_off !== undefined) this.x.preview_off(m.aud_off);
     else if (m.pattern) {
       // The pattern's notes into the module's own room for them (made beforehand: no allocation).
-      const n = m.pattern.length / 4;
+      const n = m.pattern.length / 5;
       const ptr = this.x.seq_stage(n);
-      if (ptr) new Float64Array(this.x.memory.buffer, ptr, n * 4).set(m.pattern);
+      if (ptr) new Float64Array(this.x.memory.buffer, ptr, n * 5).set(m.pattern.subarray(0, n * 5));
       this.x.seq_load(m.length);
     } else if (m.tempo !== undefined) this.x.seq_tempo(m.tempo);
     else if (m.play !== undefined) {
@@ -102,7 +117,7 @@ class PocketProcessor extends AudioWorkletProcessor {
     const n = this.x.rec_count();
     if (n > 0) {
       const rec = [];
-      for (let i = 0; i < n; i++) rec.push([0, 1, 2, 3].map((f) => this.x.rec_get(i, f)));
+      for (let i = 0; i < n; i++) rec.push([0, 1, 2, 3, 4].map((f) => this.x.rec_get(i, f)));
       this.x.rec_clear();
       this.port.postMessage({ rec });
     }

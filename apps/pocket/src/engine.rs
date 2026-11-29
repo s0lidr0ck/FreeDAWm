@@ -64,13 +64,149 @@ fn make(rate: f32, synth: usize, preset: usize) -> Option<Box<dyn Plugin>> {
     Some(p)
 }
 
+/// Notes one layer sounds at once at most; more are not started (a guard that keeps eight layers
+/// of the heavy synths within reach of a phone).
+pub const MAX_VOICES: u8 = 8;
+
+/// What one sounding note of each synth costs (Burley, Cicada, Steeple), in half Burley notes:
+/// measured in headless Chrome with eight-note chords on four and eight layers, a Steeple note
+/// costs about six Burley notes and a Cicada note one and a half.
+const NOTE_COST: [u32; 3] = [2, 3, 12];
+
+/// The whole idea's notes at most, by [`NOTE_COST`]: 48 Burley notes, 32 Cicada or 8 Steeple
+/// (each about a sixth of a block on a desktop processor). Notes past it are not started.
+pub const NOTE_BUDGET: u32 = 96;
+
+fn note_cost(synth: usize) -> u32 {
+    NOTE_COST.get(synth).copied().unwrap_or(12)
+}
+
+/// Whether layer `layer` may start one more note within [`NOTE_BUDGET`].
+fn room(slots: &[Slot], layer: usize) -> bool {
+    let used: u32 = slots.iter().map(|s| u32::from(s.sounding) * note_cost(s.synth_index)).sum();
+    slots.get(layer).is_some_and(|s| used + note_cost(s.synth_index) <= NOTE_BUDGET)
+}
+
+/// Blocks a layer with no notes held stays silent before it sleeps (about a second): a sleeping
+/// layer's synth is not run until its next note, so idle layers cost nothing.
+const QUIET_BLOCKS: u32 = 375;
+
+/// Below this a block counts as silent.
+const SILENT: f32 = 1e-5;
+
+/// The idea's layers at most (as [`crate::idea::MAX_LAYERS`]).
+pub const MAX_SLOTS: usize = crate::idea::MAX_LAYERS;
+
+/// One layer in the audio thread: its own synth (made once, kept while the layer lives), the
+/// notes it holds, its gain and whether it is heard.
+struct Slot {
+    synth: Box<dyn Plugin>,
+    synth_index: usize,
+    preset_index: usize,
+    held: Held,
+    sounding: u8,
+    /// Silent blocks in a row with no notes held (see [`QUIET_BLOCKS`]).
+    quiet: u32,
+    /// The gain now and the gain asked for (linear); moved in a ramp over a block.
+    gain: f32,
+    target: f32,
+    mute: bool,
+    solo: bool,
+    io: Vec<Vec<f32>>,
+}
+
+impl Slot {
+    fn new(rate: f32, synth: usize, preset: usize) -> Option<Slot> {
+        Some(Slot {
+            synth: make(rate, synth, preset)?,
+            synth_index: synth,
+            preset_index: preset,
+            held: Held::default(),
+            sounding: 0,
+            quiet: 0,
+            gain: 1.0,
+            target: 1.0,
+            mute: false,
+            solo: false,
+            io: vec![vec![0.0; BLOCK]; 2],
+        })
+    }
+
+    /// Starts `note` unless it is held already, the layer has [`MAX_VOICES`] or there is no
+    /// `room` left in the idea's [`NOTE_BUDGET`].
+    fn press(&mut self, at: usize, note: u8, velocity: u8, room: bool) {
+        if note > 127 {
+            return;
+        }
+        if self.held.is_held(note) {
+            self.held.press(note);
+            return;
+        }
+        if self.sounding >= MAX_VOICES || !room {
+            return;
+        }
+        if self.held.press(note) {
+            self.sounding += 1;
+            self.quiet = 0;
+            self.synth.note_on(at, note, velocity.clamp(1, 127));
+        }
+    }
+
+    /// Whether the layer sleeps: no notes held and silent for [`QUIET_BLOCKS`].
+    fn asleep(&self) -> bool {
+        self.sounding == 0 && self.quiet >= QUIET_BLOCKS
+    }
+
+    fn release(&mut self, at: usize, note: u8) {
+        if self.held.release(note) {
+            self.sounding = self.sounding.saturating_sub(1);
+            self.synth.note_off(at, note);
+        }
+    }
+
+    fn all_off(&mut self) {
+        let synth = &mut self.synth;
+        self.held.clear(|n| synth.note_off(0, n));
+        self.sounding = 0;
+    }
+
+    /// Takes `synth`'s `preset`. The same synth is kept and given the preset (no wavetables built
+    /// again for Cicada); another synth is made. False for an unknown synth.
+    fn apply(&mut self, rate: f32, synth: usize, preset: usize) -> bool {
+        if synth == self.synth_index {
+            let Some(id) = synth_id(synth) else { return false };
+            let s = &mut self.synth;
+            // The steps a synth made fresh goes through: its defaults, prepared (the voices
+            // cleared, the smoothed parameters settled there), then the preset's values over them.
+            for p in s.info().params {
+                s.set_param(p.id, p.default);
+            }
+            s.prepare(rate, BLOCK, 2);
+            let parsed = factory_presets(id).get(preset).and_then(|(_, json)| preset_lab::parse(id, json));
+            if let Some(pr) = &parsed {
+                for (k, v) in &pr.values {
+                    s.set_param(k, *v);
+                }
+            }
+            // An empty patch clears the last preset's.
+            s.set_prepared_state(parsed.as_ref().map_or(&[][..], |pr| &pr.prepared));
+        } else {
+            let Some(new) = make(rate, synth, preset) else { return false };
+            self.synth = new;
+            self.synth_index = synth;
+        }
+        self.preset_index = preset;
+        self.held.clear(|_| {});
+        self.sounding = 0;
+        true
+    }
+}
+
 pub struct Engine {
     rate: f32,
-    synth: Box<dyn Plugin>,
-    pub synth_index: usize,
-    pub preset_index: usize,
-    held: Held,
-    io: Vec<Vec<f32>>,
+    slots: Vec<Slot>,
+    /// The layer the keys play.
+    sel: usize,
     /// The last block: left then right.
     out: Vec<f32>,
     limiter: Limiter,
@@ -117,19 +253,17 @@ impl Click {
 }
 
 impl Engine {
-    /// Synth `synth` with preset `preset` at `rate`; `None` for an unknown synth or rate.
+    /// One layer: synth `synth` with preset `preset` at `rate`; `None` for an unknown synth or rate.
     pub fn new(rate: f32, synth: usize, preset: usize) -> Option<Engine> {
         if !(rate.is_finite() && (8_000.0..=384_000.0).contains(&rate)) {
             return None;
         }
-        let s = make(rate, synth, preset)?;
+        let mut slots = Vec::with_capacity(MAX_SLOTS);
+        slots.push(Slot::new(rate, synth, preset)?);
         Some(Engine {
             rate,
-            synth: s,
-            synth_index: synth,
-            preset_index: preset,
-            held: Held::default(),
-            io: vec![vec![0.0; BLOCK]; 2],
+            slots,
+            sel: 0,
             out: vec![0.0; BLOCK * 2],
             limiter: Limiter::new(rate),
             peak: 0.0,
@@ -138,49 +272,146 @@ impl Engine {
         })
     }
 
-    /// Switches synth and preset (notes held stop). False, and nothing changes, when there is no
-    /// such synth.
-    pub fn load(&mut self, synth: usize, preset: usize) -> bool {
-        let Some(s) = make(self.rate, synth, preset) else { return false };
-        self.synth = s;
-        self.synth_index = synth;
-        self.preset_index = preset;
-        self.held.clear(|_| {});
-        // The new synth has no notes: the pattern's sounding notes are forgotten (it carries on
-        // with its next ones).
-        self.seq.forget_sounding();
-        self.limiter.reset();
+    /// The selected layer's synth and preset.
+    pub fn synth_index(&self) -> usize {
+        self.slots.get(self.sel).map_or(0, |s| s.synth_index)
+    }
+    pub fn preset_index(&self) -> usize {
+        self.slots.get(self.sel).map_or(0, |s| s.preset_index)
+    }
+
+    pub fn layer_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Selects the layer the keys play and record into (their notes there are let go).
+    pub fn select(&mut self, layer: usize) {
+        if layer < self.slots.len() && layer != self.sel {
+            if let Some(s) = self.slots.get_mut(self.sel) {
+                s.all_off();
+            }
+            self.sel = layer;
+            self.seq.key_layer = u8::try_from(layer).unwrap_or(0);
+        }
+    }
+
+    /// Adds a layer playing `synth`'s `preset`; its index, or `None` when there are
+    /// [`MAX_SLOTS`] already or no such synth. Makes the synth (allocates).
+    pub fn add_layer(&mut self, synth: usize, preset: usize) -> Option<usize> {
+        if self.slots.len() >= MAX_SLOTS {
+            return None;
+        }
+        self.slots.push(Slot::new(self.rate, synth, preset)?);
+        Some(self.slots.len() - 1)
+    }
+
+    /// Removes layer `layer` (never the last one left).
+    pub fn remove_layer(&mut self, layer: usize) -> bool {
+        if layer >= self.slots.len() || self.slots.len() == 1 {
+            return false;
+        }
+        self.slots.remove(layer);
+        self.seq.layer_removed(u8::try_from(layer).unwrap_or(0));
+        if self.sel > layer || self.sel >= self.slots.len() {
+            self.sel = self.sel.saturating_sub(1);
+        }
+        self.seq.key_layer = u8::try_from(self.sel).unwrap_or(0);
         true
     }
 
-    /// A key goes down (and is recorded into the pattern when recording).
+    /// Whether layer `i` is heard (not muted; soloed when any layer is).
+    fn audible(&self, i: usize) -> bool {
+        let any_solo = self.slots.iter().any(|s| s.solo);
+        self.slots.get(i).is_some_and(|s| !s.mute && (!any_solo || s.solo))
+    }
+
+    /// Lets go of everything in the layers that are not heard (so nothing hangs when they are
+    /// heard again).
+    fn silence_unheard(&mut self) {
+        for i in 0..self.slots.len() {
+            if !self.audible(i) {
+                if let Some(s) = self.slots.get_mut(i) {
+                    s.all_off();
+                }
+                self.seq.forget_layer(u8::try_from(i).unwrap_or(0));
+            }
+        }
+    }
+
+    pub fn set_gain_db(&mut self, layer: usize, db: f32) {
+        if let Some(s) = self.slots.get_mut(layer) {
+            let db = if db.is_finite() { db.clamp(crate::idea::MIN_DB, crate::idea::MAX_DB) } else { 0.0 };
+            s.target = 10f32.powf(db / 20.0);
+        }
+    }
+
+    pub fn set_mute(&mut self, layer: usize, on: bool) {
+        if let Some(s) = self.slots.get_mut(layer) {
+            s.mute = on;
+        }
+        self.silence_unheard();
+    }
+
+    pub fn set_solo(&mut self, layer: usize, on: bool) {
+        if let Some(s) = self.slots.get_mut(layer) {
+            s.solo = on;
+        }
+        self.silence_unheard();
+    }
+
+    /// Switches the selected layer's synth and preset (its notes stop). False, and nothing
+    /// changes, when there is no such synth.
+    pub fn load(&mut self, synth: usize, preset: usize) -> bool {
+        self.load_layer(self.sel, synth, preset)
+    }
+
+    /// [`Engine::load`] for layer `layer`.
+    pub fn load_layer(&mut self, layer: usize, synth: usize, preset: usize) -> bool {
+        let rate = self.rate;
+        let Some(s) = self.slots.get_mut(layer) else { return false };
+        if !s.apply(rate, synth, preset) {
+            return false;
+        }
+        // The layer's synth has no notes now: the pattern's sounding notes there are forgotten
+        // (it carries on with its next ones).
+        self.seq.forget_layer(u8::try_from(layer).unwrap_or(0));
+        true
+    }
+
+    /// A key goes down on the selected layer (and is recorded into it when recording).
     pub fn note_on(&mut self, note: u8, velocity: u8) {
         if note > 127 {
             return;
         }
         self.seq.key_down(note, velocity.clamp(1, 127));
-        if self.held.press(note) {
-            self.synth.note_on(0, note, velocity.clamp(1, 127));
+        let sel = self.sel;
+        let room = room(&self.slots, sel);
+        if let Some(s) = self.slots.get_mut(sel) {
+            s.press(0, note, velocity, room);
         }
     }
 
     pub fn note_off(&mut self, note: u8) {
         self.seq.key_up(note);
-        if self.held.release(note) {
-            self.synth.note_off(0, note);
+        let sel = self.sel;
+        if let Some(s) = self.slots.get_mut(sel) {
+            s.release(0, note);
         }
     }
 
     /// A note heard but not recorded: the roll's audition (a tapped note, the pitch strip).
     pub fn preview_on(&mut self, note: u8, velocity: u8) {
-        if note <= 127 && self.held.press(note) {
-            self.synth.note_on(0, note, velocity.clamp(1, 127));
+        let sel = self.sel;
+        let room = room(&self.slots, sel);
+        if let Some(s) = self.slots.get_mut(sel) {
+            s.press(0, note, velocity, room);
         }
     }
 
     pub fn preview_off(&mut self, note: u8) {
-        if self.held.release(note) {
-            self.synth.note_off(0, note);
+        let sel = self.sel;
+        if let Some(s) = self.slots.get_mut(sel) {
+            s.release(0, note);
         }
     }
 
@@ -191,57 +422,96 @@ impl Engine {
 
     /// Stops the pattern; its sounding notes are let go.
     pub fn stop(&mut self) {
-        let (seq, held, synth) = (&mut self.seq, &mut self.held, &mut self.synth);
-        seq.stop(|p| {
-            if held.release(p) {
-                synth.note_off(0, p);
+        let (seq, slots) = (&mut self.seq, &mut self.slots);
+        seq.stop(|layer, p| {
+            if let Some(s) = slots.get_mut(usize::from(layer)) {
+                s.release(0, p);
             }
         });
     }
 
-    /// Sets the synth's parameter `index` (its place in the synth's parameter list) to `value`
-    /// (kept in range by the synth): a quick-edit slider. False for no such parameter. Never
-    /// allocates.
+    /// Sets the selected layer's parameter `index` (its place in the synth's parameter list) to
+    /// `value` (kept in range by the synth): a quick-edit slider. False for no such parameter.
+    /// Never allocates.
     pub fn set_param_index(&mut self, index: usize, value: f32) -> bool {
-        let Some(p) = self.synth.info().params.get(index) else { return false };
-        self.synth.set_param(p.id, value)
+        self.set_layer_param(self.sel, index, value)
     }
 
-    /// Every note off (the page went to the background, or fingers were lost).
+    /// [`Engine::set_param_index`] for layer `layer`.
+    pub fn set_layer_param(&mut self, layer: usize, index: usize, value: f32) -> bool {
+        let Some(s) = self.slots.get_mut(layer) else { return false };
+        let Some(p) = s.synth.info().params.get(index) else { return false };
+        s.synth.set_param(p.id, value)
+    }
+
+    /// Layer `layer`'s synth (for a check against what the page thinks it is).
+    pub fn layer_synth(&self, layer: usize) -> Option<usize> {
+        self.slots.get(layer).map(|s| s.synth_index)
+    }
+
+    /// Every note off in the selected layer (the keys' notes; a preset change).
+    pub fn keys_off(&mut self) {
+        let sel = self.sel;
+        if let Some(s) = self.slots.get_mut(sel) {
+            s.all_off();
+        }
+        self.seq.forget_layer(u8::try_from(sel).unwrap_or(0));
+    }
+
+    /// Every note off in every layer (the page went to the background, or fingers were lost).
     pub fn all_off(&mut self) {
-        let synth = &mut self.synth;
-        self.held.clear(|n| synth.note_off(0, n));
+        for s in &mut self.slots {
+            s.all_off();
+        }
         self.seq.forget_sounding();
     }
 
-    /// Renders the next block; returns it as [left × BLOCK, right × BLOCK]. Never allocates or
-    /// panics.
+    /// Renders the next block: every heard layer, at its gain, summed, the click, then the
+    /// limiter. Returns it as [left × BLOCK, right × BLOCK]. Never allocates or panics.
     pub fn render(&mut self) -> &[f32] {
-        for c in &mut self.io {
-            c.fill(0.0);
-        }
+        let any_solo = self.slots.iter().any(|s| s.solo);
         // The pattern's notes for this block, at their samples; the click's start.
         let mut click_at: Option<(usize, bool)> = None;
         for e in self.seq.block(BLOCK) {
             match *e {
-                Event::On { at, pitch, velocity } => {
-                    if self.held.press(pitch) {
-                        self.synth.note_on(at, pitch, velocity);
+                Event::On { at, layer, pitch, velocity } => {
+                    let room = room(&self.slots, usize::from(layer));
+                    if let Some(s) = self.slots.get_mut(usize::from(layer))
+                        && !s.mute
+                        && (!any_solo || s.solo)
+                    {
+                        s.press(at, pitch, velocity, room);
                     }
                 }
-                Event::Off { at, pitch } => {
-                    if self.held.release(pitch) {
-                        self.synth.note_off(at, pitch);
+                Event::Off { at, layer, pitch } => {
+                    if let Some(s) = self.slots.get_mut(usize::from(layer)) {
+                        s.release(at, pitch);
                     }
                 }
                 Event::Click { at, accent } => click_at = Some((at, accent)),
             }
         }
-        self.synth.process(&mut self.io, BLOCK);
+        self.out.fill(0.0);
         let (l, r) = self.out.split_at_mut(BLOCK);
-        if let [a, b] = self.io.as_slice() {
-            l.copy_from_slice(a);
-            r.copy_from_slice(b);
+        for s in &mut self.slots {
+            if s.mute || (any_solo && !s.solo) || s.asleep() {
+                continue;
+            }
+            for c in &mut s.io {
+                c.fill(0.0);
+            }
+            s.synth.process(&mut s.io, BLOCK);
+            let loud = s.io.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+            s.quiet = if s.sounding == 0 && loud < SILENT { s.quiet.saturating_add(1) } else { 0 };
+            let (g0, g1) = (s.gain, s.target);
+            if let [a, b] = s.io.as_slice() {
+                for k in 0..BLOCK {
+                    let g = g0 + (g1 - g0) * (k as f32 / BLOCK as f32);
+                    l[k] += a[k] * g;
+                    r[k] += b[k] * g;
+                }
+            }
+            s.gain = g1;
         }
         // A click still ringing from the last block, then one starting in this one.
         match click_at {
@@ -349,11 +619,11 @@ mod tests {
         e.note_on(60, VELOCITY);
         play(&mut e, 50);
         assert!(e.load(2, 3));
-        assert_eq!((e.synth_index, e.preset_index), (2, 3));
+        assert_eq!((e.synth_index(), e.preset_index()), (2, 3));
         assert!(play(&mut e, 50).0 < 1e-4, "the new synth starts silent");
         e.note_off(60); // the finger lifts afterwards: nothing to stop
         assert!(!e.load(7, 0), "no such synth");
-        assert_eq!(e.synth_index, 2);
+        assert_eq!(e.synth_index(), 2);
     }
 
     #[test]
@@ -373,7 +643,7 @@ mod tests {
         let mut e = Engine::new(48_000.0, 0, 0).unwrap();
         let n = e.seq.stage(1);
         assert_eq!(n, 1);
-        e.seq.staging.copy_from_slice(&[960.0, 480.0, 60.0, 100.0]);
+        e.seq.staging.copy_from_slice(&[960.0, 480.0, 60.0, 100.0, 0.0]);
         e.seq.load_staged(crate::pattern::BAR);
         e.play(false);
         // Silent until beat 2 (24 000 samples at 120 bpm), then sounding.
@@ -392,7 +662,7 @@ mod tests {
         // Switching synth while a pattern note sounds leaves nothing stuck.
         let mut e = Engine::new(48_000.0, 0, 0).unwrap();
         e.seq.stage(1);
-        e.seq.staging.copy_from_slice(&[0.0, 3000.0, 60.0, 100.0]);
+        e.seq.staging.copy_from_slice(&[0.0, 3000.0, 60.0, 100.0, 0.0]);
         e.seq.load_staged(crate::pattern::BAR);
         e.play(false);
         play(&mut e, 10);
@@ -411,7 +681,127 @@ mod tests {
         e.note_on(64, 90);
         play(&mut e, 375);
         e.note_off(64);
-        assert_eq!(e.seq.recorded(), &[(64, 1920, 1920, 90)]);
+        assert_eq!(e.seq.recorded(), &[(64, 1920, 1920, 90, 0)]);
+    }
+
+    #[test]
+    fn layers_play_together_each_with_its_own_synth_gain_mute_and_solo() {
+        let mut e = Engine::new(48_000.0, 0, 0).unwrap();
+        assert_eq!(e.add_layer(2, 0), Some(1));
+        e.seq.stage(2);
+        e.seq.staging.copy_from_slice(&[0.0, 3840.0, 48.0, 100.0, 0.0, 0.0, 3840.0, 72.0, 100.0, 1.0]);
+        e.seq.load_staged(crate::pattern::BAR);
+        e.play(false);
+        let both = play(&mut e, 200).1;
+        assert!(both > 0.01, "{both}");
+        // Layer 1 alone (layer 0 muted), then layer 0 alone (layer 1 soloed off, 0 soloed).
+        e.set_mute(0, true);
+        play(&mut e, 400);
+        let one = play(&mut e, 100).1;
+        e.set_mute(0, false);
+        e.set_solo(0, true);
+        play(&mut e, 400);
+        let zero = play(&mut e, 100).1;
+        assert!(one > 0.001 && zero > 0.001 && one < both && zero < both, "{one} {zero} {both}");
+        // Gain: layer 0 down 60 dB is (almost) silent alone.
+        e.set_gain_db(0, -60.0);
+        play(&mut e, 10);
+        assert!(play(&mut e, 100).1 < zero / 100.0);
+        assert!(e.layer_synth(1) == Some(2) && e.layer_count() == 2);
+    }
+
+    #[test]
+    fn the_keys_play_the_selected_layer_and_layers_come_and_go() {
+        let mut e = Engine::new(48_000.0, 0, 0).unwrap();
+        e.add_layer(1, 0).unwrap();
+        e.select(1);
+        e.note_on(60, 100);
+        assert_eq!((e.slots[1].sounding, e.slots[0].sounding), (1, 0));
+        assert_eq!(e.synth_index(), 1);
+        assert!(e.set_param_index(0, 1.0) && !e.set_layer_param(5, 0, 1.0));
+        assert!(e.remove_layer(0));
+        assert_eq!((e.layer_count(), e.sel, e.synth_index()), (1, 0, 1));
+        assert!(!e.remove_layer(0), "never the last layer");
+        for k in 0..MAX_SLOTS {
+            let _ = k;
+            e.add_layer(0, 0);
+        }
+        assert_eq!(e.layer_count(), MAX_SLOTS);
+        assert!(e.add_layer(0, 0).is_none(), "eight at most");
+    }
+
+    #[test]
+    fn a_layer_sounds_at_most_its_voice_cap() {
+        let mut e = Engine::new(48_000.0, 0, 0).unwrap();
+        for n in 40..60 {
+            e.note_on(n, 100);
+        }
+        assert_eq!(e.slots[0].sounding, MAX_VOICES);
+        for n in 40..60 {
+            e.note_off(n);
+        }
+        assert_eq!(e.slots[0].sounding, 0, "nothing left counted");
+    }
+
+    #[test]
+    fn the_whole_idea_keeps_within_its_note_budget() {
+        for (synth, cost) in NOTE_COST.iter().enumerate() {
+            let mut e = Engine::new(48_000.0, synth, 0).unwrap();
+            for _ in 0..7 {
+                e.add_layer(synth, 0);
+            }
+            // An eight-note chord on every layer, as the pattern plays it.
+            for layer in 0..8 {
+                for n in 60..68 {
+                    let r = room(&e.slots, layer);
+                    e.slots[layer].press(0, n, 100, r);
+                }
+            }
+            let sounding: u32 = e.slots.iter().map(|s| u32::from(s.sounding)).sum();
+            assert_eq!(sounding, (NOTE_BUDGET / cost).min(64), "synth {synth}");
+            for layer in 0..8 {
+                for n in 60..68 {
+                    e.slots[layer].release(0, n);
+                }
+            }
+            assert!(e.slots.iter().all(|s| s.sounding == 0));
+        }
+    }
+
+    #[test]
+    fn a_silent_layer_sleeps_and_its_next_note_wakes_it() {
+        let mut e = Engine::new(48_000.0, 0, 0).unwrap();
+        e.note_on(60, 100);
+        play(&mut e, 40);
+        e.note_off(60);
+        play(&mut e, 40);
+        assert!(!e.slots[0].asleep(), "the release still rings");
+        play(&mut e, QUIET_BLOCKS as usize + 400);
+        assert!(e.slots[0].asleep());
+        e.note_on(64, 100);
+        assert!(!e.slots[0].asleep());
+        assert!(play(&mut e, 40).1 > 0.01, "it sounds again at once");
+    }
+
+    #[test]
+    fn a_preset_on_the_same_synth_reuses_it_and_sounds_as_a_fresh_one() {
+        for synth in 0..3 {
+            let p = preset_count(synth) / 3;
+            let mut fresh = Engine::new(48_000.0, synth, p).unwrap();
+            let mut reused = Engine::new(48_000.0, synth, preset_count(synth) - 1).unwrap();
+            reused.note_on(64, 100);
+            play(&mut reused, 50);
+            assert!(reused.load(synth, p));
+            for e in [&mut fresh, &mut reused] {
+                play(e, 20);
+                e.note_on(60, 100);
+            }
+            play(&mut fresh, 40);
+            play(&mut reused, 40);
+            let (a, b) = (play(&mut fresh, 200).1, play(&mut reused, 200).1);
+            let db = 20.0 * (b.max(1e-9) / a.max(1e-9)).log10();
+            assert!(db.abs() < 1.0, "{synth}/{p}: {a} vs {b} ({db:.2} dB)");
+        }
     }
 
     #[test]

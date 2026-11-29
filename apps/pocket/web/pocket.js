@@ -97,7 +97,7 @@
     const n = presetCount();
     $('ptitle').textContent = text(x.preset_name(st.synth, st.preset)) || '(no preset)';
     $('pnum').textContent = `${st.preset + 1} of ${n}`;
-    $('synth').textContent = st.synths[st.synth];
+    if (x) showLayers();
     [...$('synths').children].forEach((b, i) => b.setAttribute('aria-pressed', String(i === st.synth)));
   }
 
@@ -198,7 +198,7 @@
   function isOpen(pane) {
     return !$('sheet').hidden && !$(pane).hidden;
   }
-  const PANES = ['browser', 'editor', 'menupane', 'synthpane', 'rmorepane'];
+  const PANES = ['browser', 'editor', 'menupane', 'synthpane', 'rmorepane', 'layerpane'];
   function openSheet(pane) {
     $('sheet').hidden = false;
     for (const p of PANES) $(p).hidden = p !== pane;
@@ -207,6 +207,7 @@
     if (pane === 'browser') buildBrowser(true);
     else if (pane === 'editor') buildEditor();
     else if (pane === 'menupane') tick();
+    else if (pane === 'layerpane') buildLayerList();
   }
   function closeSheet() {
     $('sheet').hidden = true;
@@ -294,7 +295,7 @@
   }
 
   $('pname').addEventListener('click', () => openSheet('browser'));
-  $('synth').addEventListener('click', () => openSheet('synthpane'));
+  $('synth').addEventListener('click', () => openSheet('layerpane'));
   $('menu').addEventListener('click', () => (isOpen('menupane') ? closeSheet() : openSheet('menupane')));
   $('rmore').addEventListener('click', () => (isOpen('rmorepane') ? closeSheet() : openSheet('rmorepane')));
   for (const id of ['mclose', 'sclose', 'rclose']) $(id).addEventListener('click', closeSheet);
@@ -310,7 +311,7 @@
     if (!n) return;
     const c = new Float32Array(x.memory.buffer, x.changes_ptr(), n * 2).slice();
     for (let k = 0; k < n; k++) {
-      if (st.node) st.node.port.postMessage({ param: [st.synth, c[k * 2], c[k * 2 + 1]] });
+      if (st.node) st.node.port.postMessage({ param: [x.roll_current(), st.synth, c[k * 2], c[k * 2 + 1]] });
     }
     x.edit_store();
     savePatternSoon();
@@ -537,7 +538,7 @@
     for (const id of fingers.keys()) fingers.set(id, -1);
     for (const note of down.keys()) light(note, false);
     down.clear();
-    if (st.node) st.node.port.postMessage({ panic: 1 });
+    if (st.node) st.node.port.postMessage({ keys_off: 1 });
   }
 
   function noteAt(e) {
@@ -755,6 +756,7 @@
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       letGoOfKeys();
+      if (st.node) st.node.port.postMessage({ panic: 1 });
       fingers.clear();
     } else if (st.ctx) {
       st.ctx.resume().catch(() => {});
@@ -862,6 +864,7 @@
     posAt: 0,
     click: false,
     qrec: true,
+    ghosts: true,
     dirty: false,
   };
   const rget = (f) => x.roll_get(f);
@@ -886,7 +889,8 @@
   }
   function sendPattern() {
     if (!st.node) return;
-    const notes = notesNow();
+    const n = x.roll_all();
+    const notes = new Float64Array(x.memory.buffer, x.roll_notes_ptr(), n * 5).slice();
     st.node.port.postMessage({ pattern: notes, length: rget(5) }, [notes.buffer]);
   }
   let saveTimer = 0;
@@ -947,13 +951,12 @@
     showPreset();
     st.controls = x.edit_open(synth, preset);
     const changed = x.edit_restore();
+    void changed;
     if (st.node) {
       letGoOfKeys();
-      st.node.port.postMessage({ load: [synth, preset] });
-      // The slider changes go after the switch (the audio thread applies messages in order).
-      sendChanges(changed);
       seqInit();
     }
+    showLayers();
     $('bars').value = String(rget(0));
     $('bpm').value = String(Math.round(rget(1)));
     $('grid').value = String(rget(2));
@@ -965,6 +968,224 @@
     drawRoll();
     showIdeas();
   }
+  // --- layers --------------------------------------------------------------------------------------
+  const lget = (i, f) => x.roll_layer_get(i, f);
+  function layerColour(i, a) {
+    return `rgba(${lget(i, 5)},${lget(i, 6)},${lget(i, 7)},${a})`;
+  }
+  function layerName(i) {
+    return `${st.synths[lget(i, 0)] || ''} · ${text(x.preset_name(lget(i, 0), lget(i, 1)))}`;
+  }
+  // Every layer to the audio thread: sounds, mix, the slider changes of each; then the quick edit
+  // back on the selected one.
+  function syncLayers() {
+    if (!st.node) return;
+    const n = x.roll_layer_count();
+    const cur = x.roll_current();
+    const list = Array.from({ length: n }, (_, i) => [lget(i, 0), lget(i, 1), lget(i, 2), lget(i, 3) === 1, lget(i, 4) === 1]);
+    st.node.port.postMessage({ layers: list, sel: cur });
+    for (let i = 0; i < n; i++) sendParams(i, list[i][0], x.edit_layer(i));
+    st.controls = x.edit_layer(cur);
+  }
+  function sendParams(layer, synth, n) {
+    if (!n || !st.node) return;
+    const c = new Float32Array(x.memory.buffer, x.changes_ptr(), n * 2).slice();
+    for (let k = 0; k < n; k++) st.node.port.postMessage({ param: [layer, synth, c[k * 2], c[k * 2 + 1]] });
+  }
+  // Fingers lift from the keys' view of things (the audio thread lets go of the old layer's notes).
+  function forgetFingers() {
+    for (const id of fingers.keys()) fingers.set(id, -1);
+    for (const note of down.keys()) light(note, false);
+    down.clear();
+  }
+  // The roll, the keys, the preset, Edit and Record now act on layer `i`.
+  function useLayer(i) {
+    forgetFingers();
+    const synth = lget(i, 0);
+    const newSynth = synth !== st.synth;
+    st.synth = synth;
+    st.preset = lget(i, 1);
+    if (newSynth) openBrowseData();
+    showPreset();
+    st.controls = x.edit_layer(i);
+    if (st.node) st.node.port.postMessage({ layer_select: i });
+    if (isOpen('editor')) buildEditor();
+    showRollButtons();
+    drawRoll();
+    showLayers();
+    benchSoon();
+  }
+  function selectLayer(i) {
+    if (x.roll_layer_select(i)) {
+      useLayer(i);
+      savePatternSoon();
+    }
+  }
+  function addLayer() {
+    const i = x.roll_layer_add(st.synth, 0);
+    if (i < 0) return;
+    if (st.node) {
+      st.node.port.postMessage({ layer_add: [st.synth, 0] });
+    }
+    selectLayer(i);
+    sendPattern();
+  }
+  function duplicateLayer(i) {
+    const j = x.roll_layer_dup(i);
+    if (j < 0) return;
+    if (st.node) {
+      st.node.port.postMessage({ layer_add: [lget(j, 0), lget(j, 1)] });
+      st.node.port.postMessage({ layer_mix: [j, lget(j, 2), lget(j, 3), lget(j, 4)] });
+      sendParams(j, lget(j, 0), x.edit_layer(j));
+    }
+    selectLayer(j);
+    sendPattern();
+  }
+  function removeLayer(i) {
+    if (!x.roll_layer_remove(i)) return;
+    if (st.node) st.node.port.postMessage({ layer_remove: i });
+    useLayer(x.roll_current());
+    sendPattern();
+    savePatternSoon();
+  }
+  function setMix(i, db, mute, solo) {
+    x.roll_layer_mix(i, db, mute ? 1 : 0, solo ? 1 : 0);
+    if (st.node) st.node.port.postMessage({ layer_mix: [i, lget(i, 2), lget(i, 3), lget(i, 4)] });
+    showLayers();
+    savePatternSoon();
+  }
+  // The header's chip, the keys' strip and the Layers sheet.
+  function showLayers() {
+    if (!x) return;
+    const n = x.roll_layer_count();
+    const cur = x.roll_current();
+    const chip = $('synth');
+    chip.innerHTML = '';
+    const dot = document.createElement('span');
+    dot.className = 'ldot';
+    dot.style.background = layerColour(cur, 1);
+    chip.append(dot, document.createTextNode(st.synths[st.synth] || ''));
+    if (n > 1) {
+      const sm = document.createElement('small');
+      sm.textContent = ` ${cur + 1}/${n}`;
+      chip.append(sm);
+    }
+    const strip = $('layerstrip');
+    strip.textContent = '';
+    for (let i = 0; i < n; i++) {
+      const b = document.createElement('button');
+      b.className = 'lchip' + (lget(i, 3) === 1 ? ' muted' : '');
+      b.setAttribute('aria-pressed', String(i === cur));
+      const d = document.createElement('span');
+      d.className = 'ldot';
+      d.style.background = layerColour(i, 1);
+      b.append(d, document.createTextNode(st.synths[lget(i, 0)] || ''));
+      let held = 0;
+      b.addEventListener('pointerdown', () => {
+        held = setTimeout(() => {
+          held = -1;
+          openSheet('layerpane');
+        }, 550);
+      });
+      b.addEventListener('pointerup', () => {
+        if (held !== -1) clearTimeout(held);
+      });
+      b.addEventListener('click', () => {
+        if (held === -1) return;
+        selectLayer(i);
+      });
+      strip.append(b);
+    }
+    if (n < 8) {
+      const plus = document.createElement('button');
+      plus.className = 'lchip';
+      plus.textContent = '+';
+      plus.setAttribute('aria-label', 'Add a layer');
+      plus.addEventListener('click', addLayer);
+      strip.append(plus);
+    }
+    if (isOpen('layerpane')) buildLayerList();
+  }
+  function buildLayerList() {
+    const list = $('layerlist');
+    list.textContent = '';
+    const n = x.roll_layer_count();
+    const cur = x.roll_current();
+    for (let i = 0; i < n; i++) {
+      const row = document.createElement('div');
+      row.className = 'lrow' + (i === cur ? ' current' : '');
+      const sw = document.createElement('span');
+      sw.className = 'lswatch';
+      sw.style.background = layerColour(i, 1);
+      const name = document.createElement('button');
+      name.className = 'lname';
+      name.textContent = layerName(i);
+      name.addEventListener('click', () => selectLayer(i));
+      const m = document.createElement('button');
+      m.textContent = 'M';
+      m.className = 'lm';
+      m.setAttribute('aria-pressed', String(lget(i, 3) === 1));
+      m.setAttribute('aria-label', 'Mute');
+      m.addEventListener('click', () => setMix(i, lget(i, 2), lget(i, 3) !== 1, lget(i, 4) === 1));
+      const so = document.createElement('button');
+      so.textContent = 'S';
+      so.className = 'ls';
+      so.setAttribute('aria-pressed', String(lget(i, 4) === 1));
+      so.setAttribute('aria-label', 'Solo');
+      so.addEventListener('click', () => setMix(i, lget(i, 2), lget(i, 3) === 1, lget(i, 4) !== 1));
+      const vol = document.createElement('input');
+      vol.type = 'range';
+      vol.min = '-40';
+      vol.max = '6';
+      vol.step = '0.5';
+      vol.value = String(lget(i, 2));
+      vol.className = 'lvol';
+      vol.setAttribute('aria-label', 'Volume');
+      vol.addEventListener('input', () => {
+        x.roll_layer_mix(i, Number(vol.value), lget(i, 3), lget(i, 4));
+        if (st.node) st.node.port.postMessage({ layer_mix: [i, lget(i, 2), lget(i, 3), lget(i, 4)] });
+        savePatternSoon();
+      });
+      const dup = document.createElement('button');
+      dup.textContent = '⧉';
+      dup.setAttribute('aria-label', 'Duplicate');
+      dup.className = 'ldup';
+      dup.disabled = n >= 8;
+      dup.addEventListener('click', () => duplicateLayer(i));
+      const del = document.createElement('button');
+      del.textContent = '✕';
+      del.setAttribute('aria-label', 'Delete');
+      del.className = 'ldel';
+      del.disabled = n <= 1;
+      del.addEventListener('click', () => {
+        if (!del.classList.contains('sure')) {
+          del.classList.add('sure');
+          del.textContent = 'Sure?';
+          setTimeout(() => {
+            if (del.isConnected) {
+              del.classList.remove('sure');
+              del.textContent = '✕';
+            }
+          }, 3000);
+          return;
+        }
+        removeLayer(i);
+      });
+      row.append(sw, name, m, so, vol, dup, del);
+      list.append(row);
+    }
+    $('layeradd').disabled = n >= 8;
+  }
+  $('layeradd').addEventListener('click', addLayer);
+  $('layersynth').addEventListener('click', () => openSheet('synthpane'));
+  $('lclose').addEventListener('click', closeSheet);
+  $('ghosts').addEventListener('click', () => {
+    seq.ghosts = !seq.ghosts;
+    $('ghosts').setAttribute('aria-pressed', String(seq.ghosts));
+    savePrefs();
+    drawRoll();
+  });
+
   function showIdeas() {
     const it = ideas.list.find((i) => i.id === ideas.cur);
     const name = $('ideaname');
@@ -1075,7 +1296,7 @@
     sendStatus(how === 'shared' ? 'Sent.' : how === 'downloaded' ? 'Saved to your downloads.' : '');
   });
   function savePrefs() {
-    store.set('seqprefs', JSON.stringify({ click: seq.click, qrec: seq.qrec, view: seq.view }));
+    store.set('seqprefs', JSON.stringify({ click: seq.click, qrec: seq.qrec, view: seq.view, ghosts: seq.ghosts }));
   }
 
   function rollInit() {
@@ -1092,6 +1313,7 @@
       const p = JSON.parse(store.get('seqprefs') || '{}') || {};
       seq.click = !!p.click;
       seq.qrec = p.qrec !== false;
+      seq.ghosts = p.ghosts !== false;
       if (p.view === 'roll') seq.view = 'roll';
     } catch (_) {
       /* defaults */
@@ -1112,13 +1334,8 @@
   }
 
   function seqInit() {
+    syncLayers();
     sendPattern();
-    // The selected layer's slider changes (a reload starts the audio thread on the bare preset).
-    const n = x.edit_restore();
-    if (n) {
-      const c = new Float32Array(x.memory.buffer, x.changes_ptr(), n * 2).slice();
-      for (let k = 0; k < n; k++) st.node.port.postMessage({ param: [st.synth, c[k * 2], c[k * 2 + 1]] });
-    }
     st.node.port.postMessage({ tempo: rget(1) });
     st.node.port.postMessage({ click: seq.click });
   }
@@ -1127,6 +1344,7 @@
     if (!x) return;
     $('snap').setAttribute('aria-pressed', String(rget(3) === 1));
     $('qrec').setAttribute('aria-pressed', String(seq.qrec));
+    $('ghosts').setAttribute('aria-pressed', String(seq.ghosts));
     $('click').setAttribute('aria-pressed', String(seq.click));
     $('undo').disabled = rget(10) !== 1;
     $('redo').disabled = rget(11) !== 1;
@@ -1296,8 +1514,9 @@
 
   // --- recorded notes from the keys ---
   function onRecorded(rec) {
-    for (const [p, start, len, vel] of rec) x.roll_recorded(p, start, len, vel, seq.qrec ? 1 : 0);
+    for (const [p, start, len, vel, layer] of rec) x.roll_recorded_to(layer, p, start, len, vel, seq.qrec ? 1 : 0);
     patternChanged();
+    showLayers();
   }
 
   // --- drawing ---
@@ -1369,9 +1588,24 @@
         g.fillText(String(t / 3840 + 1), lx + 3, 11);
       }
     }
+    // The other layers' notes, faint, in their colours.
+    if (seq.ghosts) {
+      const n = x.roll_others();
+      const o = new Float64Array(x.memory.buffer, x.roll_others_ptr(), n * 4).slice();
+      for (let i = 0; i < n; i++) {
+        const [start, nl, p, layer] = o.subarray(i * 4, i * 4 + 4);
+        const nx = X(start);
+        const nw = Math.max(3, nl / tpp);
+        const ny = Y(p);
+        if (nx > W || nx + nw < STRIP || ny > H || ny + row < 0) continue;
+        g.fillStyle = layerColour(layer, 0.28);
+        g.fillRect(Math.max(STRIP, nx) + 0.5, ny + 2, nw - 1 - Math.max(0, STRIP - nx), row - 4);
+      }
+    }
     // Notes: brighter when louder; the selected one outlined, with a grip on its right edge.
     const notes = notesNow();
     const sel = rget(4);
+    const cur = x.roll_current();
     for (let i = 0; i < notes.length / 4; i++) {
       const [start, nl, p, vel] = notes.subarray(i * 4, i * 4 + 4);
       const nx = X(start);
@@ -1379,7 +1613,7 @@
       const ny = Y(p);
       if (nx > W || nx + nw < STRIP || ny > H || ny + row < 0) continue;
       const a = 0.45 + (0.55 * vel) / 127;
-      g.fillStyle = i === sel ? `rgba(143,184,226,${a})` : `rgba(64,132,196,${a})`;
+      g.fillStyle = i === sel ? `rgba(235,240,245,${a})` : layerColour(cur, a);
       g.fillRect(Math.max(STRIP, nx) + 0.5, ny + 1, nw - 1 - Math.max(0, STRIP - nx), row - 2);
       if (i === sel) {
         g.strokeStyle = '#ffffff';
@@ -1686,6 +1920,8 @@
       tick: tickNow(),
       notes: x ? (() => { const f = notesNow(); return Array.from({ length: f.length / 4 }, (_, i) => Array.from(f.subarray(i * 4, i * 4 + 4))); })() : [],
       selected: x ? rget(4) : -1,
+      current: x ? x.roll_current() : 0,
+      layerList: x ? Array.from({ length: x.roll_layer_count() }, (_, i) => ({ synth: x.roll_layer_get(i, 0), preset: x.roll_layer_get(i, 1), db: x.roll_layer_get(i, 2), mute: x.roll_layer_get(i, 3) === 1, solo: x.roll_layer_get(i, 4) === 1, notes: x.roll_layer_get(i, 8) })) : [],
       rollView: x ? { xTick: rget(6), tpp: rget(7), top: rget(8), row: rget(9), bars: rget(0), bpm: rget(1), grid: rget(2) } : null,
       editorOpen: isOpen('editor'),
       scope: st.scope,
@@ -1702,6 +1938,20 @@
       errors: st.errors.slice(),
       sampleRate: st.ctx ? st.ctx.sampleRate : 0,
     }),
+    // For the automated check: a new idea of `n` layers of `synth`, each holding an 8-note chord
+    // through the whole pattern (the heaviest case), sent to the audio thread.
+    loadTest: (synth, n) => {
+      saveIdeaNow();
+      const id = newId();
+      ideas.list.push({ id, name: `Load test ${n}x`, json: null });
+      ideas.cur = id;
+      x.roll_new(synth, 0);
+      for (let i = 1; i < n; i++) x.roll_layer_add(synth, 0);
+      const len = rget(5);
+      for (let i = 0; i < n; i++) for (const p of [48, 55, 60, 64, 67, 72, 76, 79]) x.roll_recorded_to(i, p, 0, len, 100, 0);
+      applyIdea();
+      saveIdeaNow();
+    },
     // The quick edit as a desktop-format preset (for the check; saving comes later).
     editJson: (name) => {
       putInput(name);

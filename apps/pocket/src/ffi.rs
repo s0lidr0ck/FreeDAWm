@@ -41,6 +41,8 @@ thread_local! {
     static NOTES: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
     /// Tap-tempo times, seconds.
     static TAPS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    /// The other layers' notes for the roll to draw: start, length, pitch, layer each.
+    static OTHERS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
     /// A file made for the page to hand on (the MIDI export), read with `bytes_ptr`.
     static BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
@@ -491,16 +493,16 @@ pub extern "C" fn edit_json() -> u32 {
     set_text(&json)
 }
 
-/// Sets parameter `index` of the audio thread's synth, if it is still synth `synth`: 1 if set.
+/// Sets parameter `index` of layer `layer`'s synth, if it is still synth `synth`: 1 if set.
 #[unsafe(no_mangle)]
-pub extern "C" fn set_param(synth: u32, index: u32, value: f32) -> u32 {
-    with_engine(0, |e| u32::from(e.synth_index == idx(synth) && e.set_param_index(idx(index), value)))
+pub extern "C" fn set_param(layer: u32, synth: u32, index: u32, value: f32) -> u32 {
+    with_engine(0, |e| u32::from(e.layer_synth(idx(layer)) == Some(idx(synth)) && e.set_layer_param(idx(layer), idx(index), value)))
 }
 
 // --- the pattern's player (the audio thread's instance) ---------------------------------------
 
-/// Room for `n` pattern notes (4 numbers each: start, length, pitch, velocity); the page writes
-/// them there, then calls `seq_load`. Never more than the player was made for.
+/// Room for `n` pattern notes (5 numbers each: start, length, pitch, velocity, layer); the page
+/// writes them there, then calls `seq_load`. Never more than the player was made for.
 #[unsafe(no_mangle)]
 pub extern "C" fn seq_stage(n: u32) -> *mut f64 {
     with_engine(std::ptr::null_mut(), |e| {
@@ -562,17 +564,58 @@ pub extern "C" fn rec_count() -> u32 {
     with_engine(0, |e| u32::try_from(e.seq.recorded().len()).unwrap_or(0))
 }
 
-/// Recorded note `i`'s `field`: 0 pitch, 1 start, 2 length, 3 velocity.
+/// Recorded note `i`'s `field`: 0 pitch, 1 start, 2 length, 3 velocity, 4 layer.
 #[unsafe(no_mangle)]
 pub extern "C" fn rec_get(i: u32, field: u32) -> f64 {
     with_engine(0.0, |e| {
-        e.seq.recorded().get(idx(i)).map_or(0.0, |&(p, s, l, v)| match field {
+        e.seq.recorded().get(idx(i)).map_or(0.0, |&(p, s, l, v, layer)| match field {
             0 => f64::from(p),
             1 => s as f64,
             2 => l as f64,
-            _ => f64::from(v),
+            3 => f64::from(v),
+            _ => f64::from(layer),
         })
     })
+}
+
+// --- layers (the audio thread's instance) -----------------------------------------------------
+
+/// Adds a layer playing `synth`'s `preset`; its index, or −1. Makes the synth (allocates).
+#[unsafe(no_mangle)]
+pub extern "C" fn layer_add(synth: u32, preset: u32) -> i32 {
+    with_engine(-1, |e| e.add_layer(idx(synth), idx(preset)).and_then(|i| i32::try_from(i).ok()).unwrap_or(-1))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn layer_remove(layer: u32) -> u32 {
+    with_engine(0, |e| u32::from(e.remove_layer(idx(layer))))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn layer_count() -> u32 {
+    with_engine(0, |e| u32::try_from(e.layer_count()).unwrap_or(0))
+}
+
+/// Selects the layer the keys play and record into.
+#[unsafe(no_mangle)]
+pub extern "C" fn layer_select(layer: u32) {
+    with_engine((), |e| e.select(idx(layer)));
+}
+
+/// Layer `layer`'s volume (dB), mute and solo.
+#[unsafe(no_mangle)]
+pub extern "C" fn layer_mix(layer: u32, db: f32, mute: u32, solo: u32) {
+    with_engine((), |e| {
+        e.set_gain_db(idx(layer), db);
+        e.set_mute(idx(layer), mute != 0);
+        e.set_solo(idx(layer), solo != 0);
+    });
+}
+
+/// Switches layer `layer`'s synth and preset at once: 1 on success.
+#[unsafe(no_mangle)]
+pub extern "C" fn load_layer(layer: u32, synth: u32, preset: u32) -> u32 {
+    with_engine(0, |e| u32::from(e.load_layer(idx(layer), idx(synth), idx(preset))))
 }
 
 #[unsafe(no_mangle)]
@@ -936,4 +979,98 @@ pub extern "C" fn preview_off(n: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn note_label(n: u32) -> u32 {
     set_text(&note(n).map(keys::note_name).unwrap_or_default())
+}
+
+/// Lets go of the notes the keys hold on the selected layer (a preset change, fingers lost).
+#[unsafe(no_mangle)]
+pub extern "C" fn keys_off() {
+    with_engine((), Engine::keys_off);
+}
+
+// --- the idea's layers (the page's instance) ----------------------------------------------------
+
+/// Every layer's notes for the audio thread; returns how many (read with `roll_notes_ptr`, 5
+/// numbers each: start, length, pitch, velocity, layer).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_all() -> u32 {
+    let raw = with_roll(|r| r.all_raw()).unwrap_or_default();
+    let n = raw.len() / 5;
+    NOTES.with(|b| {
+        if let Ok(mut b) = b.try_borrow_mut() {
+            *b = raw;
+        }
+    });
+    u32::try_from(n).unwrap_or(0)
+}
+
+/// The other layers' notes; returns how many (read with `roll_others_ptr`, 4 numbers each:
+/// start, length, pitch, layer).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_others() -> u32 {
+    let raw = with_roll(|r| r.others()).unwrap_or_default();
+    let n = raw.len() / 4;
+    OTHERS.with(|b| {
+        if let Ok(mut b) = b.try_borrow_mut() {
+            *b = raw;
+        }
+    });
+    u32::try_from(n).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_others_ptr() -> *const f64 {
+    OTHERS.with(|b| b.try_borrow().map_or(std::ptr::null(), |b| b.as_ptr()))
+}
+
+/// Selects layer `i` for the roll, the keys and the quick edit: 1 if it changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_layer_select(i: u32) -> u32 {
+    with_roll(|r| u32::from(r.select_layer(idx(i)))).unwrap_or(0)
+}
+
+/// Adds a layer playing `synth`'s `preset`; its index or −1.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_layer_add(synth: u32, preset: u32) -> i32 {
+    with_roll(|r| r.add_layer(idx(synth), idx(preset)).and_then(|i| i32::try_from(i).ok()).unwrap_or(-1)).unwrap_or(-1)
+}
+
+/// Adds a copy of layer `i`; its index or −1.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_layer_dup(i: u32) -> i32 {
+    with_roll(|r| r.duplicate_layer(idx(i)).and_then(|i| i32::try_from(i).ok()).unwrap_or(-1)).unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_layer_remove(i: u32) -> u32 {
+    with_roll(|r| u32::from(r.remove_layer(idx(i)))).unwrap_or(0)
+}
+
+/// Layer `i`'s volume (dB), mute and solo.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_layer_mix(i: u32, db: f32, mute: u32, solo: u32) {
+    with_roll(|r| r.set_mix(idx(i), db, mute != 0, solo != 0));
+}
+
+/// A note recorded from the keys into layer `layer` (see `roll_recorded`). 1 if added.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_recorded_to(layer: u32, pitch: u32, start: f64, length: f64, velocity: u32, quantize: u32) -> u32 {
+    let (Some(p), true, true) = (note(pitch), start.is_finite(), length.is_finite()) else { return 0 };
+    let v = u8::try_from(velocity.min(127)).unwrap_or(100);
+    with_roll(|r| u32::from(r.add_recorded_to(idx(layer), p, start as i64, length as i64, v, quantize != 0))).unwrap_or(0)
+}
+
+/// Opens the quick edit on layer `i`'s sound with its stored changes; returns how many parameters
+/// differ from its preset (read them with `changes_ptr`: send them to that layer's synth).
+#[unsafe(no_mangle)]
+pub extern "C" fn edit_layer(i: u32) -> u32 {
+    let layer = with_roll(|r| r.layers_now().get(idx(i)).cloned()).flatten();
+    let Some(l) = layer else { return put_changes(Vec::new()) };
+    let mut e = Edit::new(l.synth, l.preset);
+    let changes = e.as_mut().map(|e| e.restore(&l.edits, &l.scales)).unwrap_or_default();
+    EDIT.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = e;
+        }
+    });
+    put_changes(changes)
 }

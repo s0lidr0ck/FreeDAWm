@@ -198,7 +198,10 @@ async function holdOne() {
 
 // The synth chooser (the header's synth chip opens it).
 async function chooseSynth(i) {
+  // The header chip opens the Layers sheet; its "Synth of this layer…" the synths.
   await tapEl('synth');
+  await sleep(150);
+  await tapEl('layersynth');
   await sleep(150);
   await tapSel('#synths button', i);
   await sleep(300);
@@ -739,10 +742,11 @@ try {
   for (const [w, h] of [[360, 780], [390, 844], [412, 800]]) {
     await phone(w, h);
     await sleep(500);
-    const rows = await rowsOk(['top', 'transport']);
+    // The keys view has the layer strip as its third row (it scrolls sideways past a few layers).
+    const rows = await rowsOk(['top', 'layerstrip', 'transport']);
     check(rows.every(([, r]) => r === 'ok'), `${w}px keys view: no control row wraps (${rows.map((r) => r.join(' ')).join(', ')})`);
     const kbTop = await evaluate("document.getElementById('kbwrap').getBoundingClientRect().top");
-    check(kbTop < 110, `${w}px: the keys start right under the two rows (${kbTop.toFixed(0)} px)`);
+    check(kbTop < 150, `${w}px: the keys start right under the three rows (${kbTop.toFixed(0)} px)`);
     if (w === 412) {
       await shot('tidy-keys-412x800.png');
       await tapEl('menu');
@@ -853,6 +857,144 @@ try {
   await tap(422, 195);
   await until('the sound starts again', async () => (await debug()).state === 'running');
   await holdOne();
+
+  // --- layers ---
+  await phone(412, 800);
+  await sleep(400);
+  if ((await debug()).view !== 'keys') await tapEl('view');
+  const lshot = async (name) => {
+    if (!shots) return;
+    const { data } = await page('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(shots, name), Buffer.from(data, 'base64'));
+  };
+  check((await evaluate("document.querySelectorAll('#layerstrip .lchip').length")) === 2, 'the keys view shows the layer strip: one layer and +');
+  await tapSel('#layerstrip .lchip', 1);
+  await sleep(500);
+  d = await debug();
+  check(d.layerList.length === 2 && d.current === 1, `+ adds a layer and selects it (${d.layerList.length} layers, current ${d.current})`);
+  check((await evaluate("document.getElementById('synth').textContent")).includes('2/2'), 'the header chip says which layer');
+  // Its own synth: Cicada, through the Layers sheet.
+  await tapEl('synth');
+  await sleep(200);
+  check(!(await evaluate("document.getElementById('layerpane').hidden")), 'the header chip opens the Layers sheet');
+  await tapEl('layersynth');
+  await sleep(150);
+  await tapSel('#synths button', 1);
+  await sleep(600);
+  d = await debug();
+  check(d.layerList[1].synth === 1 && d.layerList[0].synth !== 1 && d.synth === 'Cicada', `the selected layer gets its own synth (${d.layerList.map((l) => l.synth)})`);
+  // Its synth is kept: stepping Cicada's presets and selecting the other layer and back build
+  // nothing, so they cause no dropouts (making Cicada above may).
+  await sleep(1500);
+  const dropsAt = (await debug()).drops;
+  for (let k = 0; k < 4; k++) {
+    await tapEl('next');
+    await sleep(350);
+  }
+  await tapSel('#layerstrip .lchip', 0);
+  await sleep(400);
+  await tapSel('#layerstrip .lchip', 1);
+  await sleep(800);
+  d = await debug();
+  const stepDrops = d.drops && dropsAt ? d.drops.events - dropsAt.events : null;
+  report.cicadaDropsStepAndSelect = stepDrops;
+  check(stepDrops === 0 && d.current === 1 && d.synth === 'Cicada', `stepping Cicada presets and selecting layers cause no dropouts (${stepDrops})`);
+  // The keys play the selected layer; record a note into it while the pattern plays.
+  const before1 = d.layerList[1].notes;
+  await tapEl('rec');
+  await sleep(2400);
+  // C4, near the first layer's notes (60–67), so the roll can frame both layers below.
+  const kc1 = await lowestC();
+  const kp1 = await keyPoint(kc1 <= 60 ? 72 : kc1 + 4);
+  await touch('touchStart', [{ id: 4, x: kp1[0], y: kp1[1] }]);
+  await sleep(300);
+  await touch('touchEnd', []);
+  await sleep(500);
+  await tapEl('play');
+  await tapEl('rec');
+  await sleep(300);
+  d = await debug();
+  check(d.layerList[1].notes === before1 + 1 && d.layerList[0].notes === kept.length, `recording goes into the selected layer (${d.layerList.map((l) => l.notes)})`);
+  await lshot('layers-keys-412x800.png');
+  // Mute, solo, volume, duplicate, delete.
+  await tapEl('synth');
+  await sleep(200);
+  await tapSel('#layerlist .lm', 0);
+  d = await debug();
+  check(d.layerList[0].mute && !d.layerList[1].mute, 'M mutes a layer');
+  await tapSel('#layerlist .ls', 1);
+  check((await debug()).layerList[1].solo, 'S solos one');
+  await evaluate("(() => { const v = document.querySelectorAll('#layerlist .lvol')[1]; v.value = '-12'; v.dispatchEvent(new Event('input')); })()");
+  check((await debug()).layerList[1].db === -12, 'the slider sets its volume');
+  await tapSel('#layerlist .ldup', 1);
+  await sleep(500);
+  d = await debug();
+  check(d.layerList.length === 3 && d.current === 2 && d.layerList[2].synth === 1 && d.layerList[2].notes === d.layerList[1].notes, `duplicate copies a layer (${d.layerList.length})`);
+  await tapEl('synth');
+  await sleep(200);
+  await lshot('layers-sheet-412x800.png');
+  await tapSel('#layerlist .ldel', 2);
+  check((await debug()).layerList.length === 3, 'delete asks first');
+  await tapSel('#layerlist .ldel', 2);
+  await sleep(400);
+  d = await debug();
+  check(d.layerList.length === 2 && d.current === 1, `then deletes (${d.layerList.length}, current ${d.current})`);
+  await tapSel('#layerlist .ls', 1);
+  await tapSel('#layerlist .lm', 0);
+  await tapEl('lclose');
+  // Both layers play together.
+  await evaluate('window.pocket.resetHeard()');
+  await tapEl('play');
+  await sleep(4200);
+  d = await debug();
+  check(d.heard > 0.01, `the layers play together (peak ${d.heard.toFixed(3)})`);
+  await tapEl('play');
+  // The roll edits the selected layer, the other's notes faint behind.
+  await tapEl('view');
+  await sleep(400);
+  await inMenu('rmore', 'fit');
+  await sleep(200);
+  await lshot('layers-roll-412x800.png');
+  check((await evaluate("document.getElementById('ghosts').getAttribute('aria-pressed')")) === 'true', 'the other layers show faintly (on by default)');
+  await tapEl('view');
+  // Send to FreeDAWm: one track per layer.
+  const dl2 = mkdtempSync(join(tmpdir(), 'pocket-dl2-'));
+  await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dl2 });
+  await tapEl('menu');
+  await sleep(200);
+  await tapEl('sendfd');
+  let f2 = null;
+  for (let k = 0; k < 50 && !f2; k++) {
+    f2 = readdirSync(dl2).find((n) => n.endsWith('.fdawm'));
+    await sleep(100);
+  }
+  await tapEl('mclose');
+  if (f2) {
+    const sess = JSON.parse(readFileSync(join(dl2, f2), 'utf8'));
+    const tr = sess.tracks.filter((t) => t.instrument);
+    check(tr.length === 2 && tr[1].instrument.plugin === 'wavetable_synth', `the export has a track per layer (${tr.map((t) => t.name + ':' + t.instrument.plugin)})`);
+    if (shots) copyFileSync(join(dl2, f2), join(shots, 'export-example', 'two-layers.fdawm'));
+  } else check(false, 'the two-layer export was handed over');
+  rmSync(dl2, { recursive: true, force: true });
+
+  // The load of 4 and 8 layers of each synth, an 8-note chord held on every layer (this
+  // computer, not a phone).
+  for (const synth of [0, 1, 2]) {
+    for (const n of [4, 8]) {
+      await evaluate(`window.pocket.loadTest(${synth}, ${n})`);
+      await sleep(400);
+      await tapEl('play');
+      await sleep(1200);
+      await evaluate("document.getElementById('reset').click()");
+      await sleep(2600);
+      d = await debug();
+      const st8 = d.stats || {};
+      report[`load_${['burley', 'cicada', 'steeple'][synth]}_${n}`] = `avg ${Math.round((st8.avg || 0) * 100)}% peak ${Math.round((st8.peak || 0) * 100)}% late ${st8.late} drops ${d.drops && d.dropBase ? d.drops.events - d.dropBase.events : '?'} heard ${d.heard.toFixed(2)}`;
+      await tapEl('play');
+      await sleep(300);
+    }
+  }
+  check(Object.keys(report).filter((k) => k.startsWith('load_')).length === 6, 'the 4- and 8-layer loads were measured');
 
   // Full screen, where the browser has it.
   await tapEl('menu');
