@@ -126,6 +126,11 @@ impl Sequencer {
         self.bpm * BEAT as f64 / 60.0 / self.rate
     }
 
+    /// Ticks per sample at the tempo (the audio layers find their place in the take with it).
+    pub fn ticks_per_sample(&self) -> f64 {
+        self.tps()
+    }
+
     pub fn pos(&self) -> f64 {
         self.pos
     }

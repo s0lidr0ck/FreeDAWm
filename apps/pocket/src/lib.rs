@@ -12,6 +12,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod browse;
+pub mod bundle;
 pub mod edit;
 pub mod engine;
 pub mod export;
@@ -21,6 +22,7 @@ pub mod keys;
 pub mod limiter;
 pub mod pattern;
 pub mod sched;
+pub mod take;
 
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]

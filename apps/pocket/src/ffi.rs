@@ -43,6 +43,14 @@ thread_local! {
     static TAPS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
     /// The other layers' notes for the roll to draw: start, length, pitch, layer each.
     static OTHERS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    /// Samples handed in or out (a take, a block of microphone input, a calibration recording),
+    /// written and read through `audio_buf`.
+    static AUDIO: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    /// The recording being cut into passes (the page's instance), and the passes it gave.
+    static MIC: RefCell<Option<crate::take::Recorder>> = const { RefCell::new(None) };
+    static PASSES: RefCell<Vec<Vec<f32>>> = const { RefCell::new(Vec::new()) };
+    /// The takes going with the next bundle: layer → samples and rate.
+    static EXPORT_TAKES: RefCell<crate::export::Takes> = const { RefCell::new(std::collections::BTreeMap::new()) };
     /// A file made for the page to hand on (the MIDI export), read with `bytes_ptr`.
     static BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
@@ -64,6 +72,31 @@ fn with_engine<R>(none: R, f: impl FnOnce(&mut Engine) -> R) -> R {
         },
         Err(_) => none,
     })
+}
+
+/// The most samples handed in at once (ten minutes at 48 kHz).
+const MAX_AUDIO: usize = 48_000 * 600;
+
+fn with_audio<R>(none: R, f: impl FnOnce(&mut Vec<f32>) -> R) -> R {
+    AUDIO.with(|a| match a.try_borrow_mut() {
+        Ok(mut a) => f(&mut a),
+        Err(_) => none,
+    })
+}
+
+/// The first `n` samples handed in through `audio_buf`.
+fn audio_in(n: u32) -> Vec<f32> {
+    with_audio(Vec::new(), |a| a.get(..idx(n).min(a.len())).map(<[f32]>::to_vec).unwrap_or_default())
+}
+
+fn set_bytes(bytes: Vec<u8>) -> u32 {
+    let n = bytes.len();
+    BYTES.with(|b| {
+        if let Ok(mut b) = b.try_borrow_mut() {
+            *b = bytes;
+        }
+    });
+    u32::try_from(n).unwrap_or(0)
 }
 
 fn idx(v: u32) -> usize {
@@ -683,6 +716,12 @@ pub extern "C" fn roll_layer_get(i: u32, field: u32) -> f64 {
             5 => f64::from(l.color[0]),
             6 => f64::from(l.color[1]),
             7 => f64::from(l.color[2]),
+            9 => f64::from(u8::from(l.is_audio())),
+            10 => l.audio.as_ref().map_or(0.0, |a| f64::from(a.nudge_ms)),
+            11 => l.audio.as_ref().map_or(0.0, |a| f64::from(a.gain_db)),
+            12 => l.audio.as_ref().and_then(|a| a.take.as_ref()).map_or(0.0, |t| t.frames as f64),
+            13 => l.audio.as_ref().map_or(0.0, |a| a.alternates.len() as f64),
+            14 => l.audio.as_ref().and_then(|a| a.take.as_ref()).map_or(0.0, |t| f64::from(t.rate)),
             _ => notes as f64,
         })
     })
@@ -1073,4 +1112,260 @@ pub extern "C" fn edit_layer(i: u32) -> u32 {
         }
     });
     put_changes(changes)
+}
+
+// --- recording from the microphone ------------------------------------------------------------
+
+/// Room for `n` samples (at most ten minutes at 48 kHz): the page writes a take or a block of
+/// input there, or reads a result. Allocates.
+#[unsafe(no_mangle)]
+pub extern "C" fn audio_buf(n: u32) -> *mut f32 {
+    with_audio(std::ptr::null_mut(), |a| {
+        a.clear();
+        a.resize(idx(n).min(MAX_AUDIO), 0.0);
+        a.as_mut_ptr()
+    })
+}
+
+/// Where the page writes the next block's microphone input (the audio thread's instance).
+#[unsafe(no_mangle)]
+pub extern "C" fn input_ptr() -> *mut f32 {
+    with_engine(std::ptr::null_mut(), |e| e.input_mut().as_mut_ptr())
+}
+
+/// Adds an audio layer; its index, or −1.
+#[unsafe(no_mangle)]
+pub extern "C" fn layer_add_audio() -> i32 {
+    with_engine(-1, |e| e.add_audio_layer().and_then(|i| i32::try_from(i).ok()).unwrap_or(-1))
+}
+
+/// Turns layer `layer` into an audio layer: 1 if done.
+#[unsafe(no_mangle)]
+pub extern "C" fn layer_audio(layer: u32) -> u32 {
+    with_engine(0, |e| u32::from(e.make_audio(idx(layer))))
+}
+
+/// Gives audio layer `layer` the samples in `audio_buf` as its take (moved, not copied): 1 if done.
+#[unsafe(no_mangle)]
+pub extern "C" fn take_set(layer: u32) -> u32 {
+    let take = with_audio(Vec::new(), std::mem::take);
+    with_engine(0, |e| u32::from(e.set_take(idx(layer), take)))
+}
+
+/// Audio layer `layer` plays `samples` later than recorded (earlier when negative).
+#[unsafe(no_mangle)]
+pub extern "C" fn take_shift(layer: u32, samples: f64) {
+    let s = if samples.is_finite() { samples.round().clamp(-1e9, 1e9) as i64 } else { 0 };
+    with_engine((), |e| e.set_shift(idx(layer), s));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn take_len(layer: u32) -> u32 {
+    with_engine(0, |e| u32::try_from(e.take_len(idx(layer))).unwrap_or(0))
+}
+
+/// Passes the microphone through at `gain` (0: off).
+#[unsafe(no_mangle)]
+pub extern "C" fn monitor(gain: f32) {
+    with_engine((), |e| e.set_monitor(gain));
+}
+
+/// The audio thread's sample clock (at the next block).
+#[unsafe(no_mangle)]
+pub extern "C" fn clock() -> f64 {
+    with_engine(0.0, |e| e.clock())
+}
+
+/// The clock of the pattern's musical zero, as of the last Play.
+#[unsafe(no_mangle)]
+pub extern "C" fn seq_zero() -> f64 {
+    with_engine(0.0, |e| e.zero())
+}
+
+/// Plays the calibration bursts; returns the clock of the first.
+#[unsafe(no_mangle)]
+pub extern "C" fn cal_start() -> f64 {
+    with_engine(-1.0, Engine::calibrate)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cal_busy() -> u32 {
+    with_engine(0, |e| u32::from(e.calibrating()))
+}
+
+/// The round trip in samples from a calibration recording (`n` samples in `audio_buf`, the first
+/// at clock `rec_start`; the first burst at clock `first`): −1 too short, −2 not heard,
+/// −3 unclear.
+#[unsafe(no_mangle)]
+pub extern "C" fn cal_measure(rate: f32, rec_start: f64, first: f64, n: u32) -> f64 {
+    use crate::take::CalError;
+    let rec = audio_in(n);
+    match crate::take::round_trip(&rec, rec_start, first, rate) {
+        Ok(r) => r.samples as f64,
+        Err(CalError::TooShort) => -1.0,
+        Err(CalError::NotHeard) => -2.0,
+        Err(CalError::Unclear) => -3.0,
+    }
+}
+
+/// Starts cutting a recording into passes: musical zero at clock `zero`, the round trip
+/// `latency` samples, the loop `n` samples; keeps at most `max_passes` passes and
+/// `max_samples` samples. 1 if started.
+#[unsafe(no_mangle)]
+pub extern "C" fn mic_begin(zero: f64, latency: f64, n: f64, max_passes: u32, max_samples: u32) -> u32 {
+    let r = crate::take::Recorder::new(zero, latency, n, idx(max_passes), idx(max_samples));
+    let ok = r.is_some();
+    MIC.with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            *m = r;
+        }
+    });
+    u32::from(ok)
+}
+
+/// One block of input (`n` samples in `audio_buf`, the first stamped `clock`); returns the whole
+/// passes so far.
+#[unsafe(no_mangle)]
+pub extern "C" fn mic_push(clock: f64, n: u32) -> u32 {
+    let data = audio_in(n);
+    MIC.with(|m| match m.try_borrow_mut() {
+        Ok(mut m) => m.as_mut().map_or(0, |r| {
+            r.push(clock, &data);
+            u32::try_from(r.passes()).unwrap_or(0)
+        }),
+        Err(_) => 0,
+    })
+}
+
+/// Ends the recording; returns how many whole passes it gave (read each with `mic_pass_len` and
+/// `mic_pass_ptr`).
+#[unsafe(no_mangle)]
+pub extern "C" fn mic_end() -> u32 {
+    let passes = MIC.with(|m| m.try_borrow_mut().ok().and_then(|mut m| m.take()).map(crate::take::Recorder::finish).unwrap_or_default());
+    let n = passes.len();
+    PASSES.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            *p = passes;
+        }
+    });
+    u32::try_from(n).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mic_pass_len(k: u32) -> u32 {
+    PASSES.with(|p| p.try_borrow().ok().and_then(|p| p.get(idx(k)).map(Vec::len)).and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mic_pass_ptr(k: u32) -> *const f32 {
+    PASSES.with(|p| p.try_borrow().ok().and_then(|p| p.get(idx(k)).map(|v| v.as_ptr())).unwrap_or(std::ptr::null()))
+}
+
+/// Resamples the `n` samples in `audio_buf` from `from` to `to` Hz, in place; returns the new
+/// length.
+#[unsafe(no_mangle)]
+pub extern "C" fn audio_resample(from: u32, to: u32, n: u32) -> u32 {
+    let data = audio_in(n);
+    let out = crate::take::resample(&data, from, to);
+    let len = out.len().min(MAX_AUDIO);
+    with_audio(0, |a| {
+        *a = out;
+        a.truncate(len);
+        u32::try_from(len).unwrap_or(0)
+    })
+}
+
+/// The loudest of the `n` samples in `audio_buf`.
+#[unsafe(no_mangle)]
+pub extern "C" fn audio_peak(n: u32) -> f32 {
+    with_audio(0.0, |a| crate::take::peak(a.get(..idx(n).min(a.len())).unwrap_or_default()))
+}
+
+// --- audio layers (the page's instance) ---------------------------------------------------------
+
+/// Adds an audio layer; its index or −1.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_layer_add_audio() -> i32 {
+    with_roll(|r| r.add_audio_layer().and_then(|i| i32::try_from(i).ok()).unwrap_or(-1)).unwrap_or(-1)
+}
+
+/// Audio layer `i`'s name, take, alternates, nudge and gain as JSON text (empty: not an audio
+/// layer).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_audio_json(i: u32) -> u32 {
+    let json = with_roll(|r| r.audio(idx(i)).and_then(|a| serde_json::to_string(a).ok())).flatten().unwrap_or_default();
+    set_text(&json)
+}
+
+/// Audio layer `i`'s nudge (ms) and take gain (dB): 1 if set.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_audio_set(i: u32, nudge_ms: f32, gain_db: f32) -> u32 {
+    with_roll(|r| u32::from(r.set_audio(idx(i), nudge_ms, gain_db))).unwrap_or(0)
+}
+
+/// Renames audio layer `i` to the text in `input_buf`: 1 if done.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_audio_rename(i: u32) -> u32 {
+    let name = input_text();
+    with_roll(|r| u32::from(r.rename_audio(idx(i), &name))).unwrap_or(0)
+}
+
+/// A recording's passes for audio layer `i` (a JSON array of takes in `input_buf`, oldest
+/// first). Returns, as JSON text, the ids of takes no longer kept (their audio can go).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_takes_add(i: u32) -> u32 {
+    let takes: Vec<crate::idea::Take> = serde_json::from_str(&input_text()).unwrap_or_default();
+    let dropped = with_roll(|r| r.add_takes(idx(i), takes)).unwrap_or_default();
+    set_text(&serde_json::to_string(&dropped.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()).unwrap_or_default())
+}
+
+/// Audio layer `i` plays its alternate `k`: 1 if done.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_take_choose(i: u32, k: u32) -> u32 {
+    with_roll(|r| u32::from(r.choose_take(idx(i), idx(k)))).unwrap_or(0)
+}
+
+/// Every take the idea holds, as a JSON array of ids.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_take_ids() -> u32 {
+    set_text(&serde_json::to_string(&with_roll(|r| r.take_ids()).unwrap_or_default()).unwrap_or_default())
+}
+
+/// Whether the idea has a take (it then goes to the desktop as a bundle).
+#[unsafe(no_mangle)]
+pub extern "C" fn export_has_audio() -> u32 {
+    with_roll(|r| u32::from(crate::export::has_audio(r))).unwrap_or(0)
+}
+
+/// Forgets the takes handed in for a bundle.
+#[unsafe(no_mangle)]
+pub extern "C" fn export_clear() {
+    EXPORT_TAKES.with(|t| {
+        if let Ok(mut t) = t.try_borrow_mut() {
+            t.clear();
+        }
+    });
+}
+
+/// Layer `layer`'s take for the bundle: the `n` samples in `audio_buf`, at `rate`.
+#[unsafe(no_mangle)]
+pub extern "C" fn export_take(layer: u32, rate: u32, n: u32) {
+    let data = audio_in(n);
+    EXPORT_TAKES.with(|t| {
+        if let Ok(mut t) = t.try_borrow_mut() {
+            t.insert(idx(layer), (data, rate));
+        }
+    });
+}
+
+/// The idea as a session bundle (`.fdawmz`) named with the text in `input_buf`, with the takes
+/// handed in; returns its size (read it with `bytes_ptr`), 0 if it could not be made.
+#[unsafe(no_mangle)]
+pub extern "C" fn export_bundle() -> u32 {
+    let name = input_text();
+    let bytes = EXPORT_TAKES.with(|t| {
+        let t = t.try_borrow().ok()?;
+        with_roll(|r| crate::export::bundle(r, &name, &t).ok()).flatten()
+    });
+    set_bytes(bytes.unwrap_or_default())
 }

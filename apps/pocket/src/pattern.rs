@@ -372,6 +372,9 @@ impl Roll {
     /// [`Roll::add_recorded`] into layer `layer` (the selected one, or another: the keys may
     /// have been recording into a layer since left).
     pub fn add_recorded_to(&mut self, layer: usize, pitch: u8, start: i64, length: i64, velocity: u8, quantize_it: bool) -> bool {
+        if self.layers.get(layer).is_none_or(Layer::is_audio) {
+            return false;
+        }
         if layer == self.current {
             return self.add_recorded(pitch, start, length, velocity, quantize_it);
         }
@@ -459,6 +462,65 @@ impl Roll {
         let l = Layer::new(synth, preset, &self.colours());
         self.layers.push(l);
         Some(self.layers.len() - 1)
+    }
+
+    /// Adds an audio layer (no take yet), named "Audio N"; its index, or `None` when the idea has
+    /// [`MAX_LAYERS`].
+    pub fn add_audio_layer(&mut self) -> Option<usize> {
+        if self.layers.len() >= MAX_LAYERS {
+            return None;
+        }
+        let k =
+            (1..=MAX_LAYERS + 1).find(|k| !self.layers.iter().any(|l| l.audio.as_ref().is_some_and(|a| a.name == format!("Audio {k}")))).unwrap_or(1);
+        let l = Layer::new_audio(&format!("Audio {k}"), &self.colours());
+        self.layers.push(l);
+        Some(self.layers.len() - 1)
+    }
+
+    /// Layer `i`'s audio part, if it is an audio layer.
+    pub fn audio(&self, i: usize) -> Option<&crate::idea::Audio> {
+        self.layers.get(i).and_then(|l| l.audio.as_ref())
+    }
+
+    fn audio_mut(&mut self, i: usize) -> Option<&mut crate::idea::Audio> {
+        self.layers.get_mut(i).and_then(|l| l.audio.as_mut())
+    }
+
+    /// Audio layer `i`'s nudge (ms) and take gain (dB).
+    pub fn set_audio(&mut self, i: usize, nudge_ms: f32, gain_db: f32) -> bool {
+        let Some(a) = self.audio_mut(i) else { return false };
+        a.nudge_ms = nudge_ms;
+        a.gain_db = gain_db;
+        a.sanitize();
+        true
+    }
+
+    /// Renames audio layer `i` (an empty name is refused).
+    pub fn rename_audio(&mut self, i: usize, name: &str) -> bool {
+        let name = name.trim();
+        let Some(a) = self.audio_mut(i) else { return false };
+        if name.is_empty() {
+            return false;
+        }
+        a.name = name.to_string();
+        a.sanitize();
+        true
+    }
+
+    /// A recording's whole passes (oldest first) for audio layer `i`; see
+    /// [`crate::idea::Audio::add_takes`]. Returns the takes no longer kept.
+    pub fn add_takes(&mut self, i: usize, passes: Vec<crate::idea::Take>) -> Vec<crate::idea::Take> {
+        self.audio_mut(i).map(|a| a.add_takes(passes)).unwrap_or_default()
+    }
+
+    /// Audio layer `i` plays its alternate `k` instead.
+    pub fn choose_take(&mut self, i: usize, k: usize) -> bool {
+        self.audio_mut(i).is_some_and(|a| a.choose(k))
+    }
+
+    /// Every take this idea holds (for freeing audio nothing holds any more).
+    pub fn take_ids(&self) -> Vec<String> {
+        self.layers.iter().filter_map(|l| l.audio.as_ref()).flat_map(|a| a.ids().map(str::to_string)).collect()
     }
 
     /// Adds a copy of layer `i` (its sound, slider changes, mix and notes) in a colour of its own.
@@ -893,6 +955,34 @@ mod tests {
         assert_eq!(tap_tempo(&[0.0, 0.5, 1.0, 1.5]), Some(120.0));
         assert_eq!(tap_tempo(&[0.0, 5.0, 5.6, 6.2]), Some(100.0), "a long pause starts again");
         assert_eq!(tap_tempo(&[0.0, 0.1, 0.2]), Some(240.0), "kept in range");
+    }
+
+    #[test]
+    fn audio_layers_hold_takes_and_no_notes() {
+        let mut r = roll();
+        let a = r.add_audio_layer().unwrap();
+        let b = r.add_audio_layer().unwrap();
+        assert_eq!((r.audio(a).unwrap().name.as_str(), r.audio(b).unwrap().name.as_str()), ("Audio 1", "Audio 2"));
+        assert!(!r.add_recorded_to(a, 60, 0, 100, 100, false), "the keys record no notes into an audio layer");
+        let t = |id: &str| crate::idea::Take { id: id.into(), frames: 10, rate: 48_000, peak: 0.1 };
+        assert!(r.add_takes(a, vec![t("p1"), t("p2")]).is_empty());
+        assert!(r.set_audio(a, 12.5, -3.0));
+        assert!(r.rename_audio(a, "  Vox "));
+        assert!(!r.rename_audio(a, " "));
+        assert!(!r.set_audio(0, 1.0, 1.0), "a synth layer has no take");
+        // Kept through the idea's JSON.
+        let mut back = roll();
+        assert!(back.load_json(&r.to_json()));
+        let au = back.audio(a).unwrap();
+        assert_eq!((au.name.as_str(), au.nudge_ms, au.gain_db), ("Vox", 12.5, -3.0));
+        assert_eq!(au.take.as_ref().unwrap().id, "p2");
+        assert_eq!(back.take_ids(), ["p2", "p1"]);
+        assert!(back.choose_take(a, 0));
+        assert_eq!(back.audio(a).unwrap().take.as_ref().unwrap().id, "p1");
+        // A copy shares its takes (the audio is freed only when nothing holds it).
+        let c = back.duplicate_layer(a).unwrap();
+        assert_eq!(back.audio(c).unwrap().take.as_ref().unwrap().id, "p1");
+        assert!(back.all_raw().is_empty());
     }
 
     #[test]

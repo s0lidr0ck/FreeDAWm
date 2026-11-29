@@ -20,6 +20,9 @@ soundcraft-midi.workspace = true
 # The desktop's session document and time types: an idea is written as a real FreeDAWm session.
 soundcraft-model.workspace = true
 soundcraft-time.workspace = true
+# The desktop's WAV header and file format names, for the audio files of an exported bundle
+# (already built for the browser: soundcraft-model uses it).
+soundcraft-audio-io.workspace = true
 serde.workspace = true
 # Reading the presets' JSON for the browser and writing edits back (already used by soundcraft-dsp).
 serde_json.workspace = true

@@ -1,5 +1,8 @@
-//! The sound: one built-in synth with a factory preset, played block by block in the browser's
-//! audio thread, then the safety limiter.
+//! The sound: the idea's layers, played block by block in the browser's audio thread, then the
+//! safety limiter. A synth layer is a built-in synth with a factory preset; an audio layer plays
+//! its recorded take looped with the pattern. The engine also counts the samples it renders
+//! (the clock microphone input is stamped with), plays calibration bursts, and can pass the
+//! microphone through (monitoring).
 
 use crate::keys::Held;
 use crate::limiter::Limiter;
@@ -78,6 +81,9 @@ const NOTE_COST: [u32; 3] = [2, 3, 12];
 pub const NOTE_BUDGET: u32 = 96;
 
 fn note_cost(synth: usize) -> u32 {
+    if synth == AUDIO {
+        return 0;
+    }
     NOTE_COST.get(synth).copied().unwrap_or(12)
 }
 
@@ -94,13 +100,21 @@ const QUIET_BLOCKS: u32 = 375;
 /// Below this a block counts as silent.
 const SILENT: f32 = 1e-5;
 
+/// The `synth_index` of an audio layer.
+pub const AUDIO: usize = usize::MAX;
+
 /// The idea's layers at most (as [`crate::idea::MAX_LAYERS`]).
 pub const MAX_SLOTS: usize = crate::idea::MAX_LAYERS;
 
 /// One layer in the audio thread: its own synth (made once, kept while the layer lives), the
-/// notes it holds, its gain and whether it is heard.
+/// notes it holds, its gain and whether it is heard; or, for an audio layer, no synth and its
+/// take.
 struct Slot {
-    synth: Box<dyn Plugin>,
+    synth: Option<Box<dyn Plugin>>,
+    /// An audio layer's take (empty for a synth layer, or before one is recorded) and how many
+    /// samples later than recorded it plays (its nudge).
+    take: Vec<f32>,
+    shift: i64,
     synth_index: usize,
     preset_index: usize,
     held: Held,
@@ -118,7 +132,9 @@ struct Slot {
 impl Slot {
     fn new(rate: f32, synth: usize, preset: usize) -> Option<Slot> {
         Some(Slot {
-            synth: make(rate, synth, preset)?,
+            synth: Some(make(rate, synth, preset)?),
+            take: Vec::new(),
+            shift: 0,
             synth_index: synth,
             preset_index: preset,
             held: Held::default(),
@@ -132,9 +148,29 @@ impl Slot {
         })
     }
 
+    /// An audio layer (no take yet).
+    fn new_audio() -> Slot {
+        Slot {
+            synth: None,
+            take: Vec::new(),
+            shift: 0,
+            synth_index: AUDIO,
+            preset_index: 0,
+            held: Held::default(),
+            sounding: 0,
+            quiet: 0,
+            gain: 1.0,
+            target: 1.0,
+            mute: false,
+            solo: false,
+            io: vec![vec![0.0; BLOCK]; 2],
+        }
+    }
+
     /// Starts `note` unless it is held already, the layer has [`MAX_VOICES`] or there is no
-    /// `room` left in the idea's [`NOTE_BUDGET`].
+    /// `room` left in the idea's [`NOTE_BUDGET`]. An audio layer plays no notes.
     fn press(&mut self, at: usize, note: u8, velocity: u8, room: bool) {
+        let Some(synth) = self.synth.as_mut() else { return };
         if note > 127 {
             return;
         }
@@ -148,7 +184,7 @@ impl Slot {
         if self.held.press(note) {
             self.sounding += 1;
             self.quiet = 0;
-            self.synth.note_on(at, note, velocity.clamp(1, 127));
+            synth.note_on(at, note, velocity.clamp(1, 127));
         }
     }
 
@@ -160,22 +196,32 @@ impl Slot {
     fn release(&mut self, at: usize, note: u8) {
         if self.held.release(note) {
             self.sounding = self.sounding.saturating_sub(1);
-            self.synth.note_off(at, note);
+            if let Some(s) = self.synth.as_mut() {
+                s.note_off(at, note);
+            }
         }
     }
 
     fn all_off(&mut self) {
         let synth = &mut self.synth;
-        self.held.clear(|n| synth.note_off(0, n));
+        self.held.clear(|n| {
+            if let Some(s) = synth.as_mut() {
+                s.note_off(0, n);
+            }
+        });
         self.sounding = 0;
     }
 
     /// Takes `synth`'s `preset`. The same synth is kept and given the preset (no wavetables built
     /// again for Cicada); another synth is made. False for an unknown synth.
     fn apply(&mut self, rate: f32, synth: usize, preset: usize) -> bool {
-        if synth == self.synth_index {
+        if self.synth_index == AUDIO {
+            return false;
+        }
+        if synth == self.synth_index
+            && let Some(s) = self.synth.as_mut()
+        {
             let Some(id) = synth_id(synth) else { return false };
-            let s = &mut self.synth;
             // The steps a synth made fresh goes through: its defaults, prepared (the voices
             // cleared, the smoothed parameters settled there), then the preset's values over them.
             for p in s.info().params {
@@ -192,7 +238,7 @@ impl Slot {
             s.set_prepared_state(parsed.as_ref().map_or(&[][..], |pr| &pr.prepared));
         } else {
             let Some(new) = make(rate, synth, preset) else { return false };
-            self.synth = new;
+            self.synth = Some(new);
             self.synth_index = synth;
         }
         self.preset_index = preset;
@@ -214,6 +260,17 @@ pub struct Engine {
     /// The pattern's player.
     pub seq: Sequencer,
     click: Click,
+    /// Samples rendered so far: the clock microphone input is stamped with.
+    clock: f64,
+    /// The clock of the pattern's musical zero (tick 0 of its first pass, after any count-in).
+    zero: f64,
+    /// This block's microphone input (the page writes it before each block; silence without one).
+    input: Vec<f32>,
+    /// How loud the microphone is passed through (0: not at all, the default).
+    monitor: f32,
+    /// The calibration burst and the clock of the first one being played, if any.
+    pulse: Vec<f32>,
+    cal_first: Option<f64>,
 }
 
 /// The metronome's click: a short decaying sine, higher on a bar's first beat.
@@ -269,7 +326,92 @@ impl Engine {
             peak: 0.0,
             seq: Sequencer::new(rate),
             click: Click::default(),
+            clock: 0.0,
+            zero: 0.0,
+            input: vec![0.0; BLOCK],
+            monitor: 0.0,
+            pulse: crate::take::pulse(rate),
+            cal_first: None,
         })
+    }
+
+    /// Adds an audio layer (no take yet); its index, or `None` when there are [`MAX_SLOTS`].
+    pub fn add_audio_layer(&mut self) -> Option<usize> {
+        if self.slots.len() >= MAX_SLOTS {
+            return None;
+        }
+        self.slots.push(Slot::new_audio());
+        Some(self.slots.len() - 1)
+    }
+
+    /// Turns layer `layer` into an audio layer (an idea's layers loaded at once).
+    pub fn make_audio(&mut self, layer: usize) -> bool {
+        let Some(s) = self.slots.get_mut(layer) else { return false };
+        let (gain, target, mute, solo) = (s.gain, s.target, s.mute, s.solo);
+        *s = Slot { gain, target, mute, solo, ..Slot::new_audio() };
+        self.seq.forget_layer(u8::try_from(layer).unwrap_or(0));
+        true
+    }
+
+    /// Whether layer `layer` is an audio layer.
+    pub fn is_audio(&self, layer: usize) -> bool {
+        self.slots.get(layer).is_some_and(|s| s.synth_index == AUDIO)
+    }
+
+    /// Gives audio layer `layer` its take (mono, at the engine's rate); the old one is dropped.
+    pub fn set_take(&mut self, layer: usize, take: Vec<f32>) -> bool {
+        match self.slots.get_mut(layer) {
+            Some(s) if s.synth_index == AUDIO => {
+                s.take = take;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Audio layer `layer` plays `samples` later than recorded (earlier when negative).
+    pub fn set_shift(&mut self, layer: usize, samples: i64) {
+        if let Some(s) = self.slots.get_mut(layer) {
+            s.shift = samples;
+        }
+    }
+
+    /// The take of layer `layer`, its length (for checks).
+    pub fn take_len(&self, layer: usize) -> usize {
+        self.slots.get(layer).map_or(0, |s| s.take.len())
+    }
+
+    /// Passes the microphone through at `gain` (0 stops).
+    pub fn set_monitor(&mut self, gain: f32) {
+        self.monitor = if gain.is_finite() { gain.clamp(0.0, 2.0) } else { 0.0 };
+    }
+
+    /// Where the page writes the next block's microphone input.
+    pub fn input_mut(&mut self) -> &mut [f32] {
+        &mut self.input
+    }
+
+    /// The clock at the start of the next block.
+    pub fn clock(&self) -> f64 {
+        self.clock
+    }
+
+    /// The clock of the pattern's musical zero, as of the last Play.
+    pub fn zero(&self) -> f64 {
+        self.zero
+    }
+
+    /// Plays [`crate::take::CAL_PULSES`] calibration bursts, the first a little after now;
+    /// returns the clock of the first.
+    pub fn calibrate(&mut self) -> f64 {
+        let first = (self.clock + f64::from(self.rate) * 0.3).round();
+        self.cal_first = Some(first);
+        first
+    }
+
+    /// Whether calibration bursts are still to come.
+    pub fn calibrating(&self) -> bool {
+        self.cal_first.is_some()
     }
 
     /// The selected layer's synth and preset.
@@ -418,6 +560,8 @@ impl Engine {
     /// Starts the pattern (with a bar of count-in clicks first when `count_in`).
     pub fn play(&mut self, count_in: bool) {
         self.seq.play(count_in);
+        let tps = self.seq.ticks_per_sample();
+        self.zero = self.clock + if count_in && tps > 0.0 { crate::pattern::BAR as f64 / tps } else { 0.0 };
     }
 
     /// Stops the pattern; its sounding notes are let go.
@@ -439,14 +583,14 @@ impl Engine {
 
     /// [`Engine::set_param_index`] for layer `layer`.
     pub fn set_layer_param(&mut self, layer: usize, index: usize, value: f32) -> bool {
-        let Some(s) = self.slots.get_mut(layer) else { return false };
-        let Some(p) = s.synth.info().params.get(index) else { return false };
-        s.synth.set_param(p.id, value)
+        let Some(synth) = self.slots.get_mut(layer).and_then(|s| s.synth.as_mut()) else { return false };
+        let Some(p) = synth.info().params.get(index) else { return false };
+        synth.set_param(p.id, value)
     }
 
     /// Layer `layer`'s synth (for a check against what the page thinks it is).
     pub fn layer_synth(&self, layer: usize) -> Option<usize> {
-        self.slots.get(layer).map(|s| s.synth_index)
+        self.slots.get(layer).map(|s| s.synth_index).filter(|&i| i != AUDIO)
     }
 
     /// Every note off in the selected layer (the keys' notes; a preset change).
@@ -470,6 +614,8 @@ impl Engine {
     /// limiter. Returns it as [left × BLOCK, right × BLOCK]. Never allocates or panics.
     pub fn render(&mut self) -> &[f32] {
         let any_solo = self.slots.iter().any(|s| s.solo);
+        // Where the pattern is at this block's start (for the audio layers).
+        let (tick0, tps, len, playing) = (self.seq.pos(), self.seq.ticks_per_sample(), self.seq.length() as f64, self.seq.playing);
         // The pattern's notes for this block, at their samples; the click's start.
         let mut click_at: Option<(usize, bool)> = None;
         for e in self.seq.block(BLOCK) {
@@ -494,13 +640,40 @@ impl Engine {
         self.out.fill(0.0);
         let (l, r) = self.out.split_at_mut(BLOCK);
         for s in &mut self.slots {
-            if s.mute || (any_solo && !s.solo) || s.asleep() {
+            if s.mute || (any_solo && !s.solo) {
+                continue;
+            }
+            if s.synth.is_none() {
+                // An audio layer: its take, looped with the pattern (silent while counting in
+                // or stopped), at the sample of the loop each output sample is on.
+                if !playing || s.take.is_empty() || tps <= 0.0 {
+                    continue;
+                }
+                let n = (len / tps).ceil() as i64;
+                let (g0, g1) = (s.gain, s.target);
+                for k in 0..BLOCK {
+                    let t = tick0 + k as f64 * tps;
+                    if t < 0.0 {
+                        continue;
+                    }
+                    let i = (t.rem_euclid(len) / tps).floor() as i64;
+                    let v = crate::take::sample_at(&s.take, n, i - s.shift);
+                    let g = g0 + (g1 - g0) * (k as f32 / BLOCK as f32);
+                    l[k] += v * g;
+                    r[k] += v * g;
+                }
+                s.gain = g1;
+                continue;
+            }
+            if s.asleep() {
                 continue;
             }
             for c in &mut s.io {
                 c.fill(0.0);
             }
-            s.synth.process(&mut s.io, BLOCK);
+            if let Some(synth) = s.synth.as_mut() {
+                synth.process(&mut s.io, BLOCK);
+            }
             let loud = s.io.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
             s.quiet = if s.sounding == 0 && loud < SILENT { s.quiet.saturating_add(1) } else { 0 };
             let (g0, g1) = (s.gain, s.target);
@@ -522,6 +695,33 @@ impl Engine {
             }
             None => self.click.mix(l, r, 0),
         }
+        // The calibration bursts.
+        if let Some(first) = self.cal_first {
+            let period = crate::take::CAL_PERIOD_SECS * f64::from(self.rate);
+            for k in 0..crate::take::CAL_PULSES {
+                let at = (first + k as f64 * period).round() - self.clock;
+                for (j, v) in self.pulse.iter().enumerate() {
+                    let i = at + j as f64;
+                    if (0.0..BLOCK as f64).contains(&i) {
+                        l[i as usize] += v;
+                        r[i as usize] += v;
+                    }
+                }
+            }
+            let end = first + (crate::take::CAL_PULSES - 1) as f64 * period + self.pulse.len() as f64;
+            if self.clock + BLOCK as f64 >= end {
+                self.cal_first = None;
+            }
+        }
+        // The microphone, when monitoring.
+        if self.monitor > 0.0 {
+            for ((a, b), x) in l.iter_mut().zip(r.iter_mut()).zip(&self.input) {
+                let v = if x.is_finite() { x * self.monitor } else { 0.0 };
+                *a += v;
+                *b += v;
+            }
+        }
+        self.clock += BLOCK as f64;
         self.limiter.process(l, r);
         for x in self.out.iter() {
             self.peak = self.peak.max(x.abs());
@@ -781,6 +981,78 @@ mod tests {
         e.note_on(64, 100);
         assert!(!e.slots[0].asleep());
         assert!(play(&mut e, 40).1 > 0.01, "it sounds again at once");
+    }
+
+    #[test]
+    fn an_audio_layer_loops_its_take_with_the_pattern() {
+        let rate = 48_000.0;
+        let mut e = Engine::new(rate, 0, 0).unwrap();
+        e.set_mute(0, true);
+        let a = e.add_audio_layer().unwrap();
+        assert!(e.is_audio(a) && e.layer_synth(a).is_none());
+        // One beat at 120 bpm is 24 000 samples: a 1-beat pattern, a take that is a ramp.
+        e.seq.stage(0);
+        e.seq.load_staged(crate::pattern::BEAT);
+        let n = 24_000;
+        assert!(e.set_take(a, (0..n).map(|i| i as f32 / n as f32 * 0.5).collect()));
+        let mut heard = Vec::new();
+        e.play(false);
+        for _ in 0..(2 * n / BLOCK + 2) {
+            heard.extend_from_slice(&e.render()[..BLOCK]);
+        }
+        // Sample i of the output is sample i mod n of the take (the limiter leaves 0.5 alone).
+        for i in [0, 1, 1000, 23_999, 24_000, 24_001, 47_000] {
+            let want = (i % n) as f32 / n as f32 * 0.5;
+            assert!((heard[i] - want).abs() < 1e-4, "{i}: {} vs {want}", heard[i]);
+        }
+        // Nudged 100 samples later.
+        e.stop();
+        e.set_shift(a, 100);
+        e.play(false);
+        let first: Vec<f32> = e.render()[..BLOCK].to_vec();
+        assert!((first[0] - (n - 100) as f32 / n as f32 * 0.5).abs() < 1e-4, "{}", first[0]);
+        // Silent while stopped or counting in, and a synth layer is never made an audio one by
+        // loading a preset.
+        e.stop();
+        assert!(e.render().iter().all(|x| x.abs() < 1e-6));
+        e.play(true);
+        assert!(e.render().iter().all(|x| x.abs() < 0.4), "only the click");
+        assert!(!e.load_layer(a, 0, 1));
+    }
+
+    #[test]
+    fn the_clock_zero_and_calibration_bursts_line_up() {
+        let rate = 48_000.0;
+        let mut e = Engine::new(rate, 0, 0).unwrap();
+        e.set_mute(0, true);
+        for _ in 0..10 {
+            e.render();
+        }
+        assert_eq!(e.clock(), 1280.0);
+        e.play(true);
+        assert_eq!(e.zero(), 1280.0 + 96_000.0, "a bar of count-in at 120 bpm");
+        e.stop();
+        let first = e.calibrate();
+        let mut out = Vec::new();
+        let start = e.clock();
+        while e.calibrating() {
+            out.extend_from_slice(&e.render()[..BLOCK]);
+        }
+        out.extend(std::iter::repeat_n(0.0, 30_000));
+        // What comes out is the bursts exactly where it says: the round trip of a perfect
+        // loopback is zero.
+        let r = crate::take::round_trip(&out, start, first, rate).unwrap();
+        assert_eq!(r.samples, 0);
+    }
+
+    #[test]
+    fn monitoring_passes_the_microphone_through_only_when_asked() {
+        let mut e = Engine::new(48_000.0, 0, 0).unwrap();
+        e.input_mut().fill(0.25);
+        assert!(e.render().iter().all(|x| x.abs() < 1e-6));
+        e.set_monitor(1.0);
+        e.input_mut().fill(0.25);
+        assert!(e.render()[..BLOCK].iter().all(|x| (x - 0.25).abs() < 1e-3));
     }
 
     #[test]

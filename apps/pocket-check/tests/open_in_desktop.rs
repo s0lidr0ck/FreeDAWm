@@ -114,3 +114,98 @@ fn the_instruments_are_what_the_desktops_preset_menu_makes() {
         }
     }
 }
+
+/// The first sample at or above a tenth of the loudest one: where a sound starts.
+fn onset(out: &[Vec<f32>]) -> usize {
+    let peak = out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(peak > 1e-3, "something is heard");
+    (0..out[0].len()).find(|&i| out.iter().any(|c| c[i].abs() >= peak * 0.1)).unwrap()
+}
+
+/// An idea with a synth layer playing a short note on beat 2, and an audio layer whose take
+/// (recorded at 44.1 kHz, as some phones run) has a click on beat 2 too, nudged `nudge_ms`.
+fn idea_with_audio(nudge_ms: f32) -> (Roll, export::Takes) {
+    let mut r = Roll::default();
+    r.bpm = 120.0;
+    r.set_sound(0, 0, 0);
+    r.notes = vec![note(60, 960, 240, 127)];
+    let a = r.add_audio_layer().unwrap();
+    let rate = 44_100u32;
+    let n = (4.0 * 2.0 * 60.0 / 120.0 * f64::from(rate)) as usize; // two bars
+    let mut take = vec![0.0f32; n];
+    let beat2 = (0.5 * f64::from(rate)) as usize;
+    for (i, x) in take[beat2..beat2 + 200].iter_mut().enumerate() {
+        *x = if i % 2 == 0 { 0.8 } else { -0.8 };
+    }
+    let t = soundcraft_pocket::idea::Take { id: "tkcheck".into(), frames: n as u64, rate, peak: 0.8 };
+    r.add_takes(a, vec![t]);
+    r.set_audio(a, nudge_ms, -1.5);
+    r.set_mix(a, -3.0, false, false);
+    (r, export::Takes::from([(a, (take, rate))]))
+}
+
+fn open_bundle(bytes: &[u8], tag: &str) -> (Engine, serde_json::Value, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("pocket-check-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Pocket idea.fdawmz");
+    std::fs::write(&path, bytes).unwrap();
+    let mut e = Engine::default();
+    let v = e.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    (e, v, dir)
+}
+
+/// "Send to FreeDAWm" with a recording: the bundle opens with the desktop's File > Open (which
+/// unpacks it into a folder beside it), the audio track and its clip are where they belong, and
+/// in the desktop's mixdown the recorded click starts with the MIDI note.
+#[test]
+fn a_bundle_with_a_recording_opens_and_plays_in_time_with_the_notes() {
+    let (r, takes) = idea_with_audio(0.0);
+    let bytes = export::bundle(&r, "Pocket idea", &takes).unwrap();
+    let (e, v, dir) = open_bundle(&bytes, "bundle");
+    assert_eq!(v["missing"].as_array().map(Vec::len), Some(0), "the audio file was found and read: {v}");
+    let s = e.session().clone();
+    let _ = std::fs::remove_dir_all(&dir);
+    let audio: Vec<_> = s.tracks.iter().filter(|t| t.kind == TrackKind::Audio).collect();
+    assert_eq!(audio.len(), 1);
+    let t = audio[0];
+    assert_eq!((t.name.as_str(), t.mixer.volume_db), ("Audio 1", -3.0));
+    let clip = &t.playlists[t.active_playlist].clips[0];
+    let len = s.tempo.tick_to_samples(r.length(), s.sample_rate);
+    assert_eq!((clip.start, clip.length, clip.gain_db), (0, len, -1.5));
+    let ClipContent::Audio { source, offset } = clip.content else { panic!("an audio clip") };
+    assert_eq!(offset, 0);
+    let pooled = s.pool.get(source).expect("the take's audio is loaded");
+    assert_eq!(pooled.sample_rate(), s.sample_rate.hz(), "converted to the session's rate");
+    // In the desktop's mixdown, the click and the note both start on beat 2.
+    let beat2 = s.tempo.tick_to_samples(960, s.sample_rate) as usize;
+    let mut only_audio = s.clone();
+    only_audio.tracks.iter_mut().filter(|t| t.kind == TrackKind::Instrument).for_each(|t| t.mixer.mute = true);
+    let mut only_synth = s.clone();
+    only_synth.tracks.iter_mut().filter(|t| t.kind == TrackKind::Audio).for_each(|t| t.mixer.mute = true);
+    let bar = s.tempo.tick_to_samples(3840, s.sample_rate);
+    let a = onset(&soundcraft_mix::render_range(&only_audio, Range::new(0, bar), 512));
+    let m = onset(&soundcraft_mix::render_range(&only_synth, Range::new(0, bar), 512));
+    let ms = |d: usize| d as f64 / f64::from(s.sample_rate.hz()) * 1000.0;
+    assert!(ms(a.abs_diff(beat2)) < 1.0, "the recording's click at {a}, beat 2 at {beat2}");
+    assert!(ms(m.abs_diff(beat2)) < 5.0, "the note at {m}, beat 2 at {beat2}");
+    assert!(ms(a.abs_diff(m)) < 5.0, "in time with each other: {} ms apart", ms(a.abs_diff(m)));
+    // Both together: the recorded signal is in the mix.
+    let both = soundcraft_mix::render_range(&s, Range::new(0, bar), 512);
+    let at = |i: usize| both.iter().map(|c| c[i].abs()).fold(0.0f32, f32::max);
+    assert!((beat2..beat2 + 400).map(at).fold(0.0f32, f32::max) > 0.1);
+}
+
+#[test]
+fn a_nudge_moves_the_recording_in_the_desktop_too() {
+    let (r, takes) = idea_with_audio(20.0);
+    let (e, _, dir) = open_bundle(&export::bundle(&r, "Pocket idea", &takes).unwrap(), "nudge");
+    let mut s = e.session().clone();
+    let _ = std::fs::remove_dir_all(&dir);
+    s.tracks.iter_mut().filter(|t| t.kind == TrackKind::Instrument).for_each(|t| t.mixer.mute = true);
+    let bar = s.tempo.tick_to_samples(3840, s.sample_rate);
+    let a = onset(&soundcraft_mix::render_range(&s, Range::new(0, bar), 512));
+    let sr = f64::from(s.sample_rate.hz());
+    let want = s.tempo.tick_to_samples(960, s.sample_rate) as usize + (0.020 * sr) as usize;
+    assert!(a.abs_diff(want) as f64 <= 0.001 * sr, "nudged 20 ms later: {a} vs {want}");
+}
