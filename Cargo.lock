@@ -6374,9 +6374,25 @@ dependencies = [
 name = "soundcraft-pocket"
 version = "0.11.0"
 dependencies = [
+ "serde",
  "serde_json",
  "soundcraft-dsp",
  "soundcraft-midi",
+ "soundcraft-model",
+ "soundcraft-time",
+]
+
+[[package]]
+name = "soundcraft-pocket-check"
+version = "0.11.0"
+dependencies = [
+ "serde_json",
+ "soundcraft-dsp",
+ "soundcraft-engine",
+ "soundcraft-mix",
+ "soundcraft-model",
+ "soundcraft-pocket",
+ "soundcraft-time",
 ]
 
 [[package]]

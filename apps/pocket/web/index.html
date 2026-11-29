@@ -152,6 +152,9 @@ body.fs #app { padding-top: 4px; }
 #synths button { min-height: 64px; font-size: 18px; font-weight: 600; }
 .mscroll { flex: 1; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; }
 #readout #rsum { display: none; }
+#ideaname { flex: 1; min-width: 0; height: 40px; font: inherit; font-size: 16px; color: var(--text); background: var(--lcd); border: 1px solid var(--line); border-radius: 4px; padding: 0 10px; }
+#ideadel.sure { background: #7a2a22; color: #fff; }
+#idealist button { min-height: 36px; border-radius: 18px; padding: 0 12px; font-size: 13px; flex: 0 0 auto; }
 .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .phead { display: flex; align-items: center; gap: 6px; }
 .ptitle { font-weight: 600; color: var(--lcd-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
@@ -272,6 +275,20 @@ body.fs #app { padding-top: 4px; }
       <button id="mclose">Done</button>
     </div>
     <div class="mscroll">
+      <div class="mrow">
+        <span class="mlabel">Idea</span>
+        <input id="ideaname" type="text" maxlength="60" autocomplete="off" spellcheck="false" aria-label="Idea name">
+      </div>
+      <div class="mrow">
+        <span class="mlabel"></span>
+        <button id="ideanew">New</button><button id="ideadup">Duplicate</button><button id="ideadel">Delete</button>
+      </div>
+      <div class="mrow"><span class="mlabel">Ideas</span><div id="idealist" class="chips" style="flex:1"></div></div>
+      <div class="mrow">
+        <span class="mlabel">Desktop</span>
+        <button id="sendfd">Send to FreeDAWm</button><button id="sendmid">Export MIDI file</button>
+      </div>
+      <div class="mrow"><span class="mlabel"></span><span id="sendmsg" class="phint" style="text-align:left"></span></div>
       <div class="mrow">
         <span class="mlabel">Keys</span>
         <div id="keymode" role="group" aria-label="Keys" style="flex:1"><button>Honeycomb</button><button>Piano</button></div>

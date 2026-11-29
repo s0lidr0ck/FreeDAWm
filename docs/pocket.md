@@ -117,8 +117,40 @@ have scrolled or zoomed it yourself.
 The pattern, its tempo, length and grid are kept in the browser on this phone and come back after
 a reload. The notes are the desktop's own MIDI notes (`soundcraft_midi::Note`: start and length in
 ticks at 960 per beat, pitch, velocity), stored in the same JSON form as a desktop MIDI clip's
-notes, so a pattern can go into a desktop session without conversion (exporting it is not built
-yet).
+notes.
+
+### Ideas
+
+An **idea** is what you are working on: its pattern (or layers), tempo, length, grid, and each
+layer's sound with its quick-edit changes. The **⋯** menu keeps several: the current idea's name
+(type to rename it), **New** (an empty idea with the current sound), **Duplicate**, **Delete**
+(asks: tap again within three seconds), and the list of ideas (tap one to open it). They are kept
+in the browser on this phone. The single pattern kept by earlier versions becomes "Idea 1".
+
+### Sending to FreeDAWm
+
+**⋯ › Send to FreeDAWm** makes a FreeDAWm session file of the current idea, named after the
+preset and the date (`Glass Pad 2026-11-29.fdawm`), and hands it to the phone's share sheet
+(Drive, email, Nearby Share, …) where the browser can share the file, or saves it to the
+downloads. On the computer, open it with **File › Open**. It is a plain `.fdawm` session (one
+file: no audio goes with it, so the `.fdawmz` bundle is not needed), written with the desktop's
+own session types and writer (`apps/pocket/src/export.rs`), so it is in the format the desktop
+writes today:
+
+- the idea's tempo, 4/4, 48 kHz;
+- one instrument track per layer, named after its preset, in its colour, with its volume, mute
+  and solo;
+- each track's instrument is the built-in synth exactly as the desktop's own preset menu sets it
+  up (every parameter, the preset's name and its modulation patch), with the quick-edit slider
+  changes and the macro values on top;
+- the layer's notes as one MIDI clip from bar 1, the pattern's length (use the desktop's Loop
+  command to repeat it).
+
+**⋯ › Export MIDI file** makes a standard MIDI file (format 1, 960 ticks a beat, a track per
+layer named after its preset, the tempo and 4/4) for any other program.
+
+Android Chrome shares only some file types; when it does not offer to share a `.fdawm` or `.mid`
+file, the file goes to the downloads instead.
 
 ### The preset browser
 
@@ -161,9 +193,9 @@ The sliders:
   the operators that modulate others in the preset's algorithm, 0–200 % of the preset's), Attack
   and Release (the envelope times of the operators you hear, ⅛× to 8× the preset's), Level.
 
-Edits are not saved yet; the plumbing keeps every parameter's value and can write the edited
-sound as a preset in the desktop's own preset format, so saving (and more controls, up to a full
-editor) can come without redoing it.
+The slider changes are kept with the layer (in the idea), come back after a reload, and go with it
+to the desktop. The plumbing keeps every parameter's value, so more controls (up to a full editor)
+can come without redoing it.
 
 ## Building
 
@@ -209,6 +241,13 @@ cross-origin isolation headers are needed (nothing uses shared memory).
   both keyboard layouts and their touch-to-note mapping (the
   honeycomb's interlocking, no dead gaps, banks, stretch), the octave limits, two fingers on one key, the limiter, preset stepping, and each synth playing a note and
   an 8-note chord under full scale.
+- `cargo test -p soundcraft-pocket-check` (`apps/pocket-check`, desktop only: it builds the
+  desktop engine): writes a Pocket export, opens it with the desktop's own **File › Open**
+  (`session.open`), checks the tempo, meter, tracks, colours, volumes, mutes, instruments (every
+  parameter, preset name, patch, slider changes, macros) and notes, renders a bar with the
+  desktop's mixer and hears it, and checks that for every factory preset of the three synths the
+  instrument Pocket writes is the one the desktop's own preset menu makes. It is not part of the
+  Pocket workflow (that one does not build the desktop), but `cargo xtask ci` runs it.
 - `node apps/pocket/tests/browser.mjs [dist/pocket/public] [--shots DIR]` (after
   `cargo xtask pocket`; needs Node 22 and Chrome or Chromium, no packages): opens the site in
   headless Chrome emulating a phone with touch, taps start, plays a three-finger chord and a slide

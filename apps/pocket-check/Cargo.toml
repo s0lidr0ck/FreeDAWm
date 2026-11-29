@@ -1,0 +1,21 @@
+[package]
+name = "soundcraft-pocket-check"
+description = "Checks that FreeDAWm Pocket's exported sessions open in the desktop app: they are written by the pocket web app's code and opened with the desktop engine's own File > Open path (tests only; the pocket app itself stays free of the desktop engine)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+soundcraft-pocket = { path = "../pocket" }
+soundcraft-engine.workspace = true
+soundcraft-mix.workspace = true
+soundcraft-model.workspace = true
+soundcraft-time.workspace = true
+soundcraft-dsp.workspace = true
+serde_json.workspace = true

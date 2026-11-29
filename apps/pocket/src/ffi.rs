@@ -41,6 +41,8 @@ thread_local! {
     static NOTES: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
     /// Tap-tempo times, seconds.
     static TAPS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    /// A file made for the page to hand on (the MIDI export), read with `bytes_ptr`.
+    static BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn set_text(s: &str) -> u32 {
@@ -587,11 +589,118 @@ fn with_roll<R>(f: impl FnOnce(&mut Roll) -> R) -> Option<R> {
     })
 }
 
-/// Restores the pattern from the JSON the page put in `input_buf`: 1 if it read.
+/// Restores the idea from the JSON the page put in `input_buf`: 1 if it read, 2 if it was a
+/// pattern stored before ideas had layers (its one layer then wants the page's synth and preset),
+/// 0 if it did not read.
 #[unsafe(no_mangle)]
 pub extern "C" fn roll_load() -> u32 {
     let json = input_text();
-    with_roll(|r| u32::from(r.load_json(&json))).unwrap_or(0)
+    with_roll(|r| match (r.load_json(&json), r.migrated) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    })
+    .unwrap_or(0)
+}
+
+/// Starts a new idea: one layer playing `synth`'s `preset`, no notes, the roll's view kept.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_new(synth: u32, preset: u32) {
+    with_roll(|r| {
+        let view = r.view;
+        *r = Roll::default();
+        r.view = view;
+        r.set_sound(0, idx(synth), idx(preset));
+    });
+}
+
+/// How many layers the idea has, and which is selected.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_layer_count() -> u32 {
+    with_roll(|r| u32::try_from(r.layers.len()).unwrap_or(0)).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_current() -> u32 {
+    with_roll(|r| u32::try_from(r.current).unwrap_or(0)).unwrap_or(0)
+}
+
+/// Layer `i`'s `field`: 0 synth, 1 preset, 2 volume (dB), 3 mute, 4 solo, 5/6/7 its colour's red,
+/// green, blue, 8 how many notes it has.
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_layer_get(i: u32, field: u32) -> f64 {
+    with_roll(|r| {
+        let notes = if idx(i) == r.current { r.notes.len() } else { r.layers.get(idx(i)).map_or(0, |l| l.notes.len()) };
+        r.layers.get(idx(i)).map_or(0.0, |l| match field {
+            0 => l.synth as f64,
+            1 => l.preset as f64,
+            2 => f64::from(l.volume_db),
+            3 => f64::from(u8::from(l.mute)),
+            4 => f64::from(u8::from(l.solo)),
+            5 => f64::from(l.color[0]),
+            6 => f64::from(l.color[1]),
+            7 => f64::from(l.color[2]),
+            _ => notes as f64,
+        })
+    })
+    .unwrap_or(0.0)
+}
+
+/// Gives layer `i` `synth`'s `preset` (its slider changes are dropped).
+#[unsafe(no_mangle)]
+pub extern "C" fn roll_layer_sound(i: u32, synth: u32, preset: u32) {
+    with_roll(|r| r.set_sound(idx(i), idx(synth), idx(preset)));
+}
+
+/// Keeps the quick edit's slider changes with the selected layer.
+#[unsafe(no_mangle)]
+pub extern "C" fn edit_store() {
+    let stored = with_edit(None, |e| Some(e.stored()));
+    if let Some((edits, scales)) = stored {
+        with_roll(|r| {
+            let cur = r.current;
+            if let Some(l) = r.layers.get_mut(cur) {
+                l.edits = edits;
+                l.scales = scales;
+            }
+        });
+    }
+}
+
+/// Puts the selected layer's stored slider changes into the quick edit; returns how many
+/// parameters differ from the preset (read them with `changes_ptr`: send them to the synth).
+#[unsafe(no_mangle)]
+pub extern "C" fn edit_restore() -> u32 {
+    let stored = with_roll(|r| r.layer().map(|l| (l.edits.clone(), l.scales.clone()))).flatten();
+    let Some((edits, scales)) = stored else { return put_changes(Vec::new()) };
+    put_changes(with_edit(Vec::new(), |e| e.restore(&edits, &scales)))
+}
+
+/// The idea as a FreeDAWm session file named with the text in `input_buf`, as text (empty if it
+/// could not be made).
+#[unsafe(no_mangle)]
+pub extern "C" fn export_session() -> u32 {
+    let name = input_text();
+    let text = with_roll(|r| crate::export::session_file(r, &name).unwrap_or_default()).unwrap_or_default();
+    set_text(&text)
+}
+
+/// The idea as a standard MIDI file; returns its size (read it with `bytes_ptr`).
+#[unsafe(no_mangle)]
+pub extern "C" fn export_midi() -> u32 {
+    let bytes = with_roll(|r| crate::export::midi_file(r).unwrap_or_default()).unwrap_or_default();
+    let n = bytes.len();
+    BYTES.with(|b| {
+        if let Ok(mut b) = b.try_borrow_mut() {
+            *b = bytes;
+        }
+    });
+    u32::try_from(n).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bytes_ptr() -> *const u8 {
+    BYTES.with(|b| b.try_borrow().map_or(std::ptr::null(), |b| b.as_ptr()))
 }
 
 /// The pattern as JSON (the desktop's note format), as text.

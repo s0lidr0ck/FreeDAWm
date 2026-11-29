@@ -14,7 +14,9 @@
 pub mod browse;
 pub mod edit;
 pub mod engine;
+pub mod export;
 pub mod honey;
+pub mod idea;
 pub mod keys;
 pub mod limiter;
 pub mod pattern;

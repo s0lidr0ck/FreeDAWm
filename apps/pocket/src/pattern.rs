@@ -6,6 +6,7 @@
 //! note (or a note's right edge) under it. The audio thread gets the notes as plain numbers and
 //! plays them with [`crate::sched::Sequencer`].
 
+use crate::idea::{Layer, MAX_LAYERS};
 use soundcraft_midi::ops::{QuantizeOptions, quantize};
 use soundcraft_midi::{Note, PPQ};
 
@@ -147,7 +148,14 @@ type Snapshot = (Vec<Note>, u32);
 /// The page's pattern and piano-roll state.
 #[derive(Debug, Clone)]
 pub struct Roll {
+    /// The selected layer's notes, as the roll edits them (the layer's own copy is brought up to
+    /// date whenever the idea is stored or another layer is selected).
     pub notes: Vec<Note>,
+    /// The idea's layers (at least one) and the selected one.
+    pub layers: Vec<Layer>,
+    pub current: usize,
+    /// The last [`Roll::load_json`] read a pattern stored before ideas had layers.
+    pub migrated: bool,
     pub bars: u32,
     pub bpm: f32,
     pub grid: i64,
@@ -164,6 +172,9 @@ impl Default for Roll {
     fn default() -> Self {
         Roll {
             notes: Vec::new(),
+            layers: vec![Layer::new(0, 0, &[])],
+            current: 0,
+            migrated: false,
             bars: 2,
             bpm: 120.0,
             grid: 240,
@@ -380,14 +391,66 @@ impl Roll {
 
     /// The pattern as JSON: its length, tempo, grid and the notes in the desktop's note format.
     pub fn to_json(&self) -> String {
-        serde_json::json!({"bars": self.bars, "bpm": self.bpm, "grid": self.grid, "snap": self.snap, "ppq": PPQ, "notes": self.notes}).to_string()
+        let layers = self.layers_now();
+        serde_json::json!({"idea": 1, "bars": self.bars, "bpm": self.bpm, "grid": self.grid, "snap": self.snap, "ppq": PPQ,
+            "current": self.current, "layers": layers})
+        .to_string()
+    }
+
+    /// The layers with the selected one's notes as the roll has them.
+    pub fn layers_now(&self) -> Vec<Layer> {
+        let mut layers = self.layers.clone();
+        if let Some(l) = layers.get_mut(self.current) {
+            l.notes = self.notes.clone();
+        }
+        layers
+    }
+
+    /// The selected layer.
+    pub fn layer(&self) -> Option<&Layer> {
+        self.layers.get(self.current)
+    }
+
+    /// Gives layer `i` a new sound: `synth`'s `preset`, with no slider changes (loading a preset
+    /// starts its quick edit afresh). Its notes stay.
+    pub fn set_sound(&mut self, i: usize, synth: usize, preset: usize) -> bool {
+        let Some(l) = self.layers.get_mut(i) else { return false };
+        l.synth = synth;
+        l.preset = preset;
+        l.edits.clear();
+        l.scales.clear();
+        true
     }
 
     /// Restores [`Roll::to_json`]'s pattern (hostile input: anything unusable is left out).
     /// False, and nothing changes, if it does not read.
     pub fn load_json(&mut self, json: &str) -> bool {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return false };
-        let Some(notes) = v.get("notes").and_then(|n| serde_json::from_value::<Vec<Note>>(n.clone()).ok()) else { return false };
+        let layers: Option<Vec<Layer>> = v.get("layers").and_then(|l| serde_json::from_value(l.clone()).ok());
+        let (mut layers, current, migrated) = match layers {
+            Some(l) if !l.is_empty() => {
+                let current = v.get("current").and_then(serde_json::Value::as_u64).map_or(0, |c| c as usize);
+                (l, current, false)
+            }
+            Some(_) => return false,
+            None => {
+                // A pattern from before ideas had layers: its notes become the first layer.
+                let Some(notes) = v.get("notes").and_then(|n| serde_json::from_value::<Vec<Note>>(n.clone()).ok()) else { return false };
+                let mut l = Layer::new(0, 0, &[]);
+                l.notes = notes;
+                (vec![l], 0, true)
+            }
+        };
+        layers.truncate(MAX_LAYERS);
+        for l in &mut layers {
+            l.sanitize();
+            l.notes.truncate(MAX_NOTES);
+        }
+        let current = current.min(layers.len() - 1);
+        let notes = layers[current].notes.clone();
+        self.layers = layers;
+        self.current = current;
+        self.migrated = migrated;
         let bars =
             v.get("bars").and_then(serde_json::Value::as_u64).and_then(|b| u32::try_from(b).ok()).filter(|b| BAR_CHOICES.contains(b)).unwrap_or(2);
         self.bars = bars;
@@ -396,7 +459,7 @@ impl Roll {
             self.grid = g;
         }
         self.snap = v.get("snap").and_then(serde_json::Value::as_bool).unwrap_or(true);
-        self.notes = notes.into_iter().filter(|n| n.pitch <= 127 && n.length > 0 && n.start >= 0).take(MAX_NOTES).collect();
+        self.notes = notes;
         self.selected = None;
         self.undo.clear();
         self.redo.clear();
@@ -636,6 +699,15 @@ mod tests {
             let mut x = Roll::default();
             assert!(!x.load_json(bad) || x.notes.is_empty(), "{bad}");
         }
+        assert!(!back.migrated);
+        assert_eq!(back.layers.len(), 1);
+        // A pattern stored before layers: its notes become the first layer.
+        let mut old = Roll::default();
+        assert!(old.load_json(
+            r#"{"bars":4,"bpm":90,"grid":240,"notes":[{"pitch":60,"velocity":100,"release_velocity":64,"channel":0,"start":0,"length":240}]}"#
+        ));
+        assert!(old.migrated);
+        assert_eq!((old.layers.len(), old.notes.len(), old.bars), (1, 1, 4));
         let mut x = Roll::default();
         assert!(x.load_json("{\"bars\":3,\"bpm\":999,\"grid\":7,\"notes\":[]}"));
         assert_eq!((x.bars, x.bpm, x.grid), (2, 240.0, 240), "out-of-range settings fall back");

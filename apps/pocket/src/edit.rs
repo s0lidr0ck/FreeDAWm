@@ -21,6 +21,7 @@ use crate::engine::{SYNTHS, synth_id};
 use soundcraft_dsp::plugins::fs::factory_presets;
 use soundcraft_dsp::plugins::{fm, preset_lab, synth_mod::MACRO_PARAMS};
 use soundcraft_dsp::{ParamInfo, PluginInfo};
+use std::collections::BTreeMap;
 
 /// How a scaled control maps its slider to a factor of the preset's values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +259,56 @@ impl Edit {
         v.to_string()
     }
 
+    /// The sliders' changes as stored with a layer: parameter id → value (only those that
+    /// differ from the preset), and the scaled sliders' positions (only those moved).
+    pub fn stored(&self) -> (BTreeMap<String, f32>, BTreeMap<String, f32>) {
+        let edits = self.changed().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let scales = self
+            .controls
+            .iter()
+            .zip(&self.pos)
+            .filter(|(c, p)| matches!(c.kind, Kind::Scale { .. }) && (**p - 0.5).abs() > 1e-6)
+            .map(|(c, p)| (c.key.clone(), *p))
+            .collect();
+        (edits, scales)
+    }
+
+    /// Puts back a layer's stored changes ([`Edit::stored`]) over the preset; returns every
+    /// parameter that differs from the preset now (to send to the synth).
+    pub fn restore(&mut self, edits: &BTreeMap<String, f32>, scales: &BTreeMap<String, f32>) -> Vec<Change> {
+        for (i, p) in self.info.params.iter().enumerate() {
+            if let (Some(v), Some(n)) = (edits.get(p.id), self.now.get_mut(i)) {
+                *n = p.clamp(*v);
+            }
+        }
+        for c in 0..self.controls.len() {
+            let pos = match &self.controls[c].kind {
+                Kind::Param(i) => self.param(*i).zip(self.now.get(*i)).map_or(0.0, |(p, v)| p.to_normalized(*v)),
+                Kind::Scale { .. } => scales.get(&self.controls[c].key).map_or(0.5, |v| v.clamp(0.0, 1.0)),
+            };
+            if let Some(p) = self.pos.get_mut(c) {
+                *p = pos;
+            }
+        }
+        self.info
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.now.get(*i) != self.base.get(*i))
+            .filter_map(|(i, _)| self.now.get(i).map(|v| (i, *v)))
+            .collect()
+    }
+
+    /// The preset's modulation patch (macros and matrix slots) as its JSON has it, if any.
+    pub fn modulation(&self) -> Option<serde_json::Value> {
+        serde_json::from_str::<serde_json::Value>(self.json).ok()?.get("modulation").filter(|m| !m.is_null()).cloned()
+    }
+
+    /// The synth's plugin id.
+    pub fn plugin(&self) -> &'static str {
+        self.info.id
+    }
+
     /// The synth's name.
     pub fn synth_name(&self) -> &'static str {
         SYNTHS.get(self.synth).map_or("", |(_, n)| n)
@@ -366,6 +417,24 @@ mod tests {
         assert_eq!(back.prepared, orig.prepared, "the modulation patch is kept");
         assert_eq!(back.group, orig.group);
         assert_eq!(e.synth_name(), "Cicada");
+    }
+
+    #[test]
+    fn a_layers_stored_changes_come_back() {
+        let mut e = Edit::new(2, 0).unwrap();
+        let cut = e.controls().iter().position(|c| c.key == "level").unwrap();
+        let att = e.controls().iter().position(|c| c.key == "attack").unwrap();
+        e.set(cut, 0.25);
+        e.set(att, 0.9);
+        let (edits, scales) = e.stored();
+        assert!(edits.contains_key("level") && scales.contains_key("attack"));
+        let mut again = Edit::new(2, 0).unwrap();
+        let changes = again.restore(&edits, &scales);
+        assert_eq!(again.values(), e.values());
+        assert!((again.position(cut) - e.position(cut)).abs() < 1e-6);
+        assert!((again.position(att) - 0.9).abs() < 1e-6);
+        assert_eq!(changes.len(), e.changed().len(), "every changed parameter is sent");
+        assert!(Edit::new(0, 0).unwrap().restore(&BTreeMap::new(), &BTreeMap::new()).is_empty());
     }
 
     #[test]

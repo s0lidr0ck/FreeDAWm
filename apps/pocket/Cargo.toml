@@ -17,6 +17,10 @@ crate-type = ["cdylib", "rlib"]
 soundcraft-dsp.workspace = true
 # The desktop's MIDI note type and quantize, so a pattern is a desktop clip's notes as they are.
 soundcraft-midi.workspace = true
+# The desktop's session document and time types: an idea is written as a real FreeDAWm session.
+soundcraft-model.workspace = true
+soundcraft-time.workspace = true
+serde.workspace = true
 # Reading the presets' JSON for the browser and writing edits back (already used by soundcraft-dsp).
 serde_json.workspace = true
 

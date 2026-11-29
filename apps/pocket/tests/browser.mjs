@@ -16,7 +16,7 @@
 
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, readdirSync, copyFileSync } from 'node:fs';
 import { join, extname, resolve, normalize, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -771,6 +771,74 @@ try {
   await tapEl('play');
   await tapEl('view');
   check((await debug()).view === 'keys', 'Keys brings the keys back');
+  // --- sending to the desktop, and ideas ---
+  const downloads = mkdtempSync(join(tmpdir(), 'pocket-dl-'));
+  await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
+  const waitFile = async (ext) => {
+    for (let k = 0; k < 50; k++) {
+      const f = readdirSync(downloads).find((n) => n.endsWith(ext));
+      if (f) return join(downloads, f);
+      await sleep(100);
+    }
+    return null;
+  };
+  // A quick-edit change first: it goes with the layer, into the export and through a reload.
+  await tapEl('edit');
+  await sleep(200);
+  const lvlIdx = (await debug()).controls.findIndex((c) => c.key === 'level');
+  const lvlT = await evaluate(`(() => { const r = document.querySelectorAll('#elist .strack')[${lvlIdx}]; r.scrollIntoView({ block: 'nearest' }); const b = r.getBoundingClientRect(); return [b.x, b.y + b.height / 2, b.width]; })()`);
+  await tap(lvlT[0] + lvlT[2] * 0.4, lvlT[1]);
+  await sleep(200);
+  const editedLevel = (await debug()).controls.find((c) => c.key === 'level');
+  await tapEl('eclose');
+  await tapEl('menu');
+  await sleep(200);
+  check((await debug()).idea === 'Idea 1', `the pattern from before ideas is the first idea (${(await debug()).idea})`);
+  await tapEl('sendfd');
+  const sessionFile = await waitFile('.fdawm');
+  check(!!sessionFile, `Send to FreeDAWm hands over a .fdawm file (${sessionFile && sessionFile.split('/').pop()})`);
+  if (sessionFile) {
+    const sess = JSON.parse(readFileSync(sessionFile, 'utf8'));
+    const tr = sess.tracks.filter((t) => t.kind === 'Instrument' || t.kind === 'instrument');
+    const d0 = await debug();
+    check(sess.format_version >= 3 && tr.length === 1, `a FreeDAWm session (format ${sess.format_version}) with one instrument track (${sess.tracks.length} tracks)`);
+    const ins = tr[0] && tr[0].instrument;
+    check(ins && ins.preset === d0.preset && Math.abs(ins.params.level - parseFloat(editedLevel.value)) < 0.06, `its instrument is the preset with the slider change (${ins && ins.preset}, level ${ins && ins.params.level.toFixed(2)} vs ${editedLevel.value})`);
+    if (shots) {
+      mkdirSync(join(shots, 'export-example'), { recursive: true });
+      copyFileSync(sessionFile, join(shots, 'export-example', sessionFile.split('/').pop()));
+    }
+  }
+  await tapEl('sendmid');
+  const midiFile = await waitFile('.mid');
+  check(!!midiFile && readFileSync(midiFile).subarray(0, 4).toString() === 'MThd', 'Export MIDI file hands over a standard MIDI file');
+  if (shots) await (async () => { const { data } = await page('Page.captureScreenshot', { format: 'png' }); writeFileSync(join(shots, 'export-menu-412x800.png'), Buffer.from(data, 'base64')); })();
+  // Ideas: a new one starts empty, rename, duplicate, back to the first, delete (asked).
+  const firstNotes = await notesOf();
+  await tapEl('ideanew');
+  await sleep(300);
+  d = await debug();
+  check(d.ideas.length === 2 && d.notes.length === 0, `New starts an empty idea (${d.ideas})`);
+  await tapEl('ideaname');
+  await evaluate("(() => { const n = document.getElementById('ideaname'); n.value = 'Sketch B'; n.dispatchEvent(new Event('change')); })()");
+  await tapEl('ideadup');
+  await sleep(300);
+  d = await debug();
+  check(d.ideas.join('|') === 'Idea 1|Sketch B|Sketch B copy' && d.idea === 'Sketch B copy', `rename and duplicate (${d.ideas})`);
+  await tapSel('#idealist button', 0);
+  await sleep(400);
+  check(JSON.stringify(await notesOf()) === JSON.stringify(firstNotes), 'opening the first idea brings its notes back');
+  await tapSel('#idealist button', 2);
+  await sleep(300);
+  await tapEl('ideadel');
+  check((await debug()).ideas.length === 3, 'Delete asks first');
+  await tapEl('ideadel');
+  await sleep(300);
+  check((await debug()).ideas.length === 2, `then deletes (${(await debug()).ideas})`);
+  await tapSel('#idealist button', 0);
+  await sleep(300);
+  await tapEl('mclose');
+  rmSync(downloads, { recursive: true, force: true });
   const kept = await notesOf();
 
   // A reload keeps the pattern, its tempo and length.
@@ -779,6 +847,9 @@ try {
   await until('the page reloads', async () => (await evaluate("!!(document.getElementById('start') && document.getElementById('start').classList.contains('ready') && window.pocket && window.pocket.debug().state === 'none')")));
   const reloaded = await notesOf();
   check(JSON.stringify(reloaded) === JSON.stringify(kept), `the pattern survives a reload (${kept.length} notes: ${kept} / ${reloaded})`);
+  const lvlBack = (await debug()).controls.find((c) => c.key === 'level');
+  check(lvlBack && lvlBack.value === editedLevel.value, `the slider change survives a reload (${lvlBack && lvlBack.value})`);
+  check((await debug()).ideas.length === 2, 'and so do the ideas');
   await tap(422, 195);
   await until('the sound starts again', async () => (await debug()).state === 'running');
   await holdOne();

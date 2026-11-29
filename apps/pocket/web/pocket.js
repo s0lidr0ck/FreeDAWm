@@ -106,6 +106,8 @@
     st.synth = synth;
     st.preset = preset;
     rememberPreset(synth, preset);
+    x.roll_layer_sound(x.roll_current(), synth, preset);
+    savePatternSoon();
     showPreset();
     letGoOfKeys();
     if (st.node) st.node.port.postMessage({ load: [synth, preset] });
@@ -310,6 +312,8 @@
     for (let k = 0; k < n; k++) {
       if (st.node) st.node.port.postMessage({ param: [st.synth, c[k * 2], c[k * 2 + 1]] });
     }
+    x.edit_store();
+    savePatternSoon();
   }
 
   function buildEditor() {
@@ -888,18 +892,202 @@
   let saveTimer = 0;
   function savePatternSoon() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => store.set('pattern', text(x.roll_json())), 300);
+    saveTimer = setTimeout(saveIdeaNow, 300);
   }
+  function saveIdeaNow() {
+    clearTimeout(saveTimer);
+    const it = ideas.list.find((i) => i.id === ideas.cur);
+    if (it) it.json = text(x.roll_json());
+    store.set('ideas', JSON.stringify(ideas.list));
+    store.set('idea', ideas.cur);
+  }
+
+  // --- ideas: several patterns kept on the phone -------------------------------------------------
+  const ideas = { list: [], cur: null };
+  const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  function loadIdeas() {
+    try {
+      const l = JSON.parse(store.get('ideas') || '[]');
+      ideas.list = Array.isArray(l) ? l.filter((i) => i && i.id) : [];
+    } catch (_) {
+      ideas.list = [];
+    }
+    if (!ideas.list.length) {
+      // The one pattern kept before there were ideas becomes the first idea.
+      ideas.list.push({ id: newId(), name: 'Idea 1', json: store.get('pattern') || null });
+    }
+    const cur = store.get('idea');
+    ideas.cur = ideas.list.some((i) => i.id === cur) ? cur : ideas.list[0].id;
+  }
+  // Puts idea `id` into the roll and the sound: its layers, tempo, length and grid.
+  function openIdea(id) {
+    const it = ideas.list.find((i) => i.id === id);
+    if (!it) return;
+    ideas.cur = id;
+    let r = 0;
+    if (it.json) {
+      putInput(it.json);
+      r = x.roll_load();
+    }
+    if (r === 0) x.roll_new(st.synth, st.preset);
+    if (r === 2) x.roll_layer_sound(0, st.synth, lastPreset(st.synth));
+    applyIdea();
+    saveIdeaNow();
+  }
+  // After an idea is loaded: the selected layer's sound and slider changes, the pattern, the
+  // transport's settings, all shown and sent to the audio thread.
+  function applyIdea() {
+    const cur = x.roll_current();
+    const synth = x.roll_layer_get(cur, 0);
+    const preset = x.roll_layer_get(cur, 1);
+    const newSynth = synth !== st.synth;
+    st.synth = synth;
+    st.preset = preset;
+    if (newSynth && st.entries !== undefined) openBrowseData();
+    showPreset();
+    st.controls = x.edit_open(synth, preset);
+    const changed = x.edit_restore();
+    if (st.node) {
+      letGoOfKeys();
+      st.node.port.postMessage({ load: [synth, preset] });
+      // The slider changes go after the switch (the audio thread applies messages in order).
+      sendChanges(changed);
+      seqInit();
+    }
+    $('bars').value = String(rget(0));
+    $('bpm').value = String(Math.round(rget(1)));
+    $('grid').value = String(rget(2));
+    if (roll.width) {
+      x.roll_resize(roll.clientWidth - STRIP, roll.clientHeight);
+      x.roll_fit(keysCentre());
+    }
+    showRollButtons();
+    drawRoll();
+    showIdeas();
+  }
+  function showIdeas() {
+    const it = ideas.list.find((i) => i.id === ideas.cur);
+    const name = $('ideaname');
+    if (document.activeElement !== name) name.value = it ? it.name : '';
+    const box = $('idealist');
+    box.textContent = '';
+    for (const i of ideas.list) {
+      const b = document.createElement('button');
+      b.textContent = i.name || 'Untitled';
+      b.setAttribute('aria-pressed', String(i.id === ideas.cur));
+      b.addEventListener('click', () => {
+        if (i.id === ideas.cur) return;
+        saveIdeaNow();
+        openIdea(i.id);
+      });
+      box.append(b);
+    }
+  }
+  $('ideanew').addEventListener('click', () => {
+    saveIdeaNow();
+    const id = newId();
+    ideas.list.push({ id, name: `Idea ${ideas.list.length + 1}`, json: null });
+    openIdea(id);
+  });
+  $('ideadup').addEventListener('click', () => {
+    saveIdeaNow();
+    const it = ideas.list.find((i) => i.id === ideas.cur);
+    const id = newId();
+    ideas.list.push({ id, name: `${it ? it.name : 'Idea'} copy`, json: it ? it.json : null });
+    openIdea(id);
+  });
+  $('ideaname').addEventListener('change', (e) => {
+    const it = ideas.list.find((i) => i.id === ideas.cur);
+    if (it) it.name = e.target.value.trim().slice(0, 60) || it.name;
+    saveIdeaNow();
+    showIdeas();
+  });
+  // Delete asks once, as Clear does.
+  let delTimer = 0;
+  $('ideadel').addEventListener('click', () => {
+    const b = $('ideadel');
+    if (!b.classList.contains('sure')) {
+      b.classList.add('sure');
+      b.textContent = 'Sure?';
+      delTimer = setTimeout(() => {
+        b.classList.remove('sure');
+        b.textContent = 'Delete';
+      }, 3000);
+      return;
+    }
+    clearTimeout(delTimer);
+    b.classList.remove('sure');
+    b.textContent = 'Delete';
+    ideas.list = ideas.list.filter((i) => i.id !== ideas.cur);
+    if (!ideas.list.length) ideas.list.push({ id: newId(), name: 'Idea 1', json: null });
+    openIdea(ideas.list[0].id);
+  });
+
+  // --- sending to the desktop ---------------------------------------------------------------------
+  // The phone's share sheet where the browser can share the file, else a download.
+  async function deliver(name, data, type) {
+    const file = new File([data], name, { type });
+    if (navigator.canShare && navigator.share) {
+      try {
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: name });
+          return 'shared';
+        }
+      } catch (e) {
+        if (e && e.name === 'AbortError') return 'cancelled';
+      }
+    }
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    return 'downloaded';
+  }
+  function fileBase() {
+    const d = new Date();
+    const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const preset = text(x.preset_name(st.synth, st.preset)) || 'Pocket';
+    return `${preset} ${date}`.replace(/[\\/:*?"<>|]+/g, '-').trim();
+  }
+  function sendStatus(msg) {
+    $('sendmsg').textContent = msg;
+  }
+  $('sendfd').addEventListener('click', async () => {
+    saveIdeaNow();
+    const it = ideas.list.find((i) => i.id === ideas.cur);
+    putInput((it && it.name) || 'Pocket idea');
+    const json = text(x.export_session());
+    if (!json) return sendStatus('Could not make the session.');
+    st.lastExport = json;
+    const how = await deliver(`${fileBase()}.fdawm`, json, 'application/octet-stream');
+    sendStatus(how === 'shared' ? 'Sent.' : how === 'downloaded' ? 'Saved to your downloads: open it in FreeDAWm (File › Open).' : '');
+  });
+  $('sendmid').addEventListener('click', async () => {
+    const n = x.export_midi();
+    if (!n) return sendStatus('Could not make the MIDI file.');
+    const bytes = new Uint8Array(x.memory.buffer, x.bytes_ptr(), n).slice();
+    st.lastMidi = bytes.length;
+    const how = await deliver(`${fileBase()}.mid`, bytes, 'audio/midi');
+    sendStatus(how === 'shared' ? 'Sent.' : how === 'downloaded' ? 'Saved to your downloads.' : '');
+  });
   function savePrefs() {
     store.set('seqprefs', JSON.stringify({ click: seq.click, qrec: seq.qrec, view: seq.view }));
   }
 
   function rollInit() {
-    const saved = store.get('pattern');
-    if (saved) {
-      putInput(saved);
-      x.roll_load();
+    loadIdeas();
+    const it = ideas.list.find((i) => i.id === ideas.cur);
+    let r = 0;
+    if (it && it.json) {
+      putInput(it.json);
+      r = x.roll_load();
     }
+    if (r === 0) x.roll_new(st.synth, st.preset);
+    if (r === 2) x.roll_layer_sound(0, st.synth, st.preset);
     try {
       const p = JSON.parse(store.get('seqprefs') || '{}') || {};
       seq.click = !!p.click;
@@ -925,6 +1113,12 @@
 
   function seqInit() {
     sendPattern();
+    // The selected layer's slider changes (a reload starts the audio thread on the bare preset).
+    const n = x.edit_restore();
+    if (n) {
+      const c = new Float32Array(x.memory.buffer, x.changes_ptr(), n * 2).slice();
+      for (let k = 0; k < n; k++) st.node.port.postMessage({ param: [st.synth, c[k * 2], c[k * 2 + 1]] });
+    }
     st.node.port.postMessage({ tempo: rget(1) });
     st.node.port.postMessage({ click: seq.click });
   }
@@ -1448,6 +1642,17 @@
     buildSynths();
     showPreset();
     rollInit();
+    {
+      const cur = x.roll_current();
+      st.synth = x.roll_layer_get(cur, 0);
+      st.preset = x.roll_layer_get(cur, 1);
+      openBrowseData();
+      showPreset();
+      st.controls = x.edit_open(st.synth, st.preset);
+      x.edit_restore();
+      saveIdeaNow();
+      showIdeas();
+    }
     layoutKeys();
     requestAnimationFrame(animate);
     $('start').classList.add('ready');
@@ -1469,6 +1674,11 @@
       bench: st.bench,
       mode: st.mode === 0 ? 'honeycomb' : 'piano',
       fullscreen: !!fsEl(),
+      ideas: ideas.list.map((i) => i.name),
+      idea: (ideas.list.find((i) => i.id === ideas.cur) || {}).name,
+      layers: x ? x.roll_layer_count() : 0,
+      lastExport: st.lastExport || null,
+      lastMidi: st.lastMidi || 0,
       browserOpen: isOpen('browser'),
       view: seq.view,
       playing: seq.playing,
