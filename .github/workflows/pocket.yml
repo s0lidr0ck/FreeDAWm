@@ -1,4 +1,5 @@
-# FreeDAWm Pocket, the phone test web app (apps/pocket, docs/pocket.md). Run by hand only:
+# FreeDAWm Pocket, the phone test web app (apps/pocket, docs/pocket.md). Run by hand, or by a push
+# to the working branch that touches the app:
 #
 #   Actions › Pocket › Run workflow   builds the static site, tests it (unit tests, then a
 #                                     headless-Chrome check with phone emulation and touch),
@@ -15,6 +16,14 @@ name: Pocket
 
 on:
   workflow_dispatch:
+  # GitHub only offers "Run workflow" for a workflow that is on the default branch. Until this one
+  # is, a push to the working branch that touches the app runs it.
+  push:
+    branches: [ccr-b3d42728-nw57kc]
+    paths:
+      - apps/pocket/**
+      - xtask/src/pocket.rs
+      - .github/workflows/pocket.yml
 
 permissions:
   contents: read
