@@ -168,10 +168,11 @@
     keyEls.clear();
     for (let i = 0; i < n; i++) {
       const [kx, ky, kw, kh, note, kind] = f.subarray(i * 6, i * 6 + 6);
-      const black = kind === 1 || kind === 3;
-      const hex = kind >= 2;
+      const bank = Math.floor(kind / 4);
+      const black = kind % 2 === 1;
+      const hex = kind % 4 >= 2;
       const el = document.createElement('div');
-      el.className = (hex ? 'key hex ' : 'key ') + (black ? 'black' : 'white');
+      el.className = (hex ? 'key hex ' : 'key ') + (black ? 'black' : 'white') + (bank % 2 ? ' odd' : '');
       el.dataset.note = String(note);
       // Hexagons are drawn a little smaller than their cell, so the gaps show; touches use the
       // whole cell (nearest centre).
@@ -287,6 +288,24 @@
     }),
   );
   new ResizeObserver(() => layoutKeys()).observe(kb);
+
+  // Full screen (hides the browser's bar), where the browser offers it.
+  const fsButton = $('fs');
+  const fsEl = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+  if (document.fullscreenEnabled || document.webkitFullscreenEnabled) fsButton.hidden = false;
+  fsButton.addEventListener('click', () => {
+    const d = document.documentElement;
+    const go = fsEl()
+      ? (document.exitFullscreen || document.webkitExitFullscreen).call(document)
+      : (d.requestFullscreen || d.webkitRequestFullscreen).call(d, { navigationUI: 'hide' });
+    Promise.resolve(go).catch(() => {});
+  });
+  const fsShow = () => {
+    fsButton.setAttribute('aria-pressed', String(!!fsEl()));
+    fsButton.title = fsEl() ? 'Leave full screen' : 'Full screen';
+  };
+  document.addEventListener('fullscreenchange', fsShow);
+  document.addEventListener('webkitfullscreenchange', fsShow);
 
   // The readout folds to one line so the keys get the room; it folds by itself after the first
   // note (when the fingers lift) unless the player has opened or closed it.
@@ -537,6 +556,7 @@
       stats: st.stats,
       bench: st.bench,
       mode: st.mode === 0 ? 'honeycomb' : 'piano',
+      fullscreen: !!fsEl(),
       shift: st.shift,
       readoutOpen: st.readoutOpen,
       drops: dropCounts(),

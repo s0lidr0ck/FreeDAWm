@@ -37,7 +37,7 @@ const check = (ok, what) => {
 };
 
 // --- a static server ---------------------------------------------------------------------------
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml' };
 const server = createServer((req, res) => {
   const path = decodeURIComponent((req.url || '/').split('?')[0]);
   const file = normalize(join(site, path === '/' ? 'index.html' : path));
@@ -337,14 +337,55 @@ try {
     report[name.toLowerCase() + 'DropsAfterChordAndTest'] = d.drops && d.dropBase ? d.drops.events - d.dropBase.events : null;
   }
 
-  await phone(844, 390);
-  await until('landscape relayout', async () => (await evaluate("document.querySelector('.key.hex').getBoundingClientRect().width")) > 0 && (await debug()).range !== '');
-  await sleep(300);
-  d = await debug();
-  const lhex = await evaluate("document.querySelectorAll('.key.hex').length");
-  check(HONEY_RANGES.includes(d.range) && (lhex === 26 || lhex === 50), `landscape: two banks (${d.range}, ${lhex} keys)`);
-  report.landscape = `${d.range}, ${lhex} keys, hexagons ${(await evaluate("document.querySelector('.key.hex').getBoundingClientRect().width + 3")).toFixed(0)} px wide`;
-  await playChord('Steeple landscape', shots && join(shots, 'honey-844x390.png'));
+  // Portrait on the owner's phone size, chord held.
+  await phone(412, 800);
+  await sleep(500);
+  const portraitHex = await evaluate("document.querySelector('.key.hex').getBoundingClientRect().width + 3");
+  await playChord('Steeple portrait 412x800', shots && join(shots, 'port-412x800.png'));
+  check(
+    (await evaluate("[...document.querySelectorAll('.key.hex')].some((k) => k.classList.contains('odd'))")) === true,
+    'every other bank is tinted',
+  );
+
+  // Landscape: the controls in a column at the left, the keys the whole height and larger than
+  // in portrait.
+  for (const [w, h] of [[800, 330], [844, 390], [915, 412]]) {
+    await phone(w, h);
+    await sleep(500);
+    const g = await evaluate(`(() => { const kb = document.getElementById('kb').getBoundingClientRect();
+      const side = document.getElementById('side').getBoundingClientRect();
+      const hex = document.querySelector('.key.hex').getBoundingClientRect();
+      return { kbH: kb.height, kbX: kb.x, sideW: side.width, sideBottom: side.bottom, hexW: hex.width + 3,
+        n: document.querySelectorAll('.key.hex').length }; })()`);
+    report[`land${w}x${h}`] = `${(await debug()).range}, ${g.n} keys, hexagons ${g.hexW.toFixed(0)} px (portrait ${portraitHex.toFixed(0)})`;
+    check(g.kbH >= h - 20, `${w}x${h}: the keys get the whole height (${g.kbH.toFixed(0)} of ${h})`);
+    check(g.kbX >= g.sideW && g.sideW <= 220, `${w}x${h}: the controls sit in a column at the left (${g.sideW.toFixed(0)} px)`);
+    check(g.sideBottom <= h + 1, `${w}x${h}: the folded controls fit the height`);
+    check(g.hexW > portraitHex * 1.2, `${w}x${h}: hexagons larger than in portrait (${g.hexW.toFixed(0)} vs ${portraitHex.toFixed(0)} px)`);
+    await playChord(`Steeple landscape ${w}x${h}`, shots && join(shots, `land-${w}x${h}.png`));
+  }
+
+  // "Add to Home screen": the manifest and its icons are served.
+  const manifest = await evaluate(`(async () => { const m = await (await fetch('manifest.webmanifest')).json();
+    const icons = await Promise.all(m.icons.map(async (i) => (await fetch(i.src)).status));
+    return { display: m.display, name: m.name, icons, linked: !!document.querySelector('link[rel=manifest]') }; })()`);
+  check(manifest.linked && manifest.display === 'standalone' && manifest.name === 'FreeDAWm Pocket', `the web-app manifest (${JSON.stringify(manifest)})`);
+  check(manifest.icons.length >= 3 && manifest.icons.every((c) => c === 200), 'its icons are there');
+
+  // Full screen, where the browser has it.
+  if (!(await evaluate("document.getElementById('fs').hidden"))) {
+    await tapEl('fs');
+    await sleep(500);
+    const on = (await debug()).fullscreen;
+    report.fullscreen = on ? 'entered' : 'the browser refused (headless)';
+    if (on) {
+      await tapEl('fs');
+      await sleep(400);
+      check(!(await debug()).fullscreen, 'the full-screen button leaves full screen again');
+    }
+  } else {
+    report.fullscreen = 'button hidden: not offered by this browser';
+  }
   await tapEl('rsum');
 
   const readout = await evaluate(

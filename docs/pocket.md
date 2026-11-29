@@ -17,6 +17,11 @@ What it has:
 - a multi-touch keyboard filling the lower part of the screen, the **honeycomb** by default (below),
   or the earlier piano strip with **Keys: Honeycomb | Piano** (the choice is remembered): chords,
   sliding a finger from key to key, Oct − / Oct + buttons;
+- a **full screen** button (top right in portrait, at the top of the control column in
+  landscape), where the browser offers full screen: it hides the browser's bar;
+- "Add to Home screen" support: a web-app manifest (name, dark theme colour, standalone display,
+  an icon drawn for the app), so the home-screen icon opens Pocket without the browser's bar
+  (it still needs the network: no offline copy yet);
 - the readout (below), which folds to one line after the first note so the keys get the room
   (tap the line to open or close it; once you have, it stays as you left it); a **Reset counts**
   button inside it; the screen kept awake while it is open (Screen Wake Lock, where the browser has
@@ -24,28 +29,32 @@ What it has:
 
 ### The honeycomb keyboard
 
-Hexagonal keys in **banks**. A bank is one octave (or two) as two interlocking lines of
-hexagons: the naturals C D E F G A B C on the lower line, light; the sharps above, dark, each
-nestled between its two naturals. There is no hexagon where a piano has no black key (between
-E and F, and B and C), so the piano's pattern is still there. The Cs are labelled with their octave
-(middle C = C4); held keys light up blue.
+Hexagonal keys in **banks**. A bank is two interlocking lines of hexagons: the naturals C D E F G
+A B C … on the lower line, light; the sharps above, dark, each nestled between its two naturals.
+There is no hexagon where a piano has no black key (between E and F, and B and C), so the piano's
+pattern is still there. The Cs are labelled with their octave (middle C = C4); held keys light up
+blue. Every other bank is tinted a little cooler and the banks have a little space between them,
+so a tall stack reads as separate rows.
 
-Banks are stacked, each continuing where the one below ends; the C at a junction is on both banks
-(playing both sounds it once). There are at least two banks; in portrait, where the width limits
-the size of the hexagons, as many more (up to four) as fit without making them smaller, so the
-screen is not left empty: on a 390×844 phone that is four one-octave banks, C2 to C6, hexagons
-about 46 px (7 mm) wide. In landscape the height limits the size, so there are two banks; each
-spans two octaves when the hexagons stay as large as with one, or at least 69 px (about 11 mm)
-wide, otherwise one octave (an 844×390 phone with the readout folded: one-octave banks C3 to C5,
-hexagons about 67 px wide). When there is height to spare the hexagons are stretched upwards a
-little (up to 1.4×) and the keyboard sits at the bottom, near the thumbs. Oct − / Oct + move every
-bank by an octave.
+- **Portrait:** each bank is one octave and its top C across the width, which sets the size of
+  the hexagons; the banks stack up the screen, one octave apart, as many as fit (up to four): on
+  a 390–412 px wide phone four banks, C2 to C6, hexagons about 46–50 px (7–8 mm) wide. When there
+  is height to spare the hexagons are stretched upwards a little (up to 1.4×) and the keyboard
+  sits at the bottom, near the thumbs.
+- **Landscape:** every control moves into a narrow column at the left and the keys get the whole
+  height: two banks, the hexagons as large as the height allows (but at least an octave across),
+  and as many naturals across as fit the width, starting on C (not necessarily whole octaves);
+  the upper bank is the same span one octave higher. On phones with the browser's bar showing
+  (800×330, 844×390, 915×412) that is one octave and its C per bank, C3 to C5, with hexagons
+  73–87 px (11–14 mm) wide, about half as big again as in portrait; full screen gives a little
+  more.
 
-A touch plays the hexagon whose centre is nearest, so every point of the keyboard plays a key
-(the gaps where a sharp is missing go to the nearest neighbour). Each finger plays one key; a
-finger sliding across the keys plays each hexagon it enters (glissando); two fingers on the same
-note sound it once. (A finger never plays two keys at once: on hexagons this small that would
-mostly give unwanted notes.)
+Oct − / Oct + move every bank by an octave. A touch plays the hexagon whose centre is nearest,
+so every point of the keyboard plays a key (the gaps where a sharp is missing, or between banks,
+go to the nearest neighbour). Each finger plays one key; a finger sliding across the keys plays
+each hexagon it enters (glissando); two fingers on the same note (the C at a junction is on both
+banks) sound it once. A finger never plays two keys at once: on hexagons this small that would
+mostly give unwanted notes.
 
 The geometry is in `apps/pocket/src/honey.rs`, plain Rust with its tests; the page only draws the
 hexagons it is given.
@@ -159,8 +168,7 @@ quick repeated notes.
   Cicada or between Cicada presets causes a burst of dropouts (about 26 counted in headless Chrome
   here, none for the other two). Not fixed in this step: the cure is to build Cicada once and reuse
   it, or build it off the audio thread.
-- In landscape, opening or folding the readout changes the keyboard's height, so the banks can
-  change between one and two octaves.
+- In landscape the control column scrolls when the readout is opened (the keys keep their size).
 - Velocity is fixed (100); no sustain pedal; a finger sliding to another key restarts the note
   there (legato on mono presets). Nothing here stands in the way of a piano roll later: the
   keyboard only turns touches into note numbers, and the synth takes notes from anywhere.

@@ -36,6 +36,9 @@ available (never redistributed).
 
 | Path | Author | Source | License |
 |---|---|---|---|
+| `apps/pocket/web/icon.svg` | FreeDAWm contributors (Claude) | FreeDAWm Pocket's home-screen icon (a piece of its honeycomb keyboard), drawn for this project by `apps/pocket/web/icons.py` | MIT OR Apache-2.0 |
+| `apps/pocket/web/icon-192.png` | FreeDAWm contributors (Claude) | FreeDAWm Pocket's home-screen icon (a piece of its honeycomb keyboard), drawn for this project by `apps/pocket/web/icons.py` | MIT OR Apache-2.0 |
+| `apps/pocket/web/icon-512.png` | FreeDAWm contributors (Claude) | FreeDAWm Pocket's home-screen icon (a piece of its honeycomb keyboard), drawn for this project by `apps/pocket/web/icons.py` | MIT OR Apache-2.0 |
 | `docs/superpowers/specs/mockups/remote_mockup.png` | FreeDAWm contributors (Claude) | Rendered from `docs/superpowers/specs/mockups/remote_mockup.html` | MIT OR Apache-2.0 |
 | `docs/superpowers/specs/mockups/mix_tweaks_mock.png` | FreeDAWm contributors (Claude) | Mockup for the Mix view tweaks spec (`docs/superpowers/specs/2026-11-02-mix-view-tweaks.md`), drawn for this project | MIT OR Apache-2.0 |
 | `docs/superpowers/specs/mockups/pitch_compact_mock.png` | FreeDAWm contributors (Claude) | Mockup of the compact pitch box for the same spec, drawn for this project | MIT OR Apache-2.0 |

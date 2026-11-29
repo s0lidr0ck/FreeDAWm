@@ -200,7 +200,8 @@ pub extern "C" fn bench_done() {
 /// Lays the keyboard out on `width` × `height` CSS pixels: `mode` 0 the honeycomb, 1 the piano,
 /// `shift` octaves from its usual place. Returns the number of keys; read them with `keys_ptr`,
 /// 6 numbers each: x, y, w, h (the bounding box), note, kind (0 white key, 1 black key,
-/// 2 natural hexagon, 3 sharp hexagon). `layout_shift` is the shift kept.
+/// 2 natural hexagon, 3 sharp hexagon, plus 4 × the hexagon's bank counted from the bottom).
+/// `layout_shift` is the shift kept.
 #[unsafe(no_mangle)]
 pub extern "C" fn layout(width: f32, height: f32, shift: i32, mode: u32) -> u32 {
     let l = keys::layout(Mode::from_code(mode), width, height, shift);
@@ -209,7 +210,7 @@ pub extern "C" fn layout(width: f32, height: f32, shift: i32, mode: u32) -> u32 
         if let Ok(mut k) = k.try_borrow_mut() {
             k.clear();
             for key in l.keys() {
-                let kind = f32::from(u8::from(key.black) + 2 * u8::from(key.hex));
+                let kind = f32::from(u8::from(key.black) + 2 * u8::from(key.hex) + 4 * key.bank.min(60));
                 k.extend_from_slice(&[key.x, key.y, key.w, key.h, f32::from(key.note), kind]);
             }
         }

@@ -7,6 +7,7 @@
 //!   public/index.html   the page (never cached for long)
 //!   public/pocket-<hash>.js, worklet-<hash>.js, pocket-<hash>.wasm   (cached for a year: a new
 //!                       build has new names)
+//!   public/manifest.webmanifest, icon.svg, icon-192.png, icon-512.png   (Add to Home screen)
 //! ```
 //!
 //! The wasm module is built with the `pocket` profile for `wasm32-unknown-unknown` (rustup
@@ -17,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const TARGET: &str = "wasm32-unknown-unknown";
+
+/// Copied as they are: the web-app manifest ("Add to Home screen") and the icons it names.
+const STATIC_FILES: [&str; 4] = ["manifest.webmanifest", "icon.svg", "icon-192.png", "icon-512.png"];
 
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let mut out = root.join("dist").join("pocket");
@@ -62,6 +66,11 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         (wasm_name.as_str(), wasm.as_slice()),
     ] {
         std::fs::write(public.join(name), bytes).map_err(|e| format!("{name}: {e}"))?;
+    }
+    // The home-screen files keep their names (the manifest and the page refer to them).
+    for name in STATIC_FILES {
+        let from = app.join("web").join(name);
+        std::fs::copy(&from, public.join(name)).map_err(|e| format!("apps/pocket/web/{name}: {e}"))?;
     }
     std::fs::write(out.join("vercel.json"), host).map_err(|e| format!("vercel.json: {e}"))?;
     println!("pocket: {} ({stamp}; wasm {} KB)", out.display(), wasm.len() / 1024);

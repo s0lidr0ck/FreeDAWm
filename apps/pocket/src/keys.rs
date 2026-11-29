@@ -54,6 +54,8 @@ pub struct Key {
     pub black: bool,
     /// A hexagon: (`x`, `y`, `w`, `h`) is its bounding box, its centre is the box's.
     pub hex: bool,
+    /// Which honeycomb bank it is in, from the bottom (0 on the piano).
+    pub bank: u8,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -126,7 +128,7 @@ impl Layout {
         let mut keys = Vec::with_capacity(whites * 2);
         for i in 0..whites {
             let Some(note) = white_note(base, i) else { break };
-            keys.push(Key { note, black: false, hex: false, x: i as f32 * ww, y: 0.0, w: ww, h: height });
+            keys.push(Key { note, black: false, hex: false, bank: 0, x: i as f32 * ww, y: 0.0, w: ww, h: height });
         }
         let bw = ww * BLACK_WIDTH;
         for i in 0..whites.saturating_sub(1) {
@@ -135,7 +137,16 @@ impl Layout {
             if matches!(i % 7, 2 | 6) || note >= 127 {
                 continue;
             }
-            keys.push(Key { note: note + 1, black: true, hex: false, x: (i + 1) as f32 * ww - bw / 2.0, y: 0.0, w: bw, h: height * BLACK_DEPTH });
+            keys.push(Key {
+                note: note + 1,
+                black: true,
+                hex: false,
+                bank: 0,
+                x: (i + 1) as f32 * ww - bw / 2.0,
+                y: 0.0,
+                w: bw,
+                h: height * BLACK_DEPTH,
+            });
         }
         Layout { base, whites, shift: 0, keys, grid: None }
     }
