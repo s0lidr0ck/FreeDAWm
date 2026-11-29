@@ -7,11 +7,21 @@
 // windows of about 0.1 s: "avg" is the last second, "peak" the worst window since the counts were
 // reset. A block counts as late when even the clock's rounding cannot explain it: it took at least
 // one millisecond more than the block lasts.
+//
+// Microphone input arrives on the node's input. Each block of it is copied into the module before
+// the block is rendered (for monitoring), and, while the page asks for it (recording,
+// calibration), sent to the page in chunks stamped with the module's sample clock: the clock of
+// the output block rendered in the same call. A sound played at clock c that comes back through
+// the microphone is therefore stamped c + the round trip, which is what the page measures and
+// takes off. For the automated check only, a "loopback" replaces the microphone with the output
+// itself, a set number of samples later.
 'use strict';
 
 const BLOCK = 128;
 const RING = 10; // windows in the "avg" (10 x 0.1 s)
 const FADE = 4; // blocks of fade-out before a synth or preset switch (about 10 ms)
+const CHUNK = 4096; // microphone samples per message to the page
+const LOOP = 1 << 17; // the loopback's memory (samples)
 
 class PocketProcessor extends AudioWorkletProcessor {
   constructor(options) {
@@ -39,6 +49,16 @@ class PocketProcessor extends AudioWorkletProcessor {
     this.untilPos = 0;
     this.wasPlaying = false;
     this.fade = 0;
+    this.inMem = null;
+    this.inView = null;
+    this.micOn = false;
+    this.capture = false;
+    this.chunk = null;
+    this.chunkAt = 0;
+    this.chunkClock = 0;
+    this.meter = 0;
+    this.meterLeft = 8;
+    this.loop = null; // the check's loopback: { ring, delay }
     this.reset();
     this.port.onmessage = (e) => this.message(e.data);
     this.port.postMessage({ ready: this.ok, error: this.error });
@@ -76,12 +96,43 @@ class PocketProcessor extends AudioWorkletProcessor {
       // the others are made again.
       while (this.x.layer_count() > 1) this.x.layer_remove(this.x.layer_count() - 1);
       m.layers.forEach((l, i) => {
-        if (i === 0) this.x.load_layer(0, l[0], l[1]);
+        // l: synth, preset, dB, mute, solo, audio
+        if (i === 0) {
+          if (l[5]) this.x.layer_audio(0);
+          else if (this.x.load_layer(0, l[0], l[1]) !== 1) this.x.layer_make_synth(0, l[0], l[1]);
+        } else if (l[5]) this.x.layer_add_audio();
         else this.x.layer_add(l[0], l[1]);
         this.x.layer_mix(i, l[2], l[3] ? 1 : 0, l[4] ? 1 : 0);
       });
       this.x.layer_select(m.sel);
     } else if (m.layer_add) this.x.layer_add(m.layer_add[0], m.layer_add[1]);
+    else if (m.layer_add_audio) this.x.layer_add_audio();
+    else if (m.take) {
+      // An audio layer's take: into the module's room for it, then moved to the layer.
+      const d = m.take.data;
+      const ptr = this.x.audio_buf(d.length);
+      if (ptr) {
+        new Float32Array(this.x.memory.buffer, ptr, d.length).set(d);
+        this.x.take_set(m.take.layer);
+        this.x.take_shift(m.take.layer, m.take.shift || 0);
+      }
+      this.port.postMessage({ took: m.take.layer, frames: this.x.take_len(m.take.layer) });
+    } else if (m.shift) this.x.take_shift(m.shift[0], m.shift[1]);
+    else if (m.monitor !== undefined) this.x.monitor(m.monitor);
+    else if (m.mic_on !== undefined) this.micOn = !!m.mic_on;
+    else if (m.capture !== undefined) {
+      if (m.capture && !this.capture) {
+        this.chunk = new Float32Array(CHUNK);
+        this.chunkAt = 0;
+      } else if (!m.capture && this.capture) {
+        // What is left, then the end: the page finishes when this arrives.
+        if (this.chunk && this.chunkAt) this.port.postMessage({ mic: this.chunk.slice(0, this.chunkAt), clock: this.chunkClock });
+        this.chunk = null;
+        this.port.postMessage({ capture_done: true });
+      }
+      this.capture = !!m.capture;
+    } else if (m.cal) this.port.postMessage({ cal_first: this.x.cal_start() });
+    else if (m.loopback !== undefined) this.loop = m.loopback ? { ring: new Float32Array(LOOP), delay: Math.max(BLOCK, m.loopback | 0) } : null;
     else if (m.layer_remove !== undefined) this.x.layer_remove(m.layer_remove);
     else if (m.layer_select !== undefined) this.x.layer_select(m.layer_select);
     else if (m.layer_mix) this.x.layer_mix(m.layer_mix[0], m.layer_mix[1], m.layer_mix[2] ? 1 : 0, m.layer_mix[3] ? 1 : 0);
@@ -99,6 +150,7 @@ class PocketProcessor extends AudioWorkletProcessor {
     else if (m.play !== undefined) {
       this.x.seq_play(m.play ? 1 : 0);
       this.untilPos = 0;
+      this.port.postMessage({ zero: this.x.seq_zero() });
     } else if (m.stop) {
       this.x.seq_stop();
       this.untilPos = 0;
@@ -123,9 +175,47 @@ class PocketProcessor extends AudioWorkletProcessor {
     }
   }
 
-  process(_inputs, outputs) {
+  // The microphone's block (or the loopback's) into the module, and to the page when asked.
+  input(src, at, clock) {
+    const mem = this.x.memory.buffer;
+    if (mem !== this.inMem || !this.inView) {
+      this.inMem = mem;
+      this.inView = new Float32Array(mem, this.x.input_ptr(), BLOCK);
+    }
+    const view = this.inView;
+    if (this.loop) {
+      const { ring, delay } = this.loop;
+      for (let i = 0; i < BLOCK; i++) view[i] = ring[(clock + i - delay) & (LOOP - 1)];
+    } else if (src) view.set(src.subarray(at, at + BLOCK));
+    else view.fill(0);
+    if (this.micOn || this.loop) {
+      for (let i = 0; i < BLOCK; i++) {
+        const v = Math.abs(view[i]);
+        if (v > this.meter) this.meter = v;
+      }
+      if (--this.meterLeft <= 0) {
+        this.meterLeft = 8;
+        this.port.postMessage({ meter: this.meter });
+        this.meter = 0;
+      }
+    }
+    if (this.capture && this.chunk) {
+      if (this.chunkAt === 0) this.chunkClock = clock;
+      this.chunk.set(view, this.chunkAt);
+      this.chunkAt += BLOCK;
+      if (this.chunkAt >= CHUNK) {
+        const c = this.chunk;
+        this.port.postMessage({ mic: c, clock: this.chunkClock }, [c.buffer]);
+        this.chunk = new Float32Array(CHUNK);
+        this.chunkAt = 0;
+      }
+    }
+  }
+
+  process(inputs, outputs) {
     const out = outputs[0];
     if (!this.ok || !out || !out[0]) return true;
+    const mic = inputs && inputs[0] && inputs[0][0] && inputs[0][0].length ? inputs[0][0] : null;
     if (this.pending && this.fade <= 0) {
       const t0 = Date.now();
       const ok = this.x.load(this.pending[0], this.pending[1]) === 1;
@@ -136,6 +226,8 @@ class PocketProcessor extends AudioWorkletProcessor {
     const frames = out[0].length;
     let spent = 0;
     for (let at = 0; at + BLOCK <= frames; at += BLOCK) {
+      const clock = this.x.clock();
+      this.input(mic, at, clock);
       const t0 = Date.now();
       const ptr = this.x.process();
       spent += Date.now() - t0;
@@ -150,6 +242,7 @@ class PocketProcessor extends AudioWorkletProcessor {
       }
       out[0].set(this.left, at);
       if (out[1]) out[1].set(this.right, at);
+      if (this.loop) this.loop.ring.set(this.left, clock & (LOOP - 1));
       this.blocks++;
     }
     if (this.pending) {

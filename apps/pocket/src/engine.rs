@@ -353,6 +353,18 @@ impl Engine {
         true
     }
 
+    /// Turns layer `layer` into a synth layer playing `synth`'s `preset` (an idea's layers loaded
+    /// at once, where an audio layer was). Makes the synth (allocates).
+    pub fn make_synth(&mut self, layer: usize, synth: usize, preset: usize) -> bool {
+        let rate = self.rate;
+        let Some(s) = self.slots.get_mut(layer) else { return false };
+        let Some(new) = Slot::new(rate, synth, preset) else { return false };
+        let (gain, target, mute, solo) = (s.gain, s.target, s.mute, s.solo);
+        *s = Slot { gain, target, mute, solo, ..new };
+        self.seq.forget_layer(u8::try_from(layer).unwrap_or(0));
+        true
+    }
+
     /// Whether layer `layer` is an audio layer.
     pub fn is_audio(&self, layer: usize) -> bool {
         self.slots.get(layer).is_some_and(|s| s.synth_index == AUDIO)
@@ -1018,6 +1030,7 @@ mod tests {
         e.play(true);
         assert!(e.render().iter().all(|x| x.abs() < 0.4), "only the click");
         assert!(!e.load_layer(a, 0, 1));
+        assert!(e.make_synth(a, 1, 0) && !e.is_audio(a) && e.layer_synth(a) == Some(1));
     }
 
     #[test]

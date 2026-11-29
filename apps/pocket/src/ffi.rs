@@ -1127,6 +1127,12 @@ pub extern "C" fn audio_buf(n: u32) -> *mut f32 {
     })
 }
 
+/// Where the samples in `audio_buf` are now (after a call that replaced them).
+#[unsafe(no_mangle)]
+pub extern "C" fn audio_ptr() -> *mut f32 {
+    with_audio(std::ptr::null_mut(), |a| a.as_mut_ptr())
+}
+
 /// Where the page writes the next block's microphone input (the audio thread's instance).
 #[unsafe(no_mangle)]
 pub extern "C" fn input_ptr() -> *mut f32 {
@@ -1143,6 +1149,12 @@ pub extern "C" fn layer_add_audio() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn layer_audio(layer: u32) -> u32 {
     with_engine(0, |e| u32::from(e.make_audio(idx(layer))))
+}
+
+/// Turns layer `layer` into a synth layer playing `synth`'s `preset`: 1 if done.
+#[unsafe(no_mangle)]
+pub extern "C" fn layer_make_synth(layer: u32, synth: u32, preset: u32) -> u32 {
+    with_engine(0, |e| u32::from(e.make_synth(idx(layer), idx(synth), idx(preset))))
 }
 
 /// Gives audio layer `layer` the samples in `audio_buf` as its take (moved, not copied): 1 if done.

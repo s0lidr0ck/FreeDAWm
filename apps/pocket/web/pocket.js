@@ -94,6 +94,21 @@
   }
 
   function showPreset() {
+    if (x && curAudio()) {
+      const a = audioOf(x.roll_current());
+      $('ptitle').textContent = a.name || 'Audio';
+      const t = a.take;
+      $('pnum').textContent = t ? `take ${(t.frames / t.rate).toFixed(1)} s` + (a.alternates.length ? ` \u00b7 ${a.alternates.length + 1} takes` : '') : 'no take yet: press \u25cf to record';
+      for (const id of ['prev', 'next', 'edit']) $(id).disabled = true;
+      document.body.classList.add('audio');
+      $('layersynth').hidden = true;
+      showLayers();
+      showAudio();
+      return;
+    }
+    document.body.classList.remove('audio');
+    for (const id of ['prev', 'next', 'edit']) $(id).disabled = false;
+    $('layersynth').hidden = false;
     const n = presetCount();
     $('ptitle').textContent = text(x.preset_name(st.synth, st.preset)) || '(no preset)';
     $('pnum').textContent = `${st.preset + 1} of ${n}`;
@@ -102,6 +117,7 @@
   }
 
   function choose(synth, preset) {
+    if (curAudio()) return;
     const newSynth = synth !== st.synth;
     st.synth = synth;
     st.preset = preset;
@@ -190,6 +206,7 @@
     return Array.from(new Uint32Array(x.memory.buffer, x.list_ptr(), count));
   }
   function stepPreset(delta) {
+    if (curAudio()) return;
     filtered();
     const to = x.list_step(st.preset, delta);
     choose(st.synth, to >= 0 ? to : x.preset_step(st.synth, st.preset, delta));
@@ -206,7 +223,10 @@
     $('menu').setAttribute('aria-pressed', String(pane === 'menupane'));
     if (pane === 'browser') buildBrowser(true);
     else if (pane === 'editor') buildEditor();
-    else if (pane === 'menupane') tick();
+    else if (pane === 'menupane') {
+      tick();
+      showStorage();
+    }
     else if (pane === 'layerpane') buildLayerList();
   }
   function closeSheet() {
@@ -294,7 +314,7 @@
     }
   }
 
-  $('pname').addEventListener('click', () => openSheet('browser'));
+  $('pname').addEventListener('click', () => openSheet(curAudio() ? 'layerpane' : 'browser'));
   $('synth').addEventListener('click', () => openSheet('layerpane'));
   $('menu').addEventListener('click', () => (isOpen('menupane') ? closeSheet() : openSheet('menupane')));
   $('rmore').addEventListener('click', () => (isOpen('rmorepane') ? closeSheet() : openSheet('rmorepane')));
@@ -660,7 +680,11 @@
         say('Starting…', 'Starting the audio thread.');
         await ctx.audioWorklet.addModule(cfg.worklet);
         const node = new AudioWorkletNode(ctx, 'pocket', {
-          numberOfInputs: 0,
+          // One mono input: the microphone, when recording (never connected otherwise).
+          numberOfInputs: 1,
+          channelCount: 1,
+          channelCountMode: 'explicit',
+          channelInterpretation: 'speakers',
           numberOfOutputs: 1,
           outputChannelCount: [2],
           processorOptions: { module: mod, synth: st.synth, preset: st.preset },
@@ -687,6 +711,7 @@
         await resumed;
         seqInit();
         benchSoon();
+        if (curAudio()) maybeOpenMic();
         setInterval(tick, 250);
         setInterval(listen, 50);
       } else {
@@ -708,6 +733,22 @@
 
   function onWorklet(m) {
     if (m.pos !== undefined) return onTransport(m);
+    if (m.mic) return onMic(m);
+    if (m.meter !== undefined) return onMeter(m.meter);
+    if (m.zero !== undefined) return onZero(m.zero);
+    if (m.cal_first !== undefined) {
+      cal.first = m.cal_first;
+      return;
+    }
+    if (m.capture_done) {
+      const w = capWaiters.splice(0);
+      for (const f of w) f();
+      return;
+    }
+    if (m.took !== undefined) {
+      st.took[m.took] = m.frames;
+      return;
+    }
     if (m.rec) return onRecorded(m.rec);
     if (m.loaded) {
       st.switchMs = m.ms;
@@ -755,6 +796,9 @@
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+      if (rec.on) finishRecording();
+      if (cal.on) cal.abort = true;
+      closeMic();
       letGoOfKeys();
       if (st.node) st.node.port.postMessage({ panic: 1 });
       fingers.clear();
@@ -974,7 +1018,16 @@
     return `rgba(${lget(i, 5)},${lget(i, 6)},${lget(i, 7)},${a})`;
   }
   function layerName(i) {
+    if (isAudio(i)) return `Audio \u00b7 ${audioOf(i).name || ''}`;
     return `${st.synths[lget(i, 0)] || ''} · ${text(x.preset_name(lget(i, 0), lget(i, 1)))}`;
+  }
+  // The short label of a layer's chip.
+  function layerLabel(i) {
+    return isAudio(i) ? audioOf(i).name || 'Audio' : st.synths[lget(i, 0)] || '';
+  }
+  // What the audio thread gets for a layer's mix: an audio layer's take gain is added to its volume.
+  function mixOf(i) {
+    return [i, lget(i, 2) + (isAudio(i) ? lget(i, 11) : 0), lget(i, 3), lget(i, 4)];
   }
   // Every layer to the audio thread: sounds, mix, the slider changes of each; then the quick edit
   // back on the selected one.
@@ -982,10 +1035,13 @@
     if (!st.node) return;
     const n = x.roll_layer_count();
     const cur = x.roll_current();
-    const list = Array.from({ length: n }, (_, i) => [lget(i, 0), lget(i, 1), lget(i, 2), lget(i, 3) === 1, lget(i, 4) === 1]);
+    const list = Array.from({ length: n }, (_, i) => [lget(i, 0), lget(i, 1), mixOf(i)[1], lget(i, 3) === 1, lget(i, 4) === 1, isAudio(i)]);
     st.node.port.postMessage({ layers: list, sel: cur });
-    for (let i = 0; i < n; i++) sendParams(i, list[i][0], x.edit_layer(i));
-    st.controls = x.edit_layer(cur);
+    for (let i = 0; i < n; i++) {
+      if (isAudio(i)) sendTake(i);
+      else sendParams(i, list[i][0], x.edit_layer(i));
+    }
+    if (!isAudio(cur)) st.controls = x.edit_layer(cur);
   }
   function sendParams(layer, synth, n) {
     if (!n || !st.node) return;
@@ -1001,6 +1057,15 @@
   // The roll, the keys, the preset, Edit and Record now act on layer `i`.
   function useLayer(i) {
     forgetFingers();
+    if (isAudio(i)) {
+      if (st.node) st.node.port.postMessage({ layer_select: i });
+      if (isOpen('editor') || isOpen('browser') || isOpen('synthpane')) closeSheet();
+      showPreset();
+      showRollButtons();
+      maybeOpenMic();
+      return;
+    }
+    document.body.classList.remove('audio');
     const synth = lget(i, 0);
     const newSynth = synth !== st.synth;
     st.synth = synth;
@@ -1021,6 +1086,14 @@
       savePatternSoon();
     }
   }
+  function addAudioLayer() {
+    const i = x.roll_layer_add_audio();
+    if (i < 0) return;
+    if (st.node) st.node.port.postMessage({ layer_add_audio: 1 });
+    selectLayer(i);
+    sendPattern();
+    showLayers();
+  }
   function addLayer() {
     const i = x.roll_layer_add(st.synth, 0);
     if (i < 0) return;
@@ -1034,9 +1107,15 @@
     const j = x.roll_layer_dup(i);
     if (j < 0) return;
     if (st.node) {
-      st.node.port.postMessage({ layer_add: [lget(j, 0), lget(j, 1)] });
-      st.node.port.postMessage({ layer_mix: [j, lget(j, 2), lget(j, 3), lget(j, 4)] });
-      sendParams(j, lget(j, 0), x.edit_layer(j));
+      if (isAudio(j)) {
+        st.node.port.postMessage({ layer_add_audio: 1 });
+        st.node.port.postMessage({ layer_mix: mixOf(j) });
+        sendTake(j);
+      } else {
+        st.node.port.postMessage({ layer_add: [lget(j, 0), lget(j, 1)] });
+        st.node.port.postMessage({ layer_mix: mixOf(j) });
+        sendParams(j, lget(j, 0), x.edit_layer(j));
+      }
     }
     selectLayer(j);
     sendPattern();
@@ -1046,11 +1125,12 @@
     if (st.node) st.node.port.postMessage({ layer_remove: i });
     useLayer(x.roll_current());
     sendPattern();
-    savePatternSoon();
+    saveIdeaNow();
+    gcTakes();
   }
   function setMix(i, db, mute, solo) {
     x.roll_layer_mix(i, db, mute ? 1 : 0, solo ? 1 : 0);
-    if (st.node) st.node.port.postMessage({ layer_mix: [i, lget(i, 2), lget(i, 3), lget(i, 4)] });
+    if (st.node) st.node.port.postMessage({ layer_mix: mixOf(i) });
     showLayers();
     savePatternSoon();
   }
@@ -1064,7 +1144,7 @@
     const dot = document.createElement('span');
     dot.className = 'ldot';
     dot.style.background = layerColour(cur, 1);
-    chip.append(dot, document.createTextNode(st.synths[st.synth] || ''));
+    chip.append(dot, document.createTextNode(isAudio(cur) ? 'Audio' : st.synths[st.synth] || ''));
     if (n > 1) {
       const sm = document.createElement('small');
       sm.textContent = ` ${cur + 1}/${n}`;
@@ -1079,7 +1159,7 @@
       const d = document.createElement('span');
       d.className = 'ldot';
       d.style.background = layerColour(i, 1);
-      b.append(d, document.createTextNode(st.synths[lget(i, 0)] || ''));
+      b.append(d, document.createTextNode(layerLabel(i)));
       let held = 0;
       b.addEventListener('pointerdown', () => {
         held = setTimeout(() => {
@@ -1097,11 +1177,26 @@
       strip.append(b);
     }
     if (n < 8) {
+      // "+" offers the two kinds of layer for a few seconds.
       const plus = document.createElement('button');
-      plus.className = 'lchip';
+      plus.className = 'lchip add';
       plus.textContent = '+';
       plus.setAttribute('aria-label', 'Add a layer');
-      plus.addEventListener('click', addLayer);
+      plus.addEventListener('click', () => {
+        const syn = document.createElement('button');
+        syn.className = 'lchip add';
+        syn.textContent = '+ Synth';
+        syn.addEventListener('click', addLayer);
+        const aud = document.createElement('button');
+        aud.className = 'lchip add';
+        aud.textContent = '+ Audio';
+        aud.addEventListener('click', addAudioLayer);
+        plus.replaceWith(syn, aud);
+        aud.scrollIntoView({ inline: 'end', block: 'nearest' });
+        setTimeout(() => {
+          if (syn.isConnected) showLayers();
+        }, 5000);
+      });
       strip.append(plus);
     }
     if (isOpen('layerpane')) buildLayerList();
@@ -1143,7 +1238,7 @@
       vol.setAttribute('aria-label', 'Volume');
       vol.addEventListener('input', () => {
         x.roll_layer_mix(i, Number(vol.value), lget(i, 3), lget(i, 4));
-        if (st.node) st.node.port.postMessage({ layer_mix: [i, lget(i, 2), lget(i, 3), lget(i, 4)] });
+        if (st.node) st.node.port.postMessage({ layer_mix: mixOf(i) });
         savePatternSoon();
       });
       const dup = document.createElement('button');
@@ -1175,8 +1270,10 @@
       list.append(row);
     }
     $('layeradd').disabled = n >= 8;
+    $('layeraddaudio').disabled = n >= 8;
   }
   $('layeradd').addEventListener('click', addLayer);
+  $('layeraddaudio').addEventListener('click', addAudioLayer);
   $('layersynth').addEventListener('click', () => openSheet('synthpane'));
   $('lclose').addEventListener('click', closeSheet);
   $('ghosts').addEventListener('click', () => {
@@ -1242,22 +1339,743 @@
     ideas.list = ideas.list.filter((i) => i.id !== ideas.cur);
     if (!ideas.list.length) ideas.list.push({ id: newId(), name: 'Idea 1', json: null });
     openIdea(ideas.list[0].id);
+    gcTakes();
   });
+
+  // --- audio layers: storage, microphone, recording, calibration ---------------------------------
+  const isAudio = (i) => !!x && x.roll_layer_get(i, 9) === 1;
+  const curAudio = () => !!x && isAudio(x.roll_current());
+  function audioOf(i) {
+    try {
+      return JSON.parse(text(x.roll_audio_json(i)) || 'null') || { name: '', take: null, alternates: [], nudge_ms: 0, gain_db: 0 };
+    } catch (_) {
+      return { name: '', take: null, alternates: [], nudge_ms: 0, gain_db: 0 };
+    }
+  }
+  st.took = {};
+
+  // Takes are kept on the phone, one file each (raw 32-bit float, mono), in the page's private
+  // storage: the origin private file system where the browser has it, else IndexedDB.
+  const takeStore = {
+    kind: '',
+    dirP: null,
+    dbP: null,
+    async init() {
+      try {
+        if (navigator.storage && navigator.storage.getDirectory && window.FileSystemFileHandle && 'createWritable' in FileSystemFileHandle.prototype) {
+          await this.dir();
+          this.kind = 'opfs';
+          return;
+        }
+      } catch (_) {
+        /* no OPFS here */
+      }
+      this.kind = window.indexedDB ? 'idb' : 'none';
+    },
+    dir() {
+      if (!this.dirP) this.dirP = navigator.storage.getDirectory().then((root) => root.getDirectoryHandle('takes', { create: true }));
+      return this.dirP;
+    },
+    db() {
+      if (!this.dbP) {
+        this.dbP = new Promise((ok, no) => {
+          const r = indexedDB.open('pocket-takes', 1);
+          r.onupgradeneeded = () => r.result.createObjectStore('takes');
+          r.onsuccess = () => ok(r.result);
+          r.onerror = () => no(r.error);
+        });
+      }
+      return this.dbP;
+    },
+    async tx(mode, f) {
+      const db = await this.db();
+      return new Promise((ok, no) => {
+        const t = db.transaction('takes', mode);
+        const req = f(t.objectStore('takes'));
+        t.oncomplete = () => ok(req && req.result);
+        t.onerror = () => no(t.error);
+        t.onabort = () => no(t.error);
+      });
+    },
+    async put(id, data) {
+      if (this.kind === 'opfs') {
+        const dir = await this.dir();
+        const fh = await dir.getFileHandle(id + '.f32', { create: true });
+        try {
+          const w = await fh.createWritable();
+          try {
+            await w.write(data);
+            await w.close();
+          } catch (e) {
+            try {
+              await w.abort();
+            } catch (_) {
+              /* already gone */
+            }
+            throw e;
+          }
+        } catch (e) {
+          // No empty file left behind.
+          try {
+            await dir.removeEntry(id + '.f32');
+          } catch (_) {
+            /* not there */
+          }
+          throw e;
+        }
+      } else if (this.kind === 'idb') {
+        await this.tx('readwrite', (os) => os.put(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), id));
+      } else throw new Error('This browser cannot keep recordings.');
+    },
+    async get(id) {
+      try {
+        if (this.kind === 'opfs') {
+          const fh = await (await this.dir()).getFileHandle(id + '.f32');
+          return new Float32Array(await (await fh.getFile()).arrayBuffer());
+        }
+        if (this.kind === 'idb') {
+          const b = await this.tx('readonly', (os) => os.get(id));
+          return b ? new Float32Array(b) : null;
+        }
+      } catch (_) {
+        /* not there */
+      }
+      return null;
+    },
+    async del(id) {
+      try {
+        if (this.kind === 'opfs') await (await this.dir()).removeEntry(id + '.f32');
+        else if (this.kind === 'idb') await this.tx('readwrite', (os) => os.delete(id));
+      } catch (_) {
+        /* not there */
+      }
+    },
+    async list() {
+      const ids = [];
+      try {
+        if (this.kind === 'opfs') {
+          for await (const name of (await this.dir()).keys()) if (name.endsWith('.f32')) ids.push(name.slice(0, -4));
+        } else if (this.kind === 'idb') {
+          const keys = await this.tx('readonly', (os) => os.getAllKeys());
+          for (const k of keys || []) ids.push(String(k));
+        }
+      } catch (_) {
+        /* nothing listed */
+      }
+      return ids;
+    },
+  };
+  const takeCache = new Map(); // id -> Float32Array (as recorded)
+  async function getTake(id) {
+    if (takeCache.has(id)) return takeCache.get(id);
+    const d = await takeStore.get(id);
+    if (d) {
+      takeCache.set(id, d);
+      if (takeCache.size > 12) takeCache.delete(takeCache.keys().next().value);
+    }
+    return d;
+  }
+  // Frees the audio of takes no idea holds any more (a layer, an idea or old alternates deleted).
+  let gcBusy = false;
+  async function gcTakes() {
+    if (gcBusy || rec.on || rec.saving) return;
+    gcBusy = true;
+    try {
+      saveIdeaNow();
+      const held = new Set(JSON.parse(text(x.roll_take_ids()) || '[]'));
+      for (const it of ideas.list) for (const m of String(it.json || '').matchAll(/"id":"(tk[0-9a-z]+)"/g)) held.add(m[1]);
+      for (const id of await takeStore.list()) {
+        if (!held.has(id)) {
+          await takeStore.del(id);
+          takeCache.delete(id);
+        }
+      }
+    } finally {
+      gcBusy = false;
+      showStorage();
+    }
+  }
+  async function showStorage() {
+    let line = takeStore.kind === 'opfs' ? 'Recordings are kept in this browser’s private files' : takeStore.kind === 'idb' ? 'Recordings are kept in this browser’s database' : 'This browser cannot keep recordings';
+    try {
+      if (navigator.storage && navigator.storage.estimate) {
+        const e = await navigator.storage.estimate();
+        st.storage = { usage: e.usage || 0, quota: e.quota || 0 };
+        line += `: Pocket uses ${(st.storage.usage / 1e6).toFixed(1)} MB of ${(st.storage.quota / 1e9).toFixed(1)} GB allowed`;
+      }
+      if (navigator.storage && navigator.storage.persisted) {
+        st.persisted = await navigator.storage.persisted();
+        line += st.persisted ? ' (kept: the browser will not clear it on its own).' : ' (the browser may clear it if the phone runs short of space).';
+      }
+    } catch (_) {
+      /* no estimate */
+    }
+    $('storemsg').textContent = line;
+  }
+  // A take into the audio thread: at the context's rate, its nudge as a shift.
+  async function sendTake(i) {
+    if (!st.node || !isAudio(i)) return;
+    const a = audioOf(i);
+    st.node.port.postMessage({ shift: [i, shiftOf(a)] });
+    if (!a.take) {
+      st.node.port.postMessage({ take: { layer: i, data: new Float32Array(0), shift: 0 } });
+      return;
+    }
+    const id = a.take.id;
+    const d = await getTake(id);
+    const now = isAudio(i) ? audioOf(i) : null;
+    if (!d || !now || !now.take || now.take.id !== id) {
+      if (!d) audioMsg('This take’s audio is missing on this phone (the browser may have cleared its storage).', true);
+      return;
+    }
+    let data = d;
+    const sr = st.ctx.sampleRate;
+    if (a.take.rate !== sr) {
+      const p = x.audio_buf(d.length);
+      new Float32Array(x.memory.buffer, p, d.length).set(d);
+      const n = x.audio_resample(a.take.rate, sr, d.length);
+      data = new Float32Array(x.memory.buffer, x.audio_ptr(), n).slice();
+    } else data = d.slice();
+    st.node.port.postMessage({ take: { layer: i, data, shift: shiftOf(a) } }, [data.buffer]);
+  }
+  const shiftOf = (a) => Math.round(((a.nudge_ms || 0) / 1000) * (st.ctx ? st.ctx.sampleRate : 48000));
+
+  function audioMsg(msg, bad) {
+    const m = $('amsg');
+    m.textContent = msg || '';
+    m.classList.toggle('bad', !!bad);
+  }
+  function toast(msg) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.hidden = false;
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => (t.hidden = true), 4000);
+  }
+
+  // The microphone: opened raw (no echo cancelling, noise suppression or automatic gain: they
+  // change the sound and its timing), mono, at the sound's own rate; into the audio thread only.
+  const mic = { on: false, stream: null, src: null, settings: null, error: '', peak: 0, shown: 0, clipAt: 0 };
+  function micProblem(e) {
+    const n = e && e.name;
+    if (n === 'NotAllowedError' || n === 'SecurityError') return 'The microphone was refused. Allow it for this site (the lock or settings icon by the address › Permissions › Microphone), then tap Mic.';
+    if (n === 'NotFoundError' || n === 'OverconstrainedError') return 'No microphone was found.';
+    if (n === 'NotReadableError' || n === 'AbortError') return 'The microphone is busy or not working (another app may be using it).';
+    return 'The microphone could not be opened: ' + String((e && e.message) || e);
+  }
+  async function openMic() {
+    if (mic.on) return true;
+    mic.error = '';
+    if (!st.node) {
+      mic.error = 'Tap to start the sound first.';
+    } else if (!window.isSecureContext) {
+      mic.error = 'Recording needs a secure page: open Pocket from its https:// address.';
+    } else if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      mic.error = 'This browser cannot record from a microphone here.';
+    }
+    if (mic.error) {
+      audioMsg(mic.error, true);
+      return false;
+    }
+    const raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { ...raw, channelCount: 1, sampleRate: st.ctx.sampleRate } });
+    } catch (e) {
+      if (e && e.name === 'OverconstrainedError') {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: raw });
+        } catch (e2) {
+          mic.error = micProblem(e2);
+        }
+      } else mic.error = micProblem(e);
+    }
+    if (!stream) {
+      audioMsg(mic.error, true);
+      $('micbtn').setAttribute('aria-pressed', 'false');
+      return false;
+    }
+    const track = stream.getAudioTracks()[0];
+    mic.stream = stream;
+    mic.settings = track && track.getSettings ? track.getSettings() : null;
+    mic.src = st.ctx.createMediaStreamSource(stream);
+    mic.src.connect(st.node);
+    mic.on = true;
+    st.node.port.postMessage({ mic_on: true });
+    if (track) track.addEventListener('ended', () => closeMic('The microphone was disconnected.'));
+    $('micbtn').setAttribute('aria-pressed', 'true');
+    const s = mic.settings || {};
+    audioMsg(s.echoCancellation || s.noiseSuppression || s.autoGainControl ? 'The browser kept some voice processing on the microphone; the sound may be thinner.' : '');
+    return true;
+  }
+  function closeMic(why) {
+    if (!mic.on && !mic.stream) return;
+    if (mic.src) mic.src.disconnect();
+    if (mic.stream) for (const t of mic.stream.getTracks()) t.stop();
+    mic.stream = null;
+    mic.src = null;
+    mic.on = !!st.loopback;
+    if (st.node) st.node.port.postMessage({ mic_on: false });
+    if (st.node && seq.monitor) {
+      seq.monitor = false;
+      st.node.port.postMessage({ monitor: 0 });
+    }
+    $('micbtn').setAttribute('aria-pressed', 'false');
+    if (typeof why === 'string') audioMsg(why, true);
+  }
+  // Opens the microphone without asking when the browser already allows it (the level shows).
+  async function maybeOpenMic() {
+    try {
+      if (!st.node || mic.on || !navigator.permissions) return;
+      const p = await navigator.permissions.query({ name: 'microphone' });
+      if (p.state === 'granted' && curAudio()) openMic();
+    } catch (_) {
+      /* cannot tell: wait for a tap */
+    }
+  }
+  function onMeter(v) {
+    mic.peak = Math.max(mic.peak, v);
+    st.meterMax = Math.max(st.meterMax || 0, v);
+    if (v >= 0.99) mic.clipAt = performance.now();
+  }
+  function showMeter() {
+    if (!document.body.classList.contains('audio')) return;
+    mic.shown = Math.max(mic.peak, mic.shown * 0.85);
+    mic.peak = 0;
+    const db = mic.shown > 1e-5 ? 20 * Math.log10(mic.shown) : -100;
+    const w = Math.max(0, Math.min(1, (db + 60) / 60));
+    const box = $('meter');
+    box.style.setProperty('--mw', box.clientWidth + 'px');
+    $('meterfill').style.width = (w * 100).toFixed(1) + '%';
+    $('meterlab').textContent = mic.on ? (db > -99 ? `${db.toFixed(0)} dB` : 'Mic on') : 'Mic off';
+    $('clipled').classList.toggle('on', performance.now() - mic.clipAt < 2000);
+  }
+
+  // Where recorded audio lines up: the round trip (sound out, back through the microphone) in ms.
+  // Calibrated per output route where measured, else the browser's reported delays.
+  function routeKey() {
+    const sink = st.ctx && typeof st.ctx.sinkId === 'string' && st.ctx.sinkId ? st.ctx.sinkId : 'default';
+    const out = Math.round(((st.ctx && st.ctx.outputLatency) || 0) * 100) * 10;
+    return `${sink}|${out}`;
+  }
+  function calibrations() {
+    try {
+      return JSON.parse(store.get('cal') || '{}') || {};
+    } catch (_) {
+      return {};
+    }
+  }
+  function latencyMs() {
+    const c = calibrations()[routeKey()];
+    if (typeof c === 'number' && isFinite(c)) return { ms: c, how: 'calibrated' };
+    const s = mic.settings || {};
+    const ms = ((st.ctx.baseLatency || 0) + (st.ctx.outputLatency || 0) + (typeof s.latency === 'number' ? s.latency : 0)) * 1000;
+    return { ms, how: 'estimated' };
+  }
+
+  // Recording: Record on an audio layer. A bar of count-in (from stopped), then every whole pass of
+  // the loop until Stop; the last whole pass becomes the take, earlier ones alternates.
+  const MAX_REC_SAMPLES = 6000000; // about two minutes at 48 kHz kept per recording
+  const rec = { on: false, saving: false, layer: -1, zero: null, pending: [], latency: 0, n: 0, passes: 0, muted: [] };
+  const capWaiters = [];
+  function othersAudible(layer) {
+    const n = x.roll_layer_count();
+    const solo = Array.from({ length: n }, (_, i) => lget(i, 4) === 1).some(Boolean);
+    return Array.from({ length: n }, (_, i) => i).filter((i) => i !== layer && lget(i, 3) !== 1 && (!solo || lget(i, 4) === 1));
+  }
+  async function startRecording() {
+    if (!st.node || rec.on || rec.saving) return;
+    const layer = x.roll_current();
+    if (!isAudio(layer)) return;
+    if (!(await openMic())) return;
+    const sr = st.ctx.sampleRate;
+    const lat = latencyMs();
+    rec.on = true;
+    rec.layer = layer;
+    rec.zero = null;
+    rec.pending = [];
+    rec.passes = 0;
+    rec.latency = (lat.ms / 1000) * sr;
+    rec.n = rget(5) / ((rget(1) * 960) / 60 / sr);
+    // The layer being recorded is not heard meanwhile (its take is being replaced); the others are
+    // muted too when asked.
+    rec.muted = [layer];
+    st.node.port.postMessage({ layer_mix: [layer, mixOf(layer)[1], 1, mixOf(layer)[3]] });
+    if (seq.muteOthers) {
+      for (const i of othersAudible(layer)) {
+        const m = mixOf(i);
+        st.node.port.postMessage({ layer_mix: [i, m[1], 1, m[3]] });
+        rec.muted.push(i);
+      }
+    }
+    st.node.port.postMessage({ capture: true });
+    audioMsg(`Recording: delay ${lat.how} at ${lat.ms.toFixed(0)} ms. Each whole pass of the loop is kept; Stop when done.`);
+    if (seq.playing && st.zero !== null && st.zero !== undefined) {
+      rec.zero = st.zero;
+      beginPasses();
+    } else {
+      seq.playing = true;
+      seq.follow = true;
+      st.node.port.postMessage({ play: true });
+    }
+    showRollButtons();
+    showAudio();
+  }
+  function onZero(z) {
+    st.zero = z;
+    if (rec.on && rec.zero === null) {
+      rec.zero = z;
+      beginPasses();
+    }
+  }
+  function beginPasses() {
+    x.mic_begin(rec.zero, rec.latency, rec.n, 8, MAX_REC_SAMPLES);
+    for (const m of rec.pending.splice(0)) pushMic(m);
+  }
+  function pushMic(m) {
+    const p = x.audio_buf(m.mic.length);
+    new Float32Array(x.memory.buffer, p, m.mic.length).set(m.mic);
+    rec.passes = x.mic_push(m.clock, m.mic.length);
+  }
+  function onMic(m) {
+    if (cal.on) cal.chunks.push(m);
+    if (rec.on) {
+      if (rec.zero === null) rec.pending.push(m);
+      else pushMic(m);
+    }
+  }
+  function captureOff() {
+    return new Promise((ok) => {
+      capWaiters.push(ok);
+      st.node.port.postMessage({ capture: false });
+      setTimeout(ok, 1500);
+    });
+  }
+  async function finishRecording() {
+    if (!rec.on) return;
+    rec.on = false;
+    rec.saving = true;
+    showRollButtons();
+    try {
+      // The last chunk comes in before capture_done; it is pushed by onMic as rec.on was true…
+      // so keep taking it until the end arrives.
+      rec.on = true;
+      await captureOff();
+      rec.on = false;
+      for (const i of rec.muted) if (st.node) st.node.port.postMessage({ layer_mix: mixOf(i) });
+      rec.muted = [];
+      const layer = rec.layer;
+      const k = rec.zero === null ? 0 : x.mic_end();
+      if (!k) {
+        const had = isAudio(layer) && audioOf(layer).take;
+        audioMsg(`Nothing kept: a take is one whole pass of the loop.${had ? ' The take you had is still there.' : ''}`, true);
+        return;
+      }
+      const sr = st.ctx.sampleRate;
+      const takes = [];
+      const datas = [];
+      for (let p = 0; p < k; p++) {
+        const n = x.mic_pass_len(p);
+        const data = new Float32Array(x.memory.buffer, x.mic_pass_ptr(p), n).slice();
+        let peak = 0;
+        for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(data[i]));
+        takes.push({ id: 'tk' + newId(), frames: n, rate: sr, peak });
+        datas.push(data);
+      }
+      const saved = [];
+      try {
+        for (let p = 0; p < k; p++) {
+          await takeStore.put(takes[p].id, datas[p]);
+          saved.push(takes[p].id);
+        }
+      } catch (e) {
+        for (const id of saved) await takeStore.del(id);
+        const full = e && (e.name === 'QuotaExceededError' || /quota|space/i.test(String(e.message)));
+        audioMsg(full ? 'The phone’s storage for Pocket is full: this recording was not kept (your earlier take is still there). Delete ideas or layers you no longer need.' : 'The recording could not be kept: ' + String((e && e.message) || e) + '. Your earlier take is still there.', true);
+        return;
+      }
+      for (let p = 0; p < k; p++) takeCache.set(takes[p].id, datas[p]);
+      putInput(JSON.stringify(takes));
+      text(x.roll_takes_add(layer));
+      saveIdeaNow();
+      sendTake(layer);
+      const clipped = takes[k - 1].peak >= 0.99;
+      audioMsg(`Kept ${k} pass${k > 1 ? 'es' : ''}: the last one plays${k > 1 ? ', the others are in the take list' : ''}.${clipped ? ' It clipped: move the phone further away or play softer.' : ''}`, clipped);
+      if (navigator.storage && navigator.storage.persist && !st.askedPersist) {
+        st.askedPersist = true;
+        navigator.storage.persist().then(showStorage, () => {});
+      }
+    } finally {
+      rec.saving = false;
+      showPreset();
+      showRollButtons();
+      gcTakes();
+    }
+  }
+
+  // Calibration: a few clicks through the speaker, heard back through the microphone; the round
+  // trip is where they line up best (worked out in the module).
+  const CAL = { pulses: 6, period: 0.5, max: 0.45 };
+  const cal = { on: false, chunks: [], first: null, ms: null, error: '', abort: false };
+  async function calibrate() {
+    if (!st.node || cal.on || rec.on) return;
+    if (seq.playing) stop();
+    if (!(await openMic())) return;
+    const was = seq.monitor;
+    if (was) st.node.port.postMessage({ monitor: 0 });
+    Object.assign(cal, { on: true, chunks: [], first: null, error: '', abort: false });
+    $('calib').disabled = true;
+    audioMsg('Listening for the clicks… keep it quiet, the volume up, on the speaker.');
+    st.node.port.postMessage({ capture: true });
+    st.node.port.postMessage({ cal: 1 });
+    const sr = st.ctx.sampleRate;
+    const t0 = performance.now();
+    const need = () => cal.first !== null && cal.chunks.length && cal.chunks[cal.chunks.length - 1].clock + 4096 >= cal.first + ((CAL.pulses - 1) * CAL.period + CAL.max + 0.15) * sr;
+    while (!need() && !cal.abort && performance.now() - t0 < 8000) await new Promise((ok) => setTimeout(ok, 50));
+    cal.on = false;
+    await captureOff();
+    $('calib').disabled = false;
+    if (was) st.node.port.postMessage({ monitor: 1 });
+    if (!need()) {
+      cal.error = 'The calibration did not finish (the sound may have stopped).';
+      return audioMsg(cal.error, true);
+    }
+    const chunks = cal.chunks;
+    const start = chunks[0].clock;
+    const end = chunks[chunks.length - 1].clock + chunks[chunks.length - 1].mic.length;
+    const n = end - start;
+    const p = x.audio_buf(n);
+    const buf = new Float32Array(x.memory.buffer, p, n);
+    for (const c of chunks) buf.set(c.mic, c.clock - start);
+    const r = x.cal_measure(sr, start, cal.first, n);
+    if (r >= 0) {
+      cal.ms = (r / sr) * 1000;
+      const all = calibrations();
+      all[routeKey()] = cal.ms;
+      store.set('cal', JSON.stringify(all));
+      audioMsg(`Round trip ${cal.ms.toFixed(0)} ms (the browser reports ${(((st.ctx.baseLatency || 0) + (st.ctx.outputLatency || 0)) * 1000).toFixed(0)} ms out). Kept for this output.`);
+    } else {
+      cal.error =
+        r === -2
+          ? 'The clicks were not heard. Use the speaker (not headphones), turn the volume up and keep the microphone uncovered.'
+          : r === -3
+            ? 'Too noisy or echoey to be sure: try again somewhere quieter.'
+            : 'The recording was too short: try again.';
+      audioMsg(cal.error, true);
+    }
+    showAudio();
+  }
+
+  // The audio pane: what the selected audio layer has, and its controls.
+  function showAudio() {
+    if (!x || !curAudio()) return;
+    const i = x.roll_current();
+    const a = audioOf(i);
+    if (document.activeElement !== $('aname')) $('aname').value = a.name || '';
+    $('nudgeval').textContent = `${a.nudge_ms > 0 ? '+' : ''}${Math.round(a.nudge_ms)} ms`;
+    if (document.activeElement !== $('again')) $('again').value = String(a.gain_db || 0);
+    const sel = $('takesel');
+    sel.textContent = '';
+    const all = a.take ? [a.take, ...a.alternates] : [];
+    const label = (t, k) => `${k === 0 ? 'Playing' : 'Earlier ' + k}: ${(t.frames / t.rate).toFixed(1)} s, peak ${t.peak > 1e-6 ? (20 * Math.log10(t.peak)).toFixed(0) : '-∞'} dB`;
+    if (!all.length) {
+      const o = document.createElement('option');
+      o.textContent = 'No take yet';
+      sel.append(o);
+    }
+    all.forEach((t, k) => {
+      const o = document.createElement('option');
+      o.value = String(k);
+      o.textContent = label(t, k);
+      sel.append(o);
+    });
+    sel.disabled = all.length < 2 || rec.on;
+    $('muteothers').setAttribute('aria-pressed', String(!!seq.muteOthers));
+    $('monitor').setAttribute('aria-pressed', String(!!seq.monitor));
+    $('awarn').hidden = !!seq.muteOthers || othersAudible(i).length === 0;
+    $('calib').disabled = rec.on || cal.on;
+  }
+  $('micbtn').addEventListener('click', () => (mic.on && !st.loopback ? closeMic() : openMic()));
+  $('calib').addEventListener('click', calibrate);
+  $('monitor').addEventListener('click', async () => {
+    if (!seq.monitor && !(await openMic())) return;
+    seq.monitor = !seq.monitor;
+    if (st.node) st.node.port.postMessage({ monitor: seq.monitor ? 1 : 0 });
+    audioMsg(seq.monitor ? 'Monitoring: wear headphones. On the speaker it feeds back (howls), and you hear yourself late by the round trip.' : '');
+    showAudio();
+  });
+  $('muteothers').addEventListener('click', () => {
+    seq.muteOthers = !seq.muteOthers;
+    savePrefs();
+    showAudio();
+  });
+  function nudge(by) {
+    const i = x.roll_current();
+    const a = audioOf(i);
+    x.roll_audio_set(i, (a.nudge_ms || 0) + by, a.gain_db || 0);
+    if (st.node) st.node.port.postMessage({ shift: [i, shiftOf(audioOf(i))] });
+    savePatternSoon();
+    showAudio();
+  }
+  $('nudgedn').addEventListener('click', () => nudge(-2));
+  $('nudgeup').addEventListener('click', () => nudge(2));
+  $('again').addEventListener('input', (e) => {
+    const i = x.roll_current();
+    const a = audioOf(i);
+    x.roll_audio_set(i, a.nudge_ms || 0, Number(e.target.value));
+    if (st.node) st.node.port.postMessage({ layer_mix: mixOf(i) });
+    savePatternSoon();
+  });
+  $('aname').addEventListener('change', (e) => {
+    putInput(e.target.value);
+    if (x.roll_audio_rename(x.roll_current())) {
+      saveIdeaNow();
+      showPreset();
+    }
+  });
+  $('takesel').addEventListener('change', (e) => {
+    const i = x.roll_current();
+    const k = Number(e.target.value);
+    if (k > 0 && x.roll_take_choose(i, k - 1)) {
+      saveIdeaNow();
+      sendTake(i);
+      showPreset();
+    }
+  });
+
+  // The take as a waveform, over the loop as it plays (nudge included), with the playhead.
+  const wave = $('wave');
+  const peaksCache = { key: '', mins: null, maxs: null };
+  function drawWave() {
+    if (!x || !curAudio()) return;
+    const w = wave.clientWidth;
+    const h = wave.clientHeight;
+    if (!w || !h) return;
+    const d2 = window.devicePixelRatio || 1;
+    if (wave.width !== Math.round(w * d2) || wave.height !== Math.round(h * d2)) {
+      wave.width = Math.round(w * d2);
+      wave.height = Math.round(h * d2);
+    }
+    const g = wave.getContext('2d');
+    g.setTransform(d2, 0, 0, d2, 0, 0);
+    g.fillStyle = '#18181a';
+    g.fillRect(0, 0, w, h);
+    const i = x.roll_current();
+    const len = rget(5);
+    // Bars and beats.
+    for (let t = 0; t <= len; t += 960) {
+      const px = Math.round((t / len) * w) + 0.5;
+      g.fillStyle = t % 3840 === 0 ? '#4a4a50' : '#2c2c31';
+      g.fillRect(px, 0, 1, h);
+    }
+    g.fillStyle = '#2c2c31';
+    g.fillRect(0, h / 2, w, 1);
+    const a = audioOf(i);
+    const data = a.take ? takeCache.get(a.take.id) : null;
+    if (a.take && !data) getTake(a.take.id);
+    if (data) {
+      const rate = a.take.rate;
+      const n = Math.round((len / 960) * (60 / rget(1)) * rate);
+      const shift = Math.round(((a.nudge_ms || 0) / 1000) * rate);
+      const key = `${a.take.id}|${n}|${shift}|${w}`;
+      if (peaksCache.key !== key) {
+        const mins = new Float32Array(w);
+        const maxs = new Float32Array(w);
+        for (let c = 0; c < w; c++) {
+          const s0 = Math.floor((c * n) / w);
+          const s1 = Math.max(s0 + 1, Math.floor(((c + 1) * n) / w));
+          const step = Math.max(1, Math.floor((s1 - s0) / 64));
+          let lo = 0;
+          let hi = 0;
+          for (let s = s0; s < s1; s += step) {
+            const j = (((s - shift) % n) + n) % n;
+            const v = j < data.length ? data[j] : 0;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+          }
+          mins[c] = lo;
+          maxs[c] = hi;
+        }
+        Object.assign(peaksCache, { key, mins, maxs });
+      }
+      g.fillStyle = layerColour(i, 0.9);
+      const gain = Math.pow(10, (a.gain_db || 0) / 20);
+      for (let c = 0; c < w; c++) {
+        const y0 = h / 2 - Math.min(1, peaksCache.maxs[c] * gain) * (h / 2 - 2);
+        const y1 = h / 2 - Math.max(-1, peaksCache.mins[c] * gain) * (h / 2 - 2);
+        g.fillRect(c, y0, 1, Math.max(1, y1 - y0));
+      }
+    } else {
+      g.fillStyle = '#7a7a7e';
+      g.font = '13px system-ui, sans-serif';
+      g.textAlign = 'center';
+      g.fillText(a.take ? 'Loading the take…' : 'No take yet: press ● to record', w / 2, h / 2 - 8);
+      g.textAlign = 'start';
+    }
+    const t = tickNow();
+    if (t !== null && t >= 0) {
+      const px = ((t % len) / len) * w;
+      g.fillStyle = '#68dc78';
+      g.fillRect(px - 1, 0, 2, h);
+    }
+    const r = $('arec');
+    r.hidden = !rec.on;
+    if (rec.on) r.textContent = t !== null && t < 0 ? `Count-in ${Math.min(4, Math.floor((t + 3840) / 960) + 1)}` : `● Recording · ${rec.passes} whole pass${rec.passes === 1 ? '' : 'es'}`;
+  }
+
+  async function sendBundle(name) {
+    sendStatus('Packing the recordings…');
+    x.export_clear();
+    const n = x.roll_layer_count();
+    let missing = 0;
+    for (let i = 0; i < n; i++) {
+      if (!isAudio(i)) continue;
+      const a = audioOf(i);
+      if (!a.take) continue;
+      const d = await getTake(a.take.id);
+      if (!d) {
+        missing++;
+        continue;
+      }
+      const p = x.audio_buf(d.length);
+      new Float32Array(x.memory.buffer, p, d.length).set(d);
+      x.export_take(i, a.take.rate, d.length);
+    }
+    putInput(name);
+    const size = x.export_bundle();
+    x.export_clear();
+    if (!size) return sendStatus('Could not make the session (the recordings may be too large for one file).');
+    const bytes = new Uint8Array(x.memory.buffer, x.bytes_ptr(), size).slice();
+    st.lastBundle = bytes.length;
+    st.lastBundleBytes = bytes.length < 64e6 ? bytes : null;
+    const how = await deliver(`${fileBase()}.fdawmz`, bytes, 'application/zip', true);
+    const miss = missing ? ` ${missing} take${missing > 1 ? 's were' : ' was'} missing on this phone and left out.` : '';
+    sendStatus((how === 'shared' ? 'Sent.' : how === 'downloaded' ? 'Saved to your downloads: open it in FreeDAWm (File › Open).' : '') + miss);
+  }
 
   // --- sending to the desktop ---------------------------------------------------------------------
   // The phone's share sheet where the browser can share the file, else a download.
-  async function deliver(name, data, type) {
+  // `share`: try the share sheet first (Android's refused the .fdawm type, so that one is only
+  // downloaded). What the page can know is recorded in st.shareInfo: whether the browser says it
+  // could share the file, and how the share ended; it cannot see which app took it.
+  async function deliver(name, data, type, share) {
     const file = new File([data], name, { type });
-    if (navigator.canShare && navigator.share) {
+    st.shareInfo = { name, type, canShare: null, result: null };
+    if (share && navigator.canShare && navigator.share) {
       try {
-        if (navigator.canShare({ files: [file] })) {
+        st.shareInfo.canShare = navigator.canShare({ files: [file] });
+        if (st.shareInfo.canShare) {
           await navigator.share({ files: [file], title: name });
+          st.shareInfo.result = 'shared';
           return 'shared';
         }
       } catch (e) {
+        st.shareInfo.result = (e && e.name) || 'error';
         if (e && e.name === 'AbortError') return 'cancelled';
       }
     }
+    st.shareInfo.result = 'downloaded';
+    toast(`Saved to Downloads: ${name}`);
     const url = URL.createObjectURL(file);
     const a = document.createElement('a');
     a.href = url;
@@ -1281,10 +2099,11 @@
     saveIdeaNow();
     const it = ideas.list.find((i) => i.id === ideas.cur);
     putInput((it && it.name) || 'Pocket idea');
+    if (x.export_has_audio()) return sendBundle((it && it.name) || 'Pocket idea');
     const json = text(x.export_session());
     if (!json) return sendStatus('Could not make the session.');
     st.lastExport = json;
-    const how = await deliver(`${fileBase()}.fdawm`, json, 'application/octet-stream');
+    const how = await deliver(`${fileBase()}.fdawm`, json, 'application/octet-stream', false);
     sendStatus(how === 'shared' ? 'Sent.' : how === 'downloaded' ? 'Saved to your downloads: open it in FreeDAWm (File › Open).' : '');
   });
   $('sendmid').addEventListener('click', async () => {
@@ -1292,11 +2111,11 @@
     if (!n) return sendStatus('Could not make the MIDI file.');
     const bytes = new Uint8Array(x.memory.buffer, x.bytes_ptr(), n).slice();
     st.lastMidi = bytes.length;
-    const how = await deliver(`${fileBase()}.mid`, bytes, 'audio/midi');
+    const how = await deliver(`${fileBase()}.mid`, bytes, 'audio/midi', true);
     sendStatus(how === 'shared' ? 'Sent.' : how === 'downloaded' ? 'Saved to your downloads.' : '');
   });
   function savePrefs() {
-    store.set('seqprefs', JSON.stringify({ click: seq.click, qrec: seq.qrec, view: seq.view, ghosts: seq.ghosts }));
+    store.set('seqprefs', JSON.stringify({ click: seq.click, qrec: seq.qrec, view: seq.view, ghosts: seq.ghosts, muteOthers: !!seq.muteOthers }));
   }
 
   function rollInit() {
@@ -1314,6 +2133,7 @@
       seq.click = !!p.click;
       seq.qrec = p.qrec !== false;
       seq.ghosts = p.ghosts !== false;
+      seq.muteOthers = !!p.muteOthers;
       if (p.view === 'roll') seq.view = 'roll';
     } catch (_) {
       /* defaults */
@@ -1354,7 +2174,7 @@
     if (sel >= 0) showVelocity(x.roll_note_velocity(sel));
     $('play').setAttribute('aria-pressed', String(seq.playing));
     $('play').innerHTML = seq.playing ? '&#9632;' : '&#9654;';
-    $('rec').setAttribute('aria-pressed', String(seq.armed));
+    $('rec').setAttribute('aria-pressed', String(seq.armed || rec.on));
   }
 
   function showView() {
@@ -1384,6 +2204,7 @@
   }
   function stop() {
     if (!st.node) return;
+    if (rec.on) finishRecording();
     seq.playing = false;
     setRecording(false);
     st.node.port.postMessage({ stop: 1 });
@@ -1399,6 +2220,11 @@
   }
   $('play').addEventListener('click', () => (seq.playing ? stop() : play(seq.armed)));
   $('rec').addEventListener('click', () => {
+    if (curAudio() || rec.on) {
+      if (rec.on) finishRecording();
+      else startRecording();
+      return;
+    }
     seq.armed = !seq.armed;
     if (seq.playing) setRecording(seq.armed);
     else if (seq.armed) play(true); // from stopped: a bar of count-in, then recording
@@ -1509,6 +2335,8 @@
       }
       drawRoll();
     }
+    if (document.body.classList.contains('audio')) drawWave();
+    showMeter();
     requestAnimationFrame(animate);
   }
 
@@ -1889,6 +2717,11 @@
     }
     layoutKeys();
     requestAnimationFrame(animate);
+    takeStore.init().then(() => {
+      showStorage();
+      gcTakes();
+    });
+    showPreset();
     $('start').classList.add('ready');
     say('Tap to start', 'Then play the keys. Use wired headphones or the speaker: Bluetooth adds its own delay.');
   }
@@ -1937,7 +2770,55 @@
       dropBase: st.dropBase,
       errors: st.errors.slice(),
       sampleRate: st.ctx ? st.ctx.sampleRate : 0,
+      audio: x && curAudio() ? audioOf(x.roll_current()) : null,
+      audioLayers: x ? Array.from({ length: x.roll_layer_count() }, (_, i) => (isAudio(i) ? audioOf(i) : null)) : [],
+      mic: { on: mic.on, error: mic.error, settings: mic.settings, peak: mic.shown },
+      rec: { on: rec.on, passes: rec.passes, zero: rec.zero, latency: rec.latency, n: rec.n },
+      cal: { ms: cal.ms, error: cal.error, route: st.ctx ? routeKey() : '' },
+      latency: st.ctx ? latencyMs() : null,
+      amsg: $('amsg').textContent,
+      storage: st.storage,
+      store: takeStore.kind,
+      took: st.took,
+      shareInfo: st.shareInfo || null,
+      toast: $('toast').hidden ? '' : $('toast').textContent,
+      lastBundle: st.lastBundle || 0,
     }),
+    // For the automated check: the microphone replaced by the output itself, `ms` later (0: off).
+    testLoopback: (ms) => {
+      if (st.node) st.node.port.postMessage({ loopback: ms > 0 ? Math.round((ms / 1000) * st.ctx.sampleRate) : 0 });
+      st.loopback = ms > 0;
+      mic.on = ms > 0 || mic.on;
+    },
+    storedTakes: () => takeStore.list(),
+    // The selected audio layer's take: its length, rate, peak, and the first sample at a tenth of
+    // the peak (where its first sound starts), read back from storage.
+    takeInfo: async () => {
+      const a = curAudio() ? audioOf(x.roll_current()) : null;
+      if (!a || !a.take) return null;
+      const d = await takeStore.get(a.take.id);
+      if (!d) return { id: a.take.id, missing: true };
+      let peak = 0;
+      for (let i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+      let onset = -1;
+      for (let i = 0; i < d.length; i++) {
+        if (Math.abs(d[i]) >= peak * 0.1 && peak > 1e-4) {
+          onset = i;
+          break;
+        }
+      }
+      return { id: a.take.id, frames: d.length, rate: a.take.rate, peak, onset };
+    },
+    // The earliest note of every layer, in samples at the sound's rate.
+    firstNoteSample: () => {
+      const n = x.roll_all();
+      const f = new Float64Array(x.memory.buffer, x.roll_notes_ptr(), n * 5);
+      let t = Infinity;
+      for (let i = 0; i < n; i++) t = Math.min(t, f[i * 5]);
+      return isFinite(t) ? t / ((rget(1) * 960) / 60 / st.ctx.sampleRate) : null;
+    },
+    meterMax: () => st.meterMax || 0,
+    lastBundleBytes: () => (st.lastBundleBytes ? Array.from(st.lastBundleBytes) : null),
     // For the automated check: a new idea of `n` layers of `synth`, each holding an 8-note chord
     // through the whole pattern (the heaviest case), sent to the audio thread.
     loadTest: (synth, n) => {

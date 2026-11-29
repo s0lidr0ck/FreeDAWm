@@ -216,6 +216,33 @@ body.rollview #layerstrip { display: none; }
 #start.ready .go { color: var(--lcd-text); }
 #start .m { font-size: 13px; color: var(--dim); max-width: 32em; }
 #start .m.bad { color: var(--bad); }
+/* An audio layer: its pane takes the place of the keys and the roll. */
+body.audio #kbwrap, body.audio #rollpane { display: none !important; }
+#audiopane { display: none; flex-direction: column; gap: 5px; flex: 1 1 auto; min-height: 0; }
+body.audio #audiopane { display: flex; }
+#meter { position: relative; flex: 1 1 auto; min-width: 60px; height: 26px; background: var(--lcd); border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+#meterfill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: linear-gradient(90deg, #3a9a4a 0, #3a9a4a 70%, #d8b23a 85%, #e05a4a 100%); background-size: var(--mw, 300px) 100%; }
+#meterlab { position: absolute; left: 6px; top: 4px; font-size: 11px; color: var(--dim); pointer-events: none; }
+#clipled { position: absolute; right: 4px; top: 4px; font-size: 10px; font-weight: 700; padding: 1px 4px; border-radius: 3px; color: #555; background: #222; }
+#clipled.on { color: #fff; background: var(--bad); }
+#wavebox { position: relative; flex: 1 1 auto; min-height: 90px; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+#wave { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#arec { position: absolute; left: 0; right: 0; top: 6px; text-align: center; font-weight: 600; color: var(--bad); pointer-events: none; }
+#arec[hidden] { display: none; }
+.amsg { font-size: 12px; color: var(--dim); min-height: 15px; }
+.amsg.bad { color: var(--bad); }
+.awarn { font-size: 12px; color: var(--warn); }
+.awarn[hidden] { display: none; }
+.alabel { color: var(--dim); font-size: 12px; flex: 0 0 auto; }
+#nudgeval { min-width: 54px; text-align: center; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+#again { flex: 1 1 auto; min-width: 60px; accent-color: var(--accent); }
+#aname { flex: 1 1 auto; min-width: 0; height: 40px; font: inherit; font-size: 15px; color: var(--text); background: var(--lcd); border: 1px solid var(--line); border-radius: 4px; padding: 0 8px; }
+#takesel { flex: 0 1 auto; max-width: 52%; height: 40px; font: inherit; font-size: 13px; color: var(--text); background: var(--button); border: 1px solid var(--border); border-radius: 4px; }
+#muteothers, #calib, #monitor, #micbtn { font-size: 13px !important; }
+#toast { position: fixed; left: 50%; bottom: max(16px, env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 6; max-width: 92%; background: #111; color: var(--text); border: 1px solid var(--accent); border-radius: 6px; padding: 8px 14px; font-size: 13px; box-shadow: 0 4px 14px rgba(0,0,0,.6); }
+#toast[hidden] { display: none; }
+#layeraddrow button { flex: 1 1 auto; }
+.lchip.add { font-weight: 600; }
 @media (orientation: portrait) {
   #kbwrap { flex-basis: 48%; }
   body.rollview #kbwrap { flex: 0 0 28%; min-height: 150px; }
@@ -276,6 +303,28 @@ body.rollview #layerstrip { display: none; }
       <span id="velval" class="sval"></span>
     </div>
   </div>
+  <div id="audiopane">
+    <div class="bar">
+      <div id="meter"><div id="meterfill"></div><span id="meterlab">Mic off</span><span id="clipled">CLIP</span></div>
+      <button id="micbtn" aria-pressed="false">Mic</button>
+      <button id="calib">Calibrate</button>
+      <button id="monitor" aria-pressed="false">Monitor</button>
+    </div>
+    <div id="wavebox"><canvas id="wave"></canvas><div id="arec" hidden></div></div>
+    <div id="amsg" class="amsg" aria-live="polite"></div>
+    <div id="awarn" class="awarn" hidden>Use headphones, or the other layers will be recorded too.</div>
+    <div class="bar">
+      <span class="alabel">Nudge</span><button id="nudgedn" aria-label="Earlier">&minus;</button><span id="nudgeval">0 ms</span><button id="nudgeup" aria-label="Later">+</button>
+      <span class="alabel">Gain</span><input id="again" type="range" min="-24" max="12" step="0.5" value="0" aria-label="Take gain">
+    </div>
+    <div class="bar">
+      <input id="aname" type="text" maxlength="60" autocomplete="off" spellcheck="false" aria-label="Layer name">
+      <select id="takesel" aria-label="Take"></select>
+    </div>
+    <div class="bar">
+      <button id="muteothers" aria-pressed="false">Mute other layers while recording</button>
+    </div>
+  </div>
   <div id="kbwrap">
     <div id="kb"></div>
     <button id="octdn" class="oct" aria-label="Octave down">&minus;</button>
@@ -305,6 +354,7 @@ body.rollview #layerstrip { display: none; }
         <button id="sendfd">Send to FreeDAWm</button><button id="sendmid">Export MIDI file</button>
       </div>
       <div class="mrow"><span class="mlabel"></span><span id="sendmsg" class="phint" style="text-align:left"></span></div>
+      <div class="mrow"><span class="mlabel">Storage</span><span id="storemsg" class="phint" style="text-align:left;white-space:normal"></span></div>
       <div class="mrow">
         <span class="mlabel">Keys</span>
         <div id="keymode" role="group" aria-label="Keys" style="flex:1"><button>Honeycomb</button><button>Piano</button></div>
@@ -330,7 +380,7 @@ body.rollview #layerstrip { display: none; }
   <div id="layerpane" class="pane" hidden>
     <div class="phead"><span class="ptitle">Layers</span><span class="phint">tap one to play, edit and record it</span><button id="lclose">Done</button></div>
     <div id="layerlist" class="plist"></div>
-    <div class="mrow"><button id="layeradd">+ Add layer</button><button id="layersynth">Synth of this layer&hellip;</button></div>
+    <div class="mrow" id="layeraddrow"><button id="layeradd">+ Synth layer</button><button id="layeraddaudio">+ Audio layer</button><button id="layersynth">Synth of this layer&hellip;</button></div>
   </div>
   <div id="synthpane" class="pane" hidden>
     <div class="phead"><span class="ptitle">Synth</span><span class="phint">each keeps its own last preset</span><button id="sclose">Done</button></div>
@@ -364,6 +414,7 @@ body.rollview #layerstrip { display: none; }
     <div id="elist" class="plist"></div>
   </div>
 </div>
+<div id="toast" hidden></div>
 <div id="start">
   <div>
     <div class="t">FreeDAWm Pocket &middot; phone test</div>

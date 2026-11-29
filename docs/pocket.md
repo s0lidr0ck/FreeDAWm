@@ -26,7 +26,10 @@ What it has:
 - "Add to Home screen" support: a web-app manifest (name, dark theme colour, standalone display,
   an icon drawn for the app), so the home-screen icon opens Pocket without the browser's bar
   (it still needs the network: no offline copy yet);
-- the screen kept awake while it is open (Screen Wake Lock, where the browser has it).
+- the screen kept awake while it is open (Screen Wake Lock, where the browser has it);
+- ideas of up to eight **layers**: synth layers with their own patterns, and **audio layers**
+  recorded from the microphone and looped with the pattern (below), all sent to the desktop as
+  one session with **⋯ › Send to FreeDAWm**.
 
 Note names are the desktop's everywhere (keys, roll, range): middle C (60) is **C3**. One function
 makes them (`note_name` in `apps/pocket/src/keys.rs`, using the desktop's own), so they can be
@@ -148,6 +151,71 @@ mixes them and the safety limiter works on the sum.
   Steeple 71% and 128% (it could not keep up). A phone is slower, so the budget is set to about a
   sixth of the time here.
 
+### Audio layers: recording from the microphone
+
+A layer can also be an **audio layer**: something recorded through the phone's microphone,
+looping with the pattern. **+** in the layer strip offers **+ Synth** or **+ Audio** (the Layers
+sheet has both buttons). An audio layer has a name, a colour, volume, mute and solo like the
+others and counts toward the eight. Its take is one loop long; if the pattern is made longer
+later, the take is padded with silence, and if shorter, only its start plays (trim to the loop).
+
+With an audio layer selected, its pane takes the place of the keys and the roll:
+
+- an input **level meter** with a **CLIP** light (lit for two seconds after the input reached
+  full scale), **Mic** (opens or closes the microphone; it opens by itself when the browser
+  already allows it), **Calibrate** and **Monitor**;
+- the take as a **waveform** over the loop, bars and beats marked, with the playhead;
+- **Nudge** (−/+ 2 ms a tap) and **Gain** (−24 to +12 dB) for the take, the layer's **name**,
+  and the **take list** (the one playing and earlier ones to pick from);
+- **Mute other layers while recording**, and a warning when it is off and other layers would be
+  heard: "Use headphones, or the other layers will be recorded too."
+
+**Recording.** Press ● on an audio layer. From stopped: a bar of count-in clicks, then the
+pattern plays and recording runs **until Stop** (■, or ● again). Every **whole pass** of the loop
+is a take; a pass cut short by Stop is dropped. The **last whole pass becomes the layer's take**;
+the earlier passes of that recording, and the take the layer had before, go to the take list,
+newest first, eight takes in all (the oldest go when there are more; their audio is freed). A
+recording that gives no whole pass (stopped in the count-in, say) keeps nothing, and the take
+the layer had stays. ● while the pattern is already playing starts recording at once (its first
+whole pass starts at the next loop start). The layer being recorded is not heard meanwhile.
+Per recording at most about two minutes of passes are kept (six million samples), the newest.
+
+The microphone is opened with echo cancellation, noise suppression and automatic gain **off**
+(they change the sound and its timing), mono, at the sound's own rate, and read in the audio
+thread (the worklet's input), never with MediaRecorder. **Monitor** passes the microphone to the
+output (off by default): on the speaker that howls, and with any output it is late by the round
+trip, so it is for headphones only, and says so.
+
+**Lining up (delay compensation).** What the microphone hears comes back later than what was
+played: the output's delay, the air, the input's delay (the *round trip*). The audio thread
+stamps every block of input with the sample clock of the output block rendered with it, so a
+sound played at clock *c* is heard back at *c + round trip*; the recording is moved back by the
+round trip before it is cut into passes. The round trip used is:
+
+1. **Calibrated** where it has been measured: **Calibrate** plays six short noise bursts through
+   the speaker, records them, and finds the round trip by cross-correlation (the lag, up to
+   450 ms, where all six line up best; it says when it cannot hear them, or when the result is
+   not clear). It is kept per output route (the browser's output device id and its reported
+   output delay, which is all a page can see of the route). **It only works on the speaker:**
+   headphones do not reach the microphone.
+2. Otherwise **estimated** from what the browser reports: its base and output delay, plus the
+   microphone's input delay where the browser reports one.
+3. Then the take's **Nudge**, by ear, for headphones and Bluetooth (whose delay the estimate
+   often gets wrong and calibration cannot measure). The nudge never changes the stored audio:
+   the take plays shifted round the loop, and is exported the same way.
+
+**Kept on the phone.** Takes are stored in the browser's private storage (its origin private file
+system where it has one, else IndexedDB), one file per take, as part of the idea: they survive
+reloads, and deleting an idea or a layer frees the audio nothing else holds (copies of a layer
+share their takes). **⋯ › Storage** shows how much Pocket uses and whether the browser has agreed
+to keep it (Pocket asks for persistent storage after the first take). Errors say what happened:
+microphone refused (and where to allow it), no microphone, microphone busy, a page that is not
+secure (https), storage full; a failed recording or save never touches the take the layer had.
+
+Left out for now: editing a take beyond nudge, gain and the loop's own trim (no cutting, fades,
+or moving within the loop), deleting single takes from the list, stereo, recording more than one
+layer at once, and punching in.
+
 ### Ideas
 
 An **idea** is what you are working on: its pattern (or layers), tempo, length, grid, and each
@@ -158,13 +226,17 @@ in the browser on this phone. The single pattern kept by earlier versions become
 
 ### Sending to FreeDAWm
 
-**⋯ › Send to FreeDAWm** makes a FreeDAWm session file of the current idea, named after the
-preset and the date (`Glass Pad 2026-11-29.fdawm`), and hands it to the phone's share sheet
-(Drive, email, Nearby Share, …) where the browser can share the file, or saves it to the
-downloads. On the computer, open it with **File › Open**. It is a plain `.fdawm` session (one
-file: no audio goes with it, so the `.fdawmz` bundle is not needed), written with the desktop's
-own session types and writer (`apps/pocket/src/export.rs`), so it is in the format the desktop
-writes today:
+**⋯ › Send to FreeDAWm** makes a FreeDAWm session of the current idea, named after the preset
+and the date (`Glass Pad 2026-11-29.fdawm`). An idea without recordings is a plain `.fdawm`
+session file, saved to the downloads (Android's share sheet did not take that type); a short
+note names the file. An idea with a recorded take is the desktop's **session bundle**
+(`.fdawmz`): one zip holding the session and `Audio Files/<layer>.wav`; Pocket offers it to the
+share sheet as a zip (`application/zip`) and saves it to the downloads when the browser will not
+share it. A page can only learn whether the browser says it *could* share a file and whether the
+share was completed or cancelled, not which app took it. On the computer, open either with
+**File › Open** (a bundle is unpacked into a folder beside it, as the desktop does with its own).
+The session is written with the desktop's own session types and writer
+(`apps/pocket/src/export.rs`), so it is in the format the desktop writes today:
 
 - the idea's tempo, 4/4, 48 kHz;
 - one instrument track per layer (up to eight), named after its preset, in its colour, with its
@@ -173,13 +245,41 @@ writes today:
   up (every parameter, the preset's name and its modulation patch), with the quick-edit slider
   changes and the macro values on top;
 - the layer's notes as one MIDI clip from bar 1, the pattern's length (use the desktop's Loop
-  command to repeat it).
+  command to repeat it);
+- each audio layer as a mono audio track, named after the layer, with its volume, mute and solo,
+  and its take as one audio clip from bar 1, the pattern's length, the take's gain as the clip's
+  gain, the nudge applied (round the loop, as Pocket plays it). The WAV is 32-bit float at the
+  rate the phone recorded (the desktop converts it to the session's rate on opening). The zip is
+  written by hand (`apps/pocket/src/bundle.rs`: stored entries, the layout of the desktop's
+  `session_bundle`), as the desktop's writer lives in its engine crate, which does not build for
+  the browser; the desktop's own reader opening it is tested.
 
 **⋯ › Export MIDI file** makes a standard MIDI file (format 1, 960 ticks a beat, a track per
 layer named after its preset, the tempo and 4/4) for any other program.
 
 Android Chrome shares only some file types; when it does not offer to share a `.fdawm` or `.mid`
 file, the file goes to the downloads instead.
+
+### Limits of recording in a browser
+
+- **The delay is the browser's to report.** Chrome on Android reports an output delay that is
+  often a guess, and usually no input delay at all; Bluetooth adds 150–300 ms that no API
+  reports. Calibration measures the real round trip, but only on the speaker; with headphones
+  the estimate plus your nudge is all there is.
+- **The route is not visible.** A page cannot tell the speaker from wired headphones; Pocket keys
+  calibration by the output device id and reported delay, so plugging headphones in may or may
+  not be noticed. Calibrate again after changing the output.
+- **The phone may still process the microphone.** Pocket asks for echo cancellation, noise
+  suppression and automatic gain off; some phones apply their own processing anyway, or give a
+  different rate. The pane says when the browser kept some processing on.
+- **Background.** When the page goes to the background (screen off, another app) the browser
+  stops the sound; Pocket then ends the recording (whole passes so far are kept) and closes the
+  microphone.
+- **Storage can be cleared.** Unless the browser grants persistent storage, it may clear Pocket's
+  recordings when the phone runs short of space; send ideas you want to keep to the desktop.
+- **Timing is per block.** Input is read in the browser's 128-sample blocks, stamped with the
+  output's sample clock; the alignment is exact in the automated check (a loopback), but a real
+  phone's input and output clocks may drift a little over long recordings.
 
 ### The preset browser
 
@@ -277,6 +377,10 @@ cross-origin isolation headers are needed (nothing uses shared memory).
   desktop's mixer and hears it, and checks that for every factory preset of the three synths the
   instrument Pocket writes is the one the desktop's own preset menu makes. It is not part of the
   Pocket workflow (that one does not build the desktop), but `cargo xtask ci` runs it.
+- `apps/pocket-check` also opens a **bundle with a recording** through the desktop's File › Open:
+  the audio track and its clip are in place, the 44.1 kHz take is converted to the session's rate,
+  in the desktop's mixdown the recorded click starts within 1 ms of beat 2 together with a MIDI
+  note there, and a 20 ms nudge moves it 20 ms there too.
 - `node apps/pocket/tests/browser.mjs [dist/pocket/public] [--shots DIR]` (after
   `cargo xtask pocket`; needs Node 22 and Chrome or Chromium, no packages): opens the site in
   headless Chrome emulating a phone with touch, taps start, plays a three-finger chord and a slide
@@ -292,7 +396,17 @@ cross-origin isolation headers are needed (nothing uses shared memory).
   selects, mutes, solos, turns down, duplicates and deletes layers, gives one its own synth,
   records into the selected layer, checks stepping Cicada's presets and selecting layers cause no
   dropouts, plays the layers together, exports a track per layer, and measures the load of 4 and
-  8 layers of each synth; checks
+  8 layers of each synth; adds an audio layer and checks its pane fits at 360, 390 and 412 px,
+  opens Chrome's fake microphone (its level reaches the meter), checks calibration says when it
+  cannot hear the clicks, then, through a loopback (the output fed back as the input 80 and
+  150 ms later), that calibration measures the round trip, that a recording keeps whole passes
+  (the last plays, earlier ones are alternates), that what was recorded lines up with the notes
+  it heard whatever the round trip, that stopping in the count-in keeps the take, that muting
+  the others while recording keeps them out, and that an alternate can be picked; makes the
+  browser refuse the microphone, find none, find it busy, pretend the page is insecure and fail
+  a save for lack of space (each says so and keeps the take); reloads (the takes come back from
+  storage), sends a bundle (its session, audio track and WAV are checked), plays four audio
+  layers with two synth layers (load), and deletes layers (their audio is freed); checks
   the landscape layout at 800×330, 844×390 and 915×412, the manifest
   and its icons, and full screen,
   and checks that sound reached the output, the keys let go, and nothing was logged as an error.

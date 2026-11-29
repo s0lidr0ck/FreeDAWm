@@ -61,7 +61,9 @@ const candidates = process.env.CHROME ? [process.env.CHROME] : ['google-chrome',
 let chrome = null;
 let wsUrl = null;
 for (const bin of candidates) {
-  const flags = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--mute-audio', 'about:blank'];
+  const flags = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--mute-audio',
+    // A fake microphone (Chrome's test beep), allowed without a prompt: the recording path runs.
+    '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', 'about:blank'];
   // Only our own local page is opened: Chrome's sandbox is off so it starts as root and on CI runners alike.
   flags.unshift('--no-sandbox');
   const p = spawn(bin, flags, { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -284,7 +286,8 @@ try {
   });
   await phone(390, 844);
   await page('Page.navigate', { url });
-  await until('the page loads the synth', () => evaluate("document.getElementById('start').classList.contains('ready')"));
+  // (`?.`: right after navigating, the old blank page may still be the one answering.)
+  await until('the page loads the synth', () => evaluate("!!document.getElementById('start')?.classList.contains('ready')"));
   let d = await debug();
   check(d.state === 'none', 'no sound before a tap');
   if (shots) {
@@ -869,9 +872,12 @@ try {
   };
   check((await evaluate("document.querySelectorAll('#layerstrip .lchip').length")) === 2, 'the keys view shows the layer strip: one layer and +');
   await tapSel('#layerstrip .lchip', 1);
+  await sleep(200);
+  check((await evaluate("[...document.querySelectorAll('#layerstrip .lchip')].map((b) => b.textContent).join(',')")).includes('+ Synth,+ Audio'), '+ offers a synth or an audio layer');
+  await tapSel('#layerstrip .lchip', 1);
   await sleep(500);
   d = await debug();
-  check(d.layerList.length === 2 && d.current === 1, `+ adds a layer and selects it (${d.layerList.length} layers, current ${d.current})`);
+  check(d.layerList.length === 2 && d.current === 1, `+ Synth adds a layer and selects it (${d.layerList.length} layers, current ${d.current})`);
   check((await evaluate("document.getElementById('synth').textContent")).includes('2/2'), 'the header chip says which layer');
   // Its own synth: Cicada, through the Layers sheet.
   await tapEl('synth');
@@ -976,6 +982,308 @@ try {
     if (shots) copyFileSync(join(dl2, f2), join(shots, 'export-example', 'two-layers.fdawm'));
   } else check(false, 'the two-layer export was handed over');
   rmSync(dl2, { recursive: true, force: true });
+
+  // --- audio layers: recording from the microphone ---
+  {
+    await phone(412, 800);
+    await sleep(300);
+    if ((await debug()).view !== 'keys') await tapEl('view');
+    const ashot = async (name) => {
+      if (!shots) return;
+      const { data } = await page('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shots, name), Buffer.from(data, 'base64'));
+    };
+    const before = (await debug()).layerList.length;
+    await tapSel('#layerstrip .lchip', before); // "+"
+    await sleep(200);
+    await tapSel('#layerstrip .lchip', before + 1); // "+ Audio"
+    await sleep(500);
+    d = await debug();
+    const al = d.current;
+    check(d.layerList.length === before + 1 && d.audio && d.audio.name === 'Audio 1', `+ Audio adds an audio layer and selects it (${JSON.stringify(d.audio)})`);
+    check(await evaluate("document.body.classList.contains('audio') && document.getElementById('audiopane').offsetHeight > 200 && document.getElementById('kbwrap').offsetHeight === 0"), 'its pane takes the place of the keys');
+    check((await evaluate("document.getElementById('edit').disabled && document.getElementById('prev').disabled")), 'presets and Edit are off for it');
+    for (const [w, h] of [[360, 780], [390, 844], [412, 800]]) {
+      await phone(w, h);
+      await sleep(300);
+      const rows = await evaluate(`[...document.querySelectorAll('#audiopane .bar, #top, #transport, #layerstrip')].map((el) => { const kids = [...el.children].filter((k) => k.offsetParent !== null);
+        const mids = kids.map((k) => { const b = k.getBoundingClientRect(); return b.top + b.height / 2; });
+        return Math.max(...mids) - Math.min(...mids) < 3 && el.scrollWidth <= el.clientWidth + 1; })`);
+      check(rows.every(Boolean), `${w}px: no row of the audio pane wraps (${rows})`);
+      const waveH = await evaluate("document.getElementById('wavebox').offsetHeight");
+      check(waveH >= 90, `${w}px: the waveform has room (${waveH} px)`);
+    }
+    await ashot('audio-empty-360x780.png');
+    await phone(412, 800);
+    await sleep(300);
+
+    // The microphone refused: a clear message, nothing recorded.
+    let deniedWorked = false;
+    try {
+      await send('Browser.setPermission', { permission: { name: 'microphone' }, setting: 'denied', origin: url.replace(/\/$/, '') });
+      deniedWorked = true;
+    } catch (e) {
+      report.micDenied = 'could not set the permission: ' + e.message;
+    }
+    if (deniedWorked) {
+      await sleep(800);
+      if ((await debug()).mic.on) await tapEl('micbtn'); // it opened by itself (already allowed): off first
+      await sleep(300);
+      await tapEl('micbtn');
+      await sleep(800);
+      d = await debug();
+      report.micDenied = d.amsg;
+      if (d.mic.on) {
+        report.micDenied = 'the fake-UI flag let the microphone open anyway: the refusal message was not exercised';
+        await tapEl('micbtn');
+        await sleep(200);
+      } else check(/refused/.test(d.amsg), `a refused microphone says how to allow it (${d.amsg})`);
+      await send('Browser.setPermission', { permission: { name: 'microphone' }, setting: 'granted', origin: url.replace(/\/$/, '') });
+    }
+    // The fake microphone: its level shows.
+    await sleep(500);
+    if (!(await debug()).mic.on) await tapEl('micbtn');
+    await sleep(1500);
+    d = await debug();
+    check(d.mic.on, `the microphone opens (${d.amsg || 'no message'}; settings ${JSON.stringify(d.mic.settings)})`);
+    const mm = await evaluate('window.pocket.meterMax()');
+    check(mm > 0.001, `its level reaches the meter (${mm.toFixed(3)})`);
+    report.micSettings = d.mic.settings;
+    // Calibrating with the fake microphone (a beep, not our clicks): it says it could not hear them.
+    await tapEl('calib');
+    await until('the calibration ends', async () => !(await evaluate("document.getElementById('calib').disabled")), 12000);
+    d = await debug();
+    check(d.cal.ms === null && d.cal.error, `calibration says when it cannot hear the clicks (${d.cal.error})`);
+    // Through the check's loopback (the output fed back in, 80 ms later), it measures 80 ms.
+    await evaluate('window.pocket.testLoopback(80)');
+    await sleep(300);
+    await tapEl('calib');
+    await until('the calibration ends', async () => !(await evaluate("document.getElementById('calib').disabled")), 12000);
+    d = await debug();
+    check(d.cal.ms !== null && Math.abs(d.cal.ms - 80) < 1.5, `calibration finds the round trip (${d.cal.ms && d.cal.ms.toFixed(2)} ms for 80 ms)`);
+    report.calLoopback80 = d.cal.ms;
+    check(d.latency && d.latency.how === 'calibrated', 'and recording uses it');
+
+    // Record through the loopback: the other layers come back through the "microphone" and must
+    // line up with their notes. Stop in the middle of the third pass: two whole passes are kept.
+    const recordPasses = async (passes, shot) => {
+      d = await debug();
+      const loopMs = (d.rollView.bars * 4 * 60000) / d.rollView.bpm;
+      await tapEl('rec');
+      const wait = loopMs * 0.25 + (4 * 60000) / d.rollView.bpm + loopMs * passes + 400;
+      if (shot) {
+        await sleep(wait - loopMs * 0.5);
+        await ashot(shot);
+        await sleep(loopMs * 0.5);
+      } else await sleep(wait);
+      await tapEl('play'); // Stop
+      await until('the take is kept', async () => !(await debug()).rec.on && !/Recording/.test((await debug()).amsg), 8000);
+      await sleep(500);
+    };
+    if ((await debug()).playing) await tapEl('play');
+    check(!(await evaluate("document.getElementById('awarn').hidden")), 'recording with other layers heard warns to use headphones');
+    await recordPasses(2, 'audio-recording-412x800.png');
+    d = await debug();
+    check(d.audio.take && d.audio.alternates.length === 1, `the last whole pass plays, the one before is an alternate (${d.amsg}; ${d.audio.alternates.length} alternates)`);
+    let ti = await evaluate('window.pocket.takeInfo()');
+    const first = await evaluate('window.pocket.firstNoteSample()');
+    const expectN = Math.round(((d.rollView.bars * 4 * 60) / d.rollView.bpm) * d.sampleRate);
+    check(ti && Math.abs(ti.frames - expectN) <= 1, `a take is one loop long (${ti && ti.frames} of ${expectN})`);
+    const offMs = ((ti.onset - first) / d.sampleRate) * 1000;
+    report.loopbackAlignMs80 = offMs;
+    check(ti.onset >= 0 && Math.abs(offMs) < 6, `what was recorded lines up with the notes it heard (${offMs.toFixed(2)} ms off)`);
+    await ashot('audio-take-412x800.png');
+    // A different round trip, calibrated again: the take still lines up (the delay is taken off).
+    await evaluate('window.pocket.testLoopback(150)');
+    await tapEl('calib');
+    await until('the calibration ends', async () => !(await evaluate("document.getElementById('calib').disabled")), 12000);
+    d = await debug();
+    check(d.cal.ms !== null && Math.abs(d.cal.ms - 150) < 1.5, `calibration follows a longer round trip (${d.cal.ms && d.cal.ms.toFixed(2)} ms)`);
+    await recordPasses(1);
+    ti = await evaluate('window.pocket.takeInfo()');
+    const off2 = ((ti.onset - first) / d.sampleRate) * 1000;
+    report.loopbackAlignMs150 = off2;
+    check(Math.abs(off2) < 6 && Math.abs(off2 - offMs) < 1.5, `and the new take lines up the same (${off2.toFixed(2)} ms off)`);
+    d = await debug();
+    check(d.audio.alternates.length === 2, `the take before is kept as an alternate (${d.audio.alternates.length})`);
+    // Stopped in the count-in: nothing kept, the take stays.
+    const keptId = d.audio.take.id;
+    await tapEl('rec');
+    await sleep(600);
+    await tapEl('play');
+    await until('the recording ends', async () => !(await debug()).rec.on, 5000);
+    await sleep(400);
+    d = await debug();
+    check(d.audio.take.id === keptId && /still there/.test(d.amsg), `a recording with no whole pass keeps the take (${d.amsg})`);
+    // Failures, made to happen inside the page (the fake microphone always opens): the browser
+    // refusing the microphone, finding none, an insecure page, and storage full while a take is
+    // being kept. Each says so, and the take there was stays.
+    {
+      await evaluate("window.__gum = navigator.mediaDevices.getUserMedia; window.pocket.testLoopback(0)");
+      if ((await debug()).mic.on) await tapEl('micbtn'); // the microphone off first
+      for (const [name, want] of [['NotAllowedError', /refused.*Permissions/], ['NotFoundError', /No microphone/], ['NotReadableError', /busy/]]) {
+        await evaluate(`navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('no', '${name}'))`);
+        await tapEl('micbtn');
+        await sleep(300);
+        const dd = await debug();
+        check(!dd.mic.on && want.test(dd.amsg), `${name}: "${dd.amsg}"`);
+      }
+      await tapEl('rec');
+      await sleep(400);
+      d = await debug();
+      check(!d.rec.on && !d.playing && d.audio.take.id === keptId, 'Record without a microphone does not start, and the take stays');
+      await evaluate("navigator.mediaDevices.getUserMedia = window.__gum");
+      const insecure = await evaluate("(() => { try { Object.defineProperty(window, 'isSecureContext', { configurable: true, get: () => false }); return window.isSecureContext === false; } catch (_) { return false; } })()");
+      if (insecure) {
+        await tapEl('micbtn');
+        await sleep(300);
+        const dd = await debug();
+        check(!dd.mic.on && /secure page.*https/.test(dd.amsg), `an insecure page: "${dd.amsg}"`);
+        await evaluate("delete window.isSecureContext");
+      } else report.insecure = 'could not pretend the page was insecure';
+      await evaluate('window.pocket.testLoopback(150)');
+      await evaluate("window.__write = FileSystemWritableFileStream.prototype.write; FileSystemWritableFileStream.prototype.write = function () { return Promise.reject(new DOMException('full', 'QuotaExceededError')); }");
+      await recordPasses(1);
+      d = await debug();
+      check(d.audio.take.id === keptId && /storage for Pocket is full/.test(d.amsg) && /earlier take is still there/.test(d.amsg), `storage full: nothing lost (${d.amsg})`);
+      await evaluate("FileSystemWritableFileStream.prototype.write = window.__write");
+      const st2 = await evaluate('window.pocket.storedTakes()');
+      check(st2.length === 3, `and no half-written file is left (${st2.length} stored)`);
+    }
+    // Mute other layers while recording: the loopback then hears nothing.
+    await tapEl('muteothers');
+    check(await evaluate("document.getElementById('awarn').hidden"), 'the warning goes when the others are muted for recording');
+    await recordPasses(1);
+    ti = await evaluate('window.pocket.takeInfo()');
+    check(ti && ti.peak < 0.01, `with the others muted, they are not recorded (peak ${ti && ti.peak.toFixed(4)})`);
+    d = await debug();
+    check(d.layerList.every((l) => !l.mute), 'and they are heard again afterwards (the mutes were for the recording only)');
+    await tapEl('muteothers');
+    // Pick the earlier take back.
+    await evaluate("(() => { const s = document.getElementById('takesel'); s.value = '1'; s.dispatchEvent(new Event('change')); })()");
+    await sleep(400);
+    ti = await evaluate('window.pocket.takeInfo()');
+    check(ti && ti.peak > 0.05, `an alternate can be picked to play (peak ${ti && ti.peak.toFixed(3)})`);
+    d = await debug();
+    check(d.took[al] === ti.frames, `the audio thread has the picked take (${d.took[al]} samples)`);
+    // Nudge and gain.
+    for (let k = 0; k < 5; k++) await tapEl('nudgeup');
+    await evaluate("(() => { const g = document.getElementById('again'); g.value = '-3'; g.dispatchEvent(new Event('input')); })()");
+    d = await debug();
+    check(d.audio.nudge_ms === 10 && d.audio.gain_db === -3, `nudge and gain are kept with the layer (${d.audio.nudge_ms} ms, ${d.audio.gain_db} dB)`);
+    // Played back with the others: heard.
+    await evaluate('window.pocket.testLoopback(0)');
+    await evaluate('window.pocket.resetHeard()');
+    await tapEl('play');
+    await sleep(2500);
+    await ashot('audio-playing-412x800.png');
+    await tapEl('play');
+    check((await debug()).heard > 0.02, 'the take plays with the pattern');
+
+    // Kept across a reload (the takes are on the phone, not in the page).
+    const stored = await evaluate('window.pocket.storedTakes()');
+    d = await debug();
+    const ids = [d.audio.take.id, ...d.audio.alternates.map((t) => t.id)];
+    check(ids.every((id) => stored.includes(id)), `every take is stored (${d.store}: ${stored.length} files)`);
+    await page('Page.reload', {});
+    await sleep(800);
+    await until('the page reloads', async () => !!(await evaluate("!!(window.pocket && document.getElementById('start').classList.contains('ready'))")));
+    await tap(206, 400);
+    await until('the sound starts again', async () => (await debug()).state === 'running');
+    await sleep(1200);
+    d = await debug();
+    check(d.audio && d.audio.take && d.audio.take.id === ids[0] && d.took[al] > 0, `after a reload the audio layer and its take are back, in the audio thread too (${d.took[al]})`);
+    report.storage = d.storage;
+
+    // Send to FreeDAWm: a bundle with the recording.
+    const dl3 = mkdtempSync(join(tmpdir(), 'pocket-dl3-'));
+    await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dl3 });
+    await tapEl('menu');
+    await sleep(300);
+    await ashot('audio-menu-412x800.png');
+    await tapEl('sendfd');
+    let f3 = null;
+    for (let k = 0; k < 80 && !f3; k++) {
+      f3 = readdirSync(dl3).find((n) => n.endsWith('.fdawmz'));
+      await sleep(100);
+    }
+    d = await debug();
+    await tapEl('mclose');
+    report.shareInfo = d.shareInfo;
+    check(/Saved to Downloads: .*\.fdawmz/.test(d.toast), `a "saved to Downloads" note names the file (${d.toast})`);
+    if (f3) {
+      await sleep(300);
+      const z = readFileSync(join(dl3, f3));
+      // The zip's entries (stored, as the desktop writes them).
+      const entries = {};
+      for (let at = 0; at + 30 < z.length && z.readUInt32LE(at) === 0x04034b50; ) {
+        const size = z.readUInt32LE(at + 18);
+        const nl = z.readUInt16LE(at + 26);
+        const xl = z.readUInt16LE(at + 28);
+        const name = z.subarray(at + 30, at + 30 + nl).toString('utf8');
+        entries[name] = z.subarray(at + 30 + nl + xl, at + 30 + nl + xl + size);
+        at += 30 + nl + xl + size;
+      }
+      const names = Object.keys(entries);
+      const sessName = names.find((n) => n.endsWith('.fdawm'));
+      const wavs = names.filter((n) => n.startsWith('Audio Files/') && n.endsWith('.wav'));
+      check(sessName && wavs.length === 1, `the bundle holds the session and the recording (${names})`);
+      if (sessName) {
+        const sess = JSON.parse(entries[sessName].toString('utf8'));
+        const at = sess.tracks.find((t) => t.kind === 'Audio' || t.kind === 'audio');
+        check(!!at && sess.sources.length === 1 && sess.sources[0].path === wavs[0], `with an audio track and its file (${at && at.name}, ${JSON.stringify(sess.sources.map((x) => x.path))})`);
+      }
+      if (shots) copyFileSync(join(dl3, f3), join(shots, 'export-example', 'audio-idea.fdawmz'));
+      report.bundleBytes = z.length;
+    } else check(false, 'the bundle was handed over');
+    rmSync(dl3, { recursive: true, force: true });
+
+    // Load: the audio layer copied to four, with the synth layers, playing.
+    d = await debug();
+    while ((await debug()).layerList.length < 6) {
+      await tapEl('synth');
+      await sleep(200);
+      await tapSel('#layerlist .ldup', (await debug()).current);
+      await sleep(400);
+      await tapEl('lclose');
+      await sleep(200);
+    }
+    await tapEl('play');
+    await sleep(1200);
+    await evaluate("document.getElementById('reset').click()");
+    await sleep(2600);
+    d = await debug();
+    const stA = d.stats || {};
+    const nAudio = d.layerList.filter((_, i) => d.audioLayers[i]).length;
+    report.audioLoad = `${nAudio} audio + ${d.layerList.length - nAudio} synth layers: avg ${Math.round((stA.avg || 0) * 100)}% peak ${Math.round((stA.peak || 0) * 100)}% late ${stA.late}`;
+    check(nAudio >= 4, `four audio layers play together (${report.audioLoad})`);
+    await tapEl('play');
+
+    // Deleting layers frees their audio once nothing holds it (copies share their takes).
+    const held = (await debug()).audio.take.id;
+    const audioIdx = () => debug().then((dd) => dd.audioLayers.map((a, i) => (a ? i : -1)).filter((i) => i >= 0));
+    let list = await audioIdx();
+    while (list.length > 1) {
+      await tapEl('synth');
+      await sleep(200);
+      await tapSel('#layerlist .ldel', list[list.length - 1]);
+      await tapSel('#layerlist .ldel', list[list.length - 1]);
+      await sleep(500);
+      await tapEl('lclose');
+      list = await audioIdx();
+    }
+    check((await evaluate('window.pocket.storedTakes()')).includes(held), 'deleting copies keeps the audio the last one still plays');
+    await tapEl('synth');
+    await sleep(200);
+    await tapSel('#layerlist .ldel', list[0]);
+    await tapSel('#layerlist .ldel', list[0]);
+    await sleep(800);
+    await tapEl('lclose');
+    await sleep(600);
+    const left = await evaluate('window.pocket.storedTakes()');
+    check(!ids.some((id) => left.includes(id)), `deleting the audio layer frees its takes (${left.length} files left)`);
+    if ((await debug()).view !== 'keys') await tapEl('view');
+  }
 
   // The load of 4 and 8 layers of each synth, an 8-note chord held on every layer (this
   // computer, not a phone).
