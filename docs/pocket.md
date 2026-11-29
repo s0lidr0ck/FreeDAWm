@@ -13,45 +13,48 @@ What it has:
 - the synth running in the browser's real-time audio thread (an AudioWorklet), the same synth
   code and factory presets as the desktop, followed by a safety limiter (ceiling −1 dBFS, no
   added delay) so big chords cannot go past full scale;
-- a synth switcher (Burley, Cicada, Steeple; each keeps its own last preset) and preset ‹ ›
-  buttons with the preset's name; tapping the name opens the **preset browser**, and **Edit**
-  opens the **quick-edit** sliders (both below);
-- a multi-touch keyboard filling the lower part of the screen, the **honeycomb** by default (below),
-  or the earlier piano strip with **Keys: Honeycomb | Piano** (the choice is remembered): chords,
-  sliding a finger from key to key, Oct − / Oct + buttons;
-- a **full screen** button (top right in portrait, at the top of the control column in
-  landscape), where the browser offers full screen: it hides the browser's bar;
+- **one header row**: the synth as a chip (tap it to choose Burley, Cicada or Steeple; each keeps
+  its own last preset), ‹ the preset's name › (tap the name to open the **preset browser**),
+  **Edit** (the **quick-edit** sliders) and **⋯**, the menu;
+- **one transport row** (play, record, tempo, length, click, Roll/Keys: see the pattern below);
+- a multi-touch keyboard filling the rest of the screen, the **honeycomb** by default (below), or
+  the earlier piano strip; small **− / +** octave buttons sit in its top corners, with its range
+  under the −;
+- the **⋯ menu** (a sheet) holds what is rarely needed: the title and version, **Keys: Honeycomb |
+  Piano** (remembered), **Full screen** (where the browser offers it: it hides the browser's bar),
+  and the readout (below) with **Reset counts**;
 - "Add to Home screen" support: a web-app manifest (name, dark theme colour, standalone display,
   an icon drawn for the app), so the home-screen icon opens Pocket without the browser's bar
   (it still needs the network: no offline copy yet);
-- the readout (below), which folds to one line after the first note so the keys get the room
-  (tap the line to open or close it; once you have, it stays as you left it); a **Reset counts**
-  button inside it; the screen kept awake while it is open (Screen Wake Lock, where the browser has
-  it); the version and commit under the title.
+- the screen kept awake while it is open (Screen Wake Lock, where the browser has it).
+
+Note names are the desktop's everywhere (keys, roll, range): middle C (60) is **C3**. One function
+makes them (`note_name` in `apps/pocket/src/keys.rs`, using the desktop's own), so they can be
+switched to "middle C = C4" in one place if wanted.
 
 ### The honeycomb keyboard
 
 Hexagonal keys in **banks**. A bank is two interlocking lines of hexagons: the naturals C D E F G
 A B C … on the lower line, light; the sharps above, dark, each nestled between its two naturals.
 There is no hexagon where a piano has no black key (between E and F, and B and C), so the piano's
-pattern is still there. The Cs are labelled with their octave (middle C = C4); held keys light up
+pattern is still there. The Cs are labelled with their octave (middle C = C3); held keys light up
 blue. Every other bank is tinted a little cooler and the banks have a little space between them,
 so a tall stack reads as separate rows.
 
 - **Portrait:** each bank is one octave and its top C across the width, which sets the size of
-  the hexagons; the banks stack up the screen, one octave apart, as many as fit (up to four): on
-  a 390–412 px wide phone four banks, C2 to C6, hexagons about 46–50 px (7–8 mm) wide. When there
+  the hexagons; the banks stack up the screen, one octave apart, as many as fit (up to five): on
+  a 390–412 px wide phone five banks, C1 to C6, hexagons about 46–50 px (7–8 mm) wide. When there
   is height to spare the hexagons are stretched upwards a little (up to 1.4×) and the keyboard
   sits at the bottom, near the thumbs.
-- **Landscape:** every control moves into a narrow column at the left and the keys get the
-  height below the transport bar: two banks, the hexagons as large as the height allows (but at least an octave across),
+- **Landscape:** the header and the transport share one row at the top and the keys get the
+  rest: two banks, the hexagons as large as the height allows (but at least an octave across),
   and as many naturals across as fit the width, starting on C (not necessarily whole octaves);
   the upper bank is the same span one octave higher. On phones with the browser's bar showing
-  (800×330, 844×390, 915×412) that is one octave and its C per bank, C3 to C5, with hexagons
-  73–87 px (11–14 mm) wide, about half as big again as in portrait; full screen gives a little
-  more.
+  (800×330, 844×390, 915×412) the hexagons are about 70–90 px (11–14 mm) wide, about half as big
+  again as in portrait, and a bank runs past its octave as far as the width allows; full screen
+  gives a little more.
 
-Oct − / Oct + move every bank by an octave. A touch plays the hexagon whose centre is nearest,
+− / + move every bank by an octave. A touch plays the hexagon whose centre is nearest,
 so every point of the keyboard plays a key (the gaps where a sharp is missing, or between banks,
 go to the nearest neighbour). Each finger plays one key; a finger sliding across the keys plays
 each hexagon it enters (glissando); two fingers on the same note (the C at a junction is on both
@@ -84,10 +87,13 @@ pattern: it is the notes, not the sound).
   hide the piano roll.
 
 **The piano roll** (Roll): time runs left to right with bar numbers, beats and the grid; pitch
-runs up, the rows shaded like piano keys, and the pitch strip at the left (C rows labelled) sounds
-a pitch while you hold it. In portrait the roll takes the top of the screen and a strip of the
-keys stays below it (the readout is hidden there to make room); in landscape it takes the keys'
-place.
+runs up, the rows of black and white keys clearly shaded apart, and the pitch strip at the left
+(every C labelled with its octave, the other white keys with their letter when the rows are tall
+enough) sounds a pitch while you hold it. It opens (and **Fit** returns to) about an octave and a
+half of rows, at least 16 px each, centred on the notes, or on the keys' range when the pattern is
+empty; pinch to show more or fewer. In portrait the roll takes the screen under the three control
+rows (header, transport, roll tools) and two banks of keys stay below it; in landscape it takes
+the keys' place.
 
 | Gesture | What it does |
 |---|---|
@@ -100,19 +106,19 @@ place.
 | pinch | zooms: spread sideways for time, up-and-down for the pitch rows |
 | pitch strip | hold to hear a pitch; slide to play up and down |
 
-The edit bar: the **grid** (1/4, 1/8, 1/16, 1/32 and the triplets 1/4T, 1/8T, 1/16T), **Snap**
-(on by default; off places notes where the finger is), **Q-rec**, **↶ ↷** undo and redo (every
-add, move, length change, delete, velocity change, recorded note and clear is one step), **Fit**
+The roll's tool row: the **grid** (1/4, 1/8, 1/16, 1/32 and the triplets 1/4T, 1/8T, 1/16T), **Snap**
+(on by default; off places notes where the finger is), **↶ ↷** undo and redo (every
+add, move, length change, delete, velocity change, recorded note and clear is one step), **Del**
+(deletes the selected note) and **⋯**, holding **Quantize recording** (Q-rec), **Tap tempo**, **Fit**
 (the whole pattern across the width and its notes' pitches down the height; it also turns the
-playhead-following back on), **Del** (deletes the selected note) and **Clear** (asks: tap it
-again within three seconds). While playing the roll scrolls to follow the playhead, unless you
+playhead-following back on) and **Clear pattern** (asks: tap it again within three seconds). While playing the roll scrolls to follow the playhead, unless you
 have scrolled or zoomed it yourself.
 
 The pattern, its tempo, length and grid are kept in the browser on this phone and come back after
 a reload. The notes are the desktop's own MIDI notes (`soundcraft_midi::Note`: start and length in
 ticks at 960 per beat, pitch, velocity), stored in the same JSON form as a desktop MIDI clip's
 notes, so a pattern can go into a desktop session without conversion (exporting it is not built
-yet). Pitch names here call middle C (60) C4; the desktop's own note names call it C3.
+yet).
 
 ### The preset browser
 
@@ -207,7 +213,7 @@ cross-origin isolation headers are needed (nothing uses shared memory).
   `cargo xtask pocket`; needs Node 22 and Chrome or Chromium, no packages): opens the site in
   headless Chrome emulating a phone with touch, taps start, plays a three-finger chord and a slide
   on each synth on the honeycomb in portrait and landscape (and once on the piano keys), presses
-  one note on two banks, touches a gap, steps presets and octaves, folds and opens the readout,
+  one note on two banks, touches a gap, steps presets and octaves, checks middle C is named C3,
   browses (groups, a row loaded and auditioned with the browser open, arrows within a group,
   a favourite, a search), keeps each synth's last preset, drags, double-taps and hears the
   quick-edit sliders; on the piano roll adds, moves, lengthens, deletes (double tap and Del), undoes
@@ -282,7 +288,9 @@ quick repeated notes.
   Cicada or between Cicada presets causes a burst of dropouts (about 26 counted in headless Chrome
   here, none for the other two). Not fixed in this step: the cure is to build Cicada once and reuse
   it, or build it off the audio thread.
-- In landscape the control column scrolls when the readout is opened (the keys keep their size).
+- In full screen Pocket keeps only a small top margin: Android reports its status-bar strip as a
+  safe area even when nothing is drawn there. A phone whose camera hole sits in the top edge
+  could cover the top of the header row a little there (untested on a real phone).
 - The pattern plays through the same synth as the keys: a pattern note and a held key on the
   same pitch share one voice (the note sounds until both have let go).
 - Keys recorded while recording are placed to within one audio block (about 3 ms), plus whatever

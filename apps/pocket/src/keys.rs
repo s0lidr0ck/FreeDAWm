@@ -178,11 +178,11 @@ impl Layout {
     }
 }
 
-/// A note's name with its octave, middle C = "C4".
+/// A note's name with its octave, as everywhere in Pocket (the keys, the roll, the range): the
+/// desktop's own names, middle C (60) = "C3" ([`soundcraft_midi::note_name`]). The one place to
+/// change if Pocket should ever name middle C "C4" instead.
 pub fn note_name(note: u8) -> String {
-    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-    let name = NAMES.get(usize::from(note % 12)).copied().unwrap_or("?");
-    format!("{name}{}", i32::from(note / 12) - 1)
+    soundcraft_midi::note_name(note.min(127))
 }
 
 /// Fingers on the keyboard: how many hold each note, so a second finger on a sounding note does
@@ -321,10 +321,11 @@ mod tests {
 
     #[test]
     fn note_names() {
-        assert_eq!(note_name(60), "C4");
-        assert_eq!(note_name(61), "C#4");
-        assert_eq!(note_name(0), "C-1");
-        assert_eq!(note_name(127), "G9");
+        assert_eq!(note_name(60), "C3", "as the desktop names middle C");
+        assert_eq!(note_name(61), "C#3");
+        assert_eq!(note_name(0), "C-2");
+        assert_eq!(note_name(127), "G8");
+        assert_eq!(note_name(60), soundcraft_midi::note_name(60));
     }
 
     #[test]

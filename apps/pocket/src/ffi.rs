@@ -268,7 +268,7 @@ pub extern "C" fn note_at(x: f32, y: f32) -> i32 {
     LAYOUT.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().and_then(|l| l.note_at(x, y))).map_or(-1, i32::from))
 }
 
-/// The last layout's range as text, e.g. "C3–C5".
+/// The last layout's range as text, e.g. "C2–C4".
 #[unsafe(no_mangle)]
 pub extern "C" fn range_name() -> u32 {
     let range = LAYOUT.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().map(Layout::range)));
@@ -648,8 +648,8 @@ pub extern "C" fn roll_resize(width: f32, height: f32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn roll_fit() {
-    with_roll(Roll::fit);
+pub extern "C" fn roll_fit(centre: i32) {
+    with_roll(|r| r.fit(u8::try_from(centre).ok().filter(|c| *c <= 127)));
 }
 
 #[unsafe(no_mangle)]
@@ -821,4 +821,10 @@ pub extern "C" fn preview_off(n: u32) {
     if let Some(n) = note(n) {
         with_engine((), |e| e.preview_off(n));
     }
+}
+
+/// Note `n`'s name as Pocket shows it everywhere ([`keys::note_name`]), as text.
+#[unsafe(no_mangle)]
+pub extern "C" fn note_label(n: u32) -> u32 {
+    set_text(&note(n).map(keys::note_name).unwrap_or_default())
 }

@@ -10,7 +10,8 @@
 //!
 //! - **Portrait** (the area is taller than wide): each bank is one octave and its top C (8
 //!   naturals) across the width, which sets the hexagons' size; two banks, and more (up to
-//!   [`MAX_BANKS`]) while the height has room for them at that size.
+//!   [`MAX_BANKS`]) while the height has room for them at that size (five on a phone with the
+//!   controls folded away).
 //! - **Landscape** (wider than tall): two banks, the hexagons as large as the height allows (but
 //!   at least an octave across), and as many naturals across as fit the width, not necessarily
 //!   whole octaves: a bank starts on a C and runs as far as fits; the upper bank is the same span
@@ -30,7 +31,7 @@ use crate::keys::{Key, Layout, white_note};
 pub const MAX_STRETCH: f32 = 1.4;
 
 /// Banks at most.
-pub const MAX_BANKS: usize = 4;
+pub const MAX_BANKS: usize = 5;
 
 /// Naturals across a landscape bank at most.
 pub const MAX_NATURALS: usize = 36;
@@ -200,13 +201,13 @@ mod tests {
     fn portrait_has_one_octave_banks_stacked_up_the_screen() {
         let l = layout(PORTRAIT.0, PORTRAIT.1, 0);
         assert_eq!(l.whites, 8);
-        assert_eq!(plan(PORTRAIT.0, PORTRAIT.1).banks, 4);
-        assert_eq!(l.keys().len(), 4 * 13, "4 x (8 naturals + 5 sharps)");
-        assert_eq!(l.range(), (36, 84), "C2 to C6, middle C where the middle banks meet");
-        let mut want: Vec<u8> = (0..4u8).flat_map(|b| 36 + 12 * b..=48 + 12 * b).collect();
+        assert_eq!(plan(PORTRAIT.0, PORTRAIT.1).banks, 5);
+        assert_eq!(l.keys().len(), 5 * 13, "5 x (8 naturals + 5 sharps)");
+        assert_eq!(l.range(), (36, 96), "C1 to C6 (desktop names)");
+        let mut want: Vec<u8> = (0..5u8).flat_map(|b| 36 + 12 * b..=48 + 12 * b).collect();
         want.sort_unstable();
         assert_eq!(sorted(&l), want, "every note once per bank, the Cs at the junctions on both");
-        assert_eq!(l.keys().iter().filter(|k| k.black).count(), 20);
+        assert_eq!(l.keys().iter().filter(|k| k.black).count(), 25);
         assert!(l.keys().iter().all(|k| k.hex));
         // Banks go up the screen, sharps above their naturals.
         let k = |n: u8| l.keys().iter().find(|k| k.note == n).copied().unwrap();
@@ -317,7 +318,7 @@ mod tests {
     fn a_flat_wide_area_runs_past_the_octave_and_the_upper_bank_is_an_octave_up() {
         let l = layout(LANDSCAPE.0, LANDSCAPE.1, 0);
         assert_eq!(l.whites, 17, "as many naturals as fit, not whole octaves");
-        assert_eq!(l.range(), (48, 88), "lower C3 to E5, upper C4 to E6");
+        assert_eq!(l.range(), (48, 88), "lower C2 to E4, upper C3 to E5");
         assert_eq!(l.keys().len(), 2 * (17 + 12));
         // Every key of the lower bank has its octave straight above it.
         for k in l.keys().iter().filter(|k| k.bank == 0) {
@@ -329,9 +330,9 @@ mod tests {
     #[test]
     fn a_tall_portrait_area_gets_more_banks_not_bigger_gaps() {
         let l = layout(372.0, 640.0, 0);
-        assert_eq!(banks_for(372.0, 640.0), 4);
-        assert_eq!(l.keys().len(), 4 * 13);
-        assert_eq!(l.range(), (36, 84), "C2 to C6");
+        assert_eq!(banks_for(372.0, 640.0), 5);
+        assert_eq!(l.keys().len(), 5 * 13);
+        assert_eq!(l.range(), (36, 96), "C1 to C6");
         assert_eq!(banks_for(372.0, 300.0), 3, "a squarer area: three");
         let w4 = layout(372.0, 900.0, 0).keys()[0].w;
         assert!((l.keys()[0].w - w4).abs() < 1e-3, "the width sets the size, not the height");
@@ -356,14 +357,15 @@ mod tests {
         assert_eq!(base_for(2, 8, 1), (60, 1));
         assert_eq!(base_for(2, 8, -9), (0, -4));
         assert_eq!(base_for(2, 8, 9), (96, 4), "96..120 fits, 108..132 would not");
-        assert_eq!(base_for(4, 8, 0), (36, 0), "four banks: C2 to C6");
+        assert_eq!(base_for(4, 8, 0), (36, 0), "four banks: C1 to C5");
         assert_eq!(base_for(4, 8, 9), (72, 3), "72..120");
         assert_eq!(base_for(2, 17, 0), (48, 0));
         assert_eq!(base_for(2, 17, 9), (84, 3), "84..124");
+        assert_eq!(base_for(5, 8, 9), (60, 2), "60..120");
         let l = layout(PORTRAIT.0, PORTRAIT.1, 1);
-        assert_eq!((l.range(), l.shift), ((48, 96), 1));
+        assert_eq!((l.range(), l.shift), ((48, 108), 1));
         let l = layout(PORTRAIT.0, PORTRAIT.1, 50);
-        assert!(l.range().1 <= 127 && l.shift == 3);
+        assert!(l.range().1 <= 127 && l.shift == 2);
     }
 
     #[test]

@@ -33,27 +33,26 @@ button {
 button:active { background: var(--button-hi); }
 button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(--accent); color: #fff; }
 #app {
-  display: flex; flex-direction: column; gap: 6px; height: 100vh; height: 100dvh;
-  padding: max(6px, env(safe-area-inset-top)) var(--gutter-r) max(6px, env(safe-area-inset-bottom)) var(--gutter);
+  display: flex; flex-direction: column; gap: 5px; height: 100vh; height: 100dvh;
+  padding: max(5px, env(safe-area-inset-top)) var(--gutter-r) max(5px, env(safe-area-inset-bottom)) var(--gutter);
 }
-#top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.brand { font-weight: 600; letter-spacing: .02em; color: var(--dim); margin-right: auto; white-space: nowrap; }
-.brand b { color: var(--text); }
-#ver { display: block; font-size: 10px; font-weight: 400; color: #6a6a6c; letter-spacing: 0; }
-#side { display: contents; }
-#fs { padding: 0; width: 44px; display: inline-flex; align-items: center; justify-content: center; }
-#fs svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; }
-#fs[hidden] { display: none; }
-#synths { display: flex; gap: 4px; }
-#synths button { padding: 0 10px; }
-#preset { display: flex; align-items: stretch; gap: 6px; }
-#preset button { font-size: 22px; width: 56px; padding: 0; }
+/* In full screen the browser's bar is gone; Android reports its status-bar strip as a safe area
+   even when nothing is drawn there, so only a small top margin is kept (the sides keep theirs). */
+body.fs #app { padding-top: 4px; }
+#heads { display: flex; flex-direction: column; gap: 5px; flex: 0 0 auto; min-width: 0; }
+#top { display: flex; align-items: stretch; gap: 4px; flex: 0 0 auto; min-width: 0; }
+#top button { min-height: 42px; min-width: 38px; padding: 0 8px; flex: 0 0 auto; }
+#synth { max-width: 96px; font-weight: 600; padding: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#prev, #next { font-size: 22px; padding: 0 !important; width: 36px; }
 #pname {
-  flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; padding: 2px 10px;
+  flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 4px; padding: 0 6px 0 8px; cursor: pointer;
   background: var(--lcd); border: 1px solid var(--border); border-radius: 4px;
 }
-#ptitle { color: var(--lcd-text); font-size: 18px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#pnum { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#pname .ptext { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; justify-content: center; }
+#pname .chev { flex: 0 0 auto; width: 14px; height: 14px; fill: none; stroke: var(--dim); stroke-width: 2.4; }
+#ptitle { color: var(--lcd-text); font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#pnum { color: var(--dim); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#menu { font-size: 20px; letter-spacing: 1px; }
 #readout { border: 1px solid var(--border); border-radius: 4px; overflow: hidden; background: var(--border); }
 #rsum {
   display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; border: 0; border-radius: 0;
@@ -71,28 +70,41 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
 .cell .s { color: var(--dim); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cell.big .v { color: var(--lcd-text); }
 .warn { color: var(--warn) !important; } .bad { color: var(--bad) !important; }
-#kbbar { display: flex; align-items: center; gap: 6px; }
-#kbbar button { padding: 0 14px; }
-#range { flex: 1; text-align: center; color: var(--dim); font-variant-numeric: tabular-nums; }
 #reset { font-size: 12px; min-height: 36px; border-radius: 0; border: 0; }
+#keymode { display: flex; }
+#keymode button { flex: 1; padding: 0 10px; border-radius: 0; font-size: 14px; }
+#keymode button:first-child { border-radius: 4px 0 0 4px; }
+#keymode button:last-child { border-radius: 0 4px 4px 0; }
+/* The keys' own octave buttons, in the corners the keyboard leaves free. */
+#kbwrap { position: relative; flex: 1 1 auto; min-height: 140px; display: flex; }
+#kbwrap #kb { flex: 1 1 auto; min-height: 0; }
+.oct {
+  position: absolute; top: 4px; z-index: 2; min-width: 40px; min-height: 36px; padding: 0 6px; font-size: 15px; font-weight: 600;
+  background: rgba(58,58,60,.92);
+}
+#octdn { left: 4px; }
+#octup { right: 4px; }
+#range { position: absolute; top: 42px; left: 6px; z-index: 2; font-size: 10px; color: var(--dim); pointer-events: none; font-variant-numeric: tabular-nums; }
 #keymode { display: flex; }
 #keymode button { padding: 0 10px; border-radius: 0; font-size: 13px; }
 #keymode button:first-child { border-radius: 4px 0 0 4px; }
 #keymode button:last-child { border-radius: 0 4px 4px 0; }
 #main { display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto; min-height: 0; min-width: 0; }
-.bar { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; overflow-x: auto; scrollbar-width: none; }
-.bar button { min-width: 40px; min-height: 40px; padding: 0 8px; font-size: 14px; flex: 0 0 auto; }
+.bar { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; flex-wrap: nowrap; min-width: 0; }
+.bar button { min-width: 38px; min-height: 40px; padding: 0 7px; font-size: 14px; flex: 0 0 auto; }
 .bar select, #bpm {
   height: 40px; font: inherit; font-size: 14px; color: var(--text); background: var(--button);
   border: 1px solid var(--border); border-radius: 4px; flex: 0 0 auto;
 }
-#bpm { width: 58px; text-align: center; background: var(--lcd); color: var(--lcd-text); font-weight: 600; }
+#bars { width: 70px; padding: 0 2px; }
+#grid { width: 66px; padding: 0 2px; }
+#bpm { width: 50px; text-align: center; background: var(--lcd); color: var(--lcd-text); font-weight: 600; }
 #play[aria-pressed="true"] { background: #2f6b3a; border-color: #5ab36a; }
 #rec { color: #e05a4a; font-size: 18px; }
 #rec[aria-pressed="true"] { background: #7a2a22; border-color: #e05a4a; color: #fff; }
 #view { margin-left: auto; min-width: 56px; }
-#editbar { flex-wrap: wrap; overflow-x: visible; }
 #editbar button { padding: 0 7px; min-width: 38px; }
+#rmore { margin-left: auto; font-size: 18px; }
 #rollpane { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; min-height: 0; }
 #rollpane[hidden] { display: none; }
 #rollbox { position: relative; flex: 1 1 auto; min-height: 120px; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
@@ -105,7 +117,7 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
 .vlabel { color: var(--dim); font-size: 12px; }
 #clear.sure { background: #7a2a22; color: #fff; }
 #kb {
-  position: relative; flex: 1 1 auto; min-height: 140px; touch-action: none; overflow: hidden;
+  position: relative; flex: 1 1 auto; min-height: 120px; touch-action: none; overflow: hidden;
   background: var(--border); border: 1px solid var(--border); border-radius: 4px;
 }
 .key { position: absolute; border-radius: 0 0 5px 5px; }
@@ -125,10 +137,6 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
 .key.hex .lab { bottom: auto; top: 50%; transform: translateY(-50%); font-size: 13px; font-weight: 600; color: #4a4a4c; }
 #kb.honey { background: #18181a; }
 .key .lab { position: absolute; bottom: 6px; left: 0; right: 0; text-align: center; color: #555; font-size: 11px; pointer-events: none; }
-#pname { cursor: pointer; }
-#pname::after { content: "\25BE  browse"; position: absolute; right: 8px; bottom: 4px; font-size: 10px; color: var(--dim); }
-#pname { position: relative; }
-#edit { padding: 0 10px; font-size: 14px; }
 /* The browser and the quick edit: a sheet over the top of the screen; the keys below stay playable. */
 #sheet {
   position: fixed; left: 0; right: 0; top: 0; height: 58%; z-index: 4; display: flex;
@@ -136,6 +144,14 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
   padding: max(6px, env(safe-area-inset-top)) var(--gutter-r) 6px var(--gutter);
 }
 #sheet[hidden], .pane[hidden] { display: none; }
+.mrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mrow .mlabel { color: var(--dim); font-size: 12px; min-width: 64px; }
+.mgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.mgrid button { min-height: 48px; }
+#synths { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+#synths button { min-height: 64px; font-size: 18px; font-weight: 600; }
+.mscroll { flex: 1; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; }
+#readout #rsum { display: none; }
 .pane { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .phead { display: flex; align-items: center; gap: 6px; }
 .ptitle { font-weight: 600; color: var(--lcd-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
@@ -183,121 +199,114 @@ button[aria-pressed="true"] { background: var(--accent-dark); border-color: var(
 #start.ready .go { color: var(--lcd-text); }
 #start .m { font-size: 13px; color: var(--dim); max-width: 32em; }
 #start .m.bad { color: var(--bad); }
-/* Landscape phone: every control in a narrow column at the left, the keys get the whole height. */
+@media (orientation: portrait) {
+  #kbwrap { flex-basis: 48%; }
+  body.rollview #kbwrap { flex: 0 0 28%; min-height: 150px; }
+}
+/* Landscape phone: the header and the transport share one row; the keys or the roll get the rest. */
 @media (orientation: landscape) and (max-height: 520px) {
-  #app { flex-direction: row; gap: 6px; }
-  #side {
-    display: flex; flex-direction: column; gap: 5px; width: 196px; flex: 0 0 196px;
-    overflow-y: auto; overscroll-behavior: contain;
-  }
-  #top { flex-wrap: wrap; gap: 5px; }
-  .brand { font-size: 13px; }
-  #synths { flex: 1 0 100%; }
-  #synths button { flex: 1; padding: 0; font-size: 13px; min-height: 40px; min-width: 0; }
-  #preset { flex: 1 0 100%; gap: 4px; }
-  #preset button { width: 36px; min-width: 36px; font-size: 20px; min-height: 44px; }
-  #preset { flex-wrap: wrap; }
-  #pname { flex: 1 1 0; }
-  #preset #edit { flex: 1 0 100%; order: 3; width: auto; min-height: 36px; font-size: 13px; padding: 0; }
-  #pname::after { content: ""; }
+  #heads { flex-direction: row; align-items: center; }
+  #top { flex: 1 1 auto; }
+  #transport { flex: 0 0 auto; }
+  #top button { min-height: 40px; }
+  .bar button { min-height: 40px; }
+  #kbwrap { min-height: 0; }
+  body.rollview #kbwrap { display: none; }
   /* The sheet takes the left side, full height; the right part of the keys stays playable. */
   #sheet { top: 0; bottom: 0; height: auto; right: auto; width: 56%; border-bottom: 0; border-right: 2px solid var(--accent-dark); }
-  #pname { padding: 2px 6px; }
-  #ptitle { font-size: 14px; }
-  #pnum { font-size: 10px; }
-  #rsum { min-height: 36px; padding: 0 6px; font-size: 12px; }
-  #rsum .more { font-size: 11px; }
-  #rsum .more::after { content: "\25BE"; }
-  #readout.open #rsum .more::after { content: "\25B4"; }
-  .cell { padding: 2px 6px; }
-  .cell .v { font-size: 14px; }
-  .cell .s { font-size: 10px; white-space: normal; }
-  #kbbar { flex-wrap: wrap; gap: 5px; }
-  #kbbar button { min-height: 40px; padding: 0 8px; }
-  #range { font-size: 12px; }
-  #keymode { order: 3; flex: 1 0 100%; }
-  #keymode button { flex: 1; min-height: 36px; font-size: 12px; }
-  #kb { flex: 1 1 auto; height: auto; min-height: 0; }
-}
-@media (orientation: portrait) {
-  #kb { flex-basis: 48%; }
-  #preset { flex-basis: 100%; }
-  body.rollview #kb { flex: 0 0 30%; min-height: 150px; }
-  body.rollview #readout { display: none; }
-}
-/* Landscape: the roll takes the keys' place (Keys | Roll). */
-@media (orientation: landscape) and (max-height: 520px) {
-  body.rollview #kb { display: none; }
-  .bar button { min-height: 36px; }
-  .bar select, #bpm { height: 36px; }
+  .cell .s { white-space: normal; }
 }
 </style>
 </head>
 <body data-wasm="__POCKET_WASM__" data-worklet="__POCKET_WORKLET__">
 <div id="app">
-  <div id="side">
-  <div id="top">
-    <div class="brand">FreeDAWm <b>Pocket</b><span id="ver">v__POCKET_VERSION__</span></div>
-    <button id="fs" hidden aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
-    <div id="synths" role="group" aria-label="Synth"></div>
-    <div id="preset">
+  <div id="heads">
+    <div id="top">
+      <button id="synth" aria-label="Synth">Burley</button>
       <button id="prev" aria-label="Previous preset">&#8249;</button>
-      <div id="pname" role="button" tabindex="0" aria-label="Browse presets"><span id="pnum">&nbsp;</span><span id="ptitle">&nbsp;</span></div>
+      <div id="pname" role="button" tabindex="0" aria-label="Browse presets">
+        <span class="ptext"><span id="ptitle">&nbsp;</span><span id="pnum">&nbsp;</span></span>
+        <svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6l5 5 5-5"/></svg>
+      </div>
       <button id="next" aria-label="Next preset">&#8250;</button>
       <button id="edit" aria-pressed="false" aria-label="Quick edit">Edit</button>
+      <button id="menu" aria-label="More">&#8943;</button>
     </div>
-  </div>
-  <div id="readout" class="open" aria-live="off">
-    <button id="rsum" aria-expanded="true" aria-controls="cells"><span id="rsum-t">Readout</span><span class="more"></span></button>
-    <div id="cells">
-    <div class="cell big"><div class="k">Delay</div><div class="v" id="r-delay">&ndash;</div><div class="s" id="r-delay-s">&nbsp;</div></div>
-    <div class="cell big"><div class="k">Load avg / peak</div><div class="v" id="r-load">&ndash;</div><div class="s" id="r-load-s">&nbsp;</div></div>
-    <div class="cell"><div class="k">Dropouts</div><div class="v" id="r-drop">&ndash;</div><div class="s" id="r-drop-s">&nbsp;</div></div>
-    <div class="cell"><div class="k">Rate / buffer</div><div class="v" id="r-rate">&ndash;</div><div class="s" id="r-rate-s">&nbsp;</div></div>
-    <div class="cell"><div class="k">Out / limiter</div><div class="v" id="r-level">&ndash;</div><div class="s" id="r-level-s">&nbsp;</div></div>
-    <div class="cell"><div class="k">Audio</div><div class="v" id="r-state">&ndash;</div><div class="s" id="r-state-s">&nbsp;</div></div>
-    <button id="reset" style="grid-column: 1 / -1">Reset counts</button>
-    </div>
-  </div>
-  <div id="kbbar">
-    <button id="octdn" aria-label="Octave down">Oct &minus;</button>
-    <span id="range">&nbsp;</span>
-    <div id="keymode" role="group" aria-label="Keys"><button>Honeycomb</button><button>Piano</button></div>
-    <button id="octup" aria-label="Octave up">Oct +</button>
-  </div>
-  </div>
-  <div id="main">
     <div id="transport" class="bar">
       <button id="play" aria-pressed="false" aria-label="Play">&#9654;</button>
       <button id="rec" aria-pressed="false" aria-label="Record">&#9679;</button>
       <input id="bpm" type="number" inputmode="numeric" min="40" max="240" step="1" value="120" aria-label="Tempo">
-      <button id="tap" aria-label="Tap tempo">Tap</button>
       <select id="bars" aria-label="Pattern length"><option value="1">1 bar</option><option value="2" selected>2 bars</option><option value="4">4 bars</option><option value="8">8 bars</option></select>
       <button id="click" aria-pressed="false">Click</button>
       <button id="view" aria-label="Show the piano roll">Roll</button>
     </div>
-    <div id="rollpane" hidden>
-      <div id="editbar" class="bar">
-        <select id="grid" aria-label="Grid"></select>
-        <button id="snap" aria-pressed="true">Snap</button>
-        <button id="qrec" aria-pressed="true" title="Quantize what you record to the grid">Q&#8209;rec</button>
-        <button id="undo" aria-label="Undo">&#8630;</button>
-        <button id="redo" aria-label="Redo">&#8631;</button>
-        <button id="fit">Fit</button>
-        <button id="del" aria-label="Delete the selected note">Del</button>
-        <button id="clear">Clear</button>
-      </div>
-      <div id="rollbox"><canvas id="roll"></canvas><div id="countin" hidden></div></div>
-      <div id="velrow" hidden>
-        <span class="vlabel">Velocity</span>
-        <div id="veltrack" class="strack"><div class="sfill"></div><div class="sthumb"></div></div>
-        <span id="velval" class="sval"></span>
-      </div>
+  </div>
+  <div id="rollpane" hidden>
+    <div id="editbar" class="bar">
+      <select id="grid" aria-label="Grid"></select>
+      <button id="snap" aria-pressed="true">Snap</button>
+      <button id="undo" aria-label="Undo">&#8630;</button>
+      <button id="redo" aria-label="Redo">&#8631;</button>
+      <button id="del" aria-label="Delete the selected note">Del</button>
+      <button id="rmore" aria-label="More roll tools">&#8943;</button>
     </div>
+    <div id="rollbox"><canvas id="roll"></canvas><div id="countin" hidden></div></div>
+    <div id="velrow" hidden>
+      <span class="vlabel">Velocity</span>
+      <div id="veltrack" class="strack"><div class="sfill"></div><div class="sthumb"></div></div>
+      <span id="velval" class="sval"></span>
+    </div>
+  </div>
+  <div id="kbwrap">
     <div id="kb"></div>
+    <button id="octdn" class="oct" aria-label="Octave down">&minus;</button>
+    <button id="octup" class="oct" aria-label="Octave up">+</button>
+    <span id="range">&nbsp;</span>
   </div>
 </div>
 <div id="sheet" hidden>
+  <div id="menupane" class="pane" hidden>
+    <div class="phead">
+      <span class="ptitle">FreeDAWm <b>Pocket</b></span>
+      <span class="phint" id="ver">v__POCKET_VERSION__</span>
+      <button id="mclose">Done</button>
+    </div>
+    <div class="mscroll">
+      <div class="mrow">
+        <span class="mlabel">Keys</span>
+        <div id="keymode" role="group" aria-label="Keys" style="flex:1"><button>Honeycomb</button><button>Piano</button></div>
+      </div>
+      <div class="mrow">
+        <span class="mlabel">Screen</span>
+        <button id="fs" hidden aria-label="Full screen">Full screen</button>
+      </div>
+      <div id="readout" class="open" aria-live="off">
+        <button id="rsum" aria-expanded="true" aria-controls="cells"><span id="rsum-t">Readout</span><span class="more"></span></button>
+        <div id="cells">
+        <div class="cell big"><div class="k">Delay</div><div class="v" id="r-delay">&ndash;</div><div class="s" id="r-delay-s">&nbsp;</div></div>
+        <div class="cell big"><div class="k">Load avg / peak</div><div class="v" id="r-load">&ndash;</div><div class="s" id="r-load-s">&nbsp;</div></div>
+        <div class="cell"><div class="k">Dropouts</div><div class="v" id="r-drop">&ndash;</div><div class="s" id="r-drop-s">&nbsp;</div></div>
+        <div class="cell"><div class="k">Rate / buffer</div><div class="v" id="r-rate">&ndash;</div><div class="s" id="r-rate-s">&nbsp;</div></div>
+        <div class="cell"><div class="k">Out / limiter</div><div class="v" id="r-level">&ndash;</div><div class="s" id="r-level-s">&nbsp;</div></div>
+        <div class="cell"><div class="k">Audio</div><div class="v" id="r-state">&ndash;</div><div class="s" id="r-state-s">&nbsp;</div></div>
+        <button id="reset" style="grid-column: 1 / -1">Reset counts</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="synthpane" class="pane" hidden>
+    <div class="phead"><span class="ptitle">Synth</span><span class="phint">each keeps its own last preset</span><button id="sclose">Done</button></div>
+    <div id="synths" role="group" aria-label="Synth"></div>
+  </div>
+  <div id="rmorepane" class="pane" hidden>
+    <div class="phead"><span class="ptitle">Roll</span><span class="phint"></span><button id="rclose">Done</button></div>
+    <div class="mgrid">
+      <button id="qrec" aria-pressed="true" title="Quantize what you record to the grid">Quantize recording</button>
+      <button id="fit">Fit</button>
+      <button id="tap" aria-label="Tap tempo">Tap tempo</button>
+      <button id="clear">Clear pattern</button>
+    </div>
+  </div>
   <div id="browser" class="pane" hidden>
     <div class="phead">
       <span id="bsynth" class="ptitle"></span>

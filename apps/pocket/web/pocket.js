@@ -35,7 +35,7 @@
     dropBase: null,
     dropSince: 'first note',
     readoutOpen: true,
-    readoutTouched: false, // the player opened or closed it: no more automatic closing
+    readoutTouched: true, // the readout lives in the "…" menu, always open there
     heard: 0, // loudest sample the analyser saw (tests read it)
     switchMs: null,
     errors: [],
@@ -86,6 +86,7 @@
       b.textContent = name;
       b.setAttribute('aria-pressed', String(i === st.synth));
       b.addEventListener('click', () => {
+        closeSheet();
         if (i !== st.synth) choose(i, lastPreset(i));
       });
       box.append(b);
@@ -95,7 +96,8 @@
   function showPreset() {
     const n = presetCount();
     $('ptitle').textContent = text(x.preset_name(st.synth, st.preset)) || '(no preset)';
-    $('pnum').textContent = `${st.synths[st.synth]} · preset ${st.preset + 1} of ${n}`;
+    $('pnum').textContent = `${st.preset + 1} of ${n}`;
+    $('synth').textContent = st.synths[st.synth];
     [...$('synths').children].forEach((b, i) => b.setAttribute('aria-pressed', String(i === st.synth)));
   }
 
@@ -194,17 +196,20 @@
   function isOpen(pane) {
     return !$('sheet').hidden && !$(pane).hidden;
   }
+  const PANES = ['browser', 'editor', 'menupane', 'synthpane', 'rmorepane'];
   function openSheet(pane) {
     $('sheet').hidden = false;
-    $('browser').hidden = pane !== 'browser';
-    $('editor').hidden = pane !== 'editor';
+    for (const p of PANES) $(p).hidden = p !== pane;
     $('edit').setAttribute('aria-pressed', String(pane === 'editor'));
+    $('menu').setAttribute('aria-pressed', String(pane === 'menupane'));
     if (pane === 'browser') buildBrowser(true);
-    else buildEditor();
+    else if (pane === 'editor') buildEditor();
+    else if (pane === 'menupane') tick();
   }
   function closeSheet() {
     $('sheet').hidden = true;
     $('edit').setAttribute('aria-pressed', 'false');
+    $('menu').setAttribute('aria-pressed', 'false');
     if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
   }
 
@@ -287,6 +292,10 @@
   }
 
   $('pname').addEventListener('click', () => openSheet('browser'));
+  $('synth').addEventListener('click', () => openSheet('synthpane'));
+  $('menu').addEventListener('click', () => (isOpen('menupane') ? closeSheet() : openSheet('menupane')));
+  $('rmore').addEventListener('click', () => (isOpen('rmorepane') ? closeSheet() : openSheet('rmorepane')));
+  for (const id of ['mclose', 'sclose', 'rclose']) $(id).addEventListener('click', closeSheet);
   $('bclose').addEventListener('click', closeSheet);
   $('bsearch').addEventListener('input', (e) => {
     st.query = e.target.value;
@@ -449,8 +458,11 @@
   const fingers = new Map(); // pointerId -> note (-1: off the keys)
   const down = new Map(); // note -> fingers on it
 
+  // One name for a note everywhere (the module's: the desktop's names, middle C = "C3").
+  const nameCache = new Map();
   function noteName(n) {
-    return ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'][n % 12] + (Math.floor(n / 12) - 1);
+    if (!nameCache.has(n)) nameCache.set(n, text(x.note_label(n)));
+    return nameCache.get(n);
   }
 
   function layoutKeys() {
@@ -597,6 +609,7 @@
     Promise.resolve(go).catch(() => {});
   });
   const fsShow = () => {
+    document.body.classList.toggle('fs', !!fsEl());
     fsButton.setAttribute('aria-pressed', String(!!fsEl()));
     fsButton.title = fsEl() ? 'Leave full screen' : 'Full screen';
   };
@@ -851,6 +864,11 @@
   const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
   const isBlack = (p) => [1, 3, 6, 8, 10].includes(p % 12);
 
+  // The middle of the keys' range (where an empty roll opens).
+  function keysCentre() {
+    const notes = [...document.querySelectorAll('.key')].map((k) => +k.dataset.note);
+    return notes.length ? Math.round((Math.min(...notes) + Math.max(...notes)) / 2) : 60;
+  }
   function notesNow() {
     const n = x.roll_notes();
     return new Float64Array(x.memory.buffer, x.roll_notes_ptr(), n * 4).slice();
@@ -1018,7 +1036,7 @@
     if (x.roll_redo()) patternChanged();
   });
   $('fit').addEventListener('click', () => {
-    x.roll_fit();
+    x.roll_fit(keysCentre());
     seq.follow = true;
     drawRoll();
   });
@@ -1032,16 +1050,16 @@
     const b = $('clear');
     if (!b.classList.contains('sure')) {
       b.classList.add('sure');
-      b.textContent = 'Sure?';
+      b.textContent = 'Sure? Tap again';
       clearTimer = setTimeout(() => {
         b.classList.remove('sure');
-        b.textContent = 'Clear';
+        b.textContent = 'Clear pattern';
       }, 3000);
       return;
     }
     clearTimeout(clearTimer);
     b.classList.remove('sure');
-    b.textContent = 'Clear';
+    b.textContent = 'Clear pattern';
     x.roll_clear();
     patternChanged();
   });
@@ -1101,7 +1119,7 @@
     const first = !seq.sized;
     x.roll_resize(w - STRIP, h);
     if (first) {
-      x.roll_fit();
+      x.roll_fit(keysCentre());
       seq.sized = true;
     }
     drawRoll();
@@ -1129,7 +1147,7 @@
     const pLo = Math.max(0, Math.floor(top - H / row) - 1);
     for (let p = pLo; p <= pHi; p++) {
       const y = Y(p);
-      g.fillStyle = isBlack(p) ? '#1f1f22' : '#28282b';
+      g.fillStyle = isBlack(p) ? '#18181b' : '#2d2d31';
       g.fillRect(STRIP, y, W - STRIP, row);
       if (p % 12 === 0) {
         g.fillStyle = '#3c3c40';
@@ -1190,11 +1208,16 @@
     for (let p = pLo; p <= pHi; p++) {
       const y = Y(p);
       g.fillStyle = isBlack(p) ? '#161617' : '#d8d8d6';
-      g.fillRect(0, y, STRIP - 2, row - (isBlack(p) ? 1 : 1));
-      if (p % 12 === 0 && row >= 11) {
-        g.fillStyle = '#4a4a4c';
-        g.font = `${Math.min(12, row - 2)}px system-ui, sans-serif`;
-        g.fillText(NAMES[p % 12] + (Math.floor(p / 12) - 1), 4, y + row - 3);
+      g.fillRect(0, y, STRIP - 2, row - 1);
+      const size = Math.max(9, Math.min(13, row - 4));
+      if (p % 12 === 0) {
+        g.fillStyle = '#202022';
+        g.font = `600 ${size}px system-ui, sans-serif`;
+        g.fillText(noteName(p), 4, y + row / 2 + size * 0.36);
+      } else if (!isBlack(p) && row >= 22) {
+        g.fillStyle = '#7a7a7e';
+        g.font = `${size - 1}px system-ui, sans-serif`;
+        g.fillText(NAMES[p % 12], 4, y + row / 2 + size * 0.36);
       }
     }
     if (strip.on >= 0) {

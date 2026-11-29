@@ -196,9 +196,34 @@ async function holdOne() {
   return (await debug()).heard;
 }
 
+// The synth chooser (the header's synth chip opens it).
+async function chooseSynth(i) {
+  await tapEl('synth');
+  await sleep(150);
+  await tapSel('#synths button', i);
+  await sleep(300);
+}
+// Something in the "…" menu, or the roll's "…" tools.
+async function inMenu(sheetButton, id) {
+  await tapEl(sheetButton);
+  await sleep(150);
+  await tapEl(id);
+  await sleep(150);
+  if (await evaluate("!document.getElementById('sheet').hidden")) {
+    await tapEl(sheetButton === 'menu' ? 'mclose' : 'rclose');
+  }
+}
+async function tapMenuIdx(sel, i) {
+  await tapEl('menu');
+  await sleep(150);
+  await tapSel(sel, i);
+  await sleep(150);
+  await tapEl('mclose');
+}
+
 // "C3–C5" moved by `k` octaves.
 const moved = (range, k) => range.replace(/-?\d+/g, (o) => String(+o + k));
-const HONEY_RANGES = ['C3–C5', 'C2–C6']; // two one-octave banks, two two-octave or four one-octave banks
+const HONEY_RANGES = ['C2–C4', 'C1–C5', 'C1–C6']; // desktop names: middle C is C3 // two one-octave banks, two two-octave or four one-octave banks
 async function lowestC() {
   return evaluate(`Math.min(...[...document.querySelectorAll('.key')].map((k) => +k.dataset.note))`);
 }
@@ -274,20 +299,17 @@ try {
   check(d.synth === 'Burley', `starts on Burley (${d.synth})`);
   check(d.mode === 'honeycomb', `the honeycomb is the default (${d.mode})`);
   const hexes = await evaluate("document.querySelectorAll('.key.hex').length");
-  check(HONEY_RANGES.includes(d.range) && (hexes === 26 || hexes === 52), `portrait: one-octave banks of 13 hexagons around middle C (${d.range}, ${hexes} keys)`);
+  check(HONEY_RANGES.includes(d.range) && [26, 52, 65].includes(hexes), `portrait: one-octave banks of 13 hexagons around middle C (${d.range}, ${hexes} keys)`);
   const hexW = await evaluate("Math.min(...[...document.querySelectorAll('.key.hex')].map((k) => k.getBoundingClientRect().width + 3))");
   check(hexW >= 46, `hexagons at least as wide as the old piano keys (${hexW.toFixed(1)} px)`);
-  check(d.readoutOpen === true && d.dropBase === null, 'readout open and dropouts not counting before the first note');
+  check(d.dropBase === null, 'dropouts not counting before the first note');
   report.dropsBeforeFirstNote = d.drops;
 
   report.burley = (await playChord('Burley portrait', shots && join(shots, 'honey-390x844.png')))?.stats;
   d = await debug();
-  check(d.readoutOpen === false, 'the readout folds to one line at the first note');
   check(d.dropBase !== null, 'dropouts count from the first note');
-  check((await evaluate("document.getElementById('rsum-t').textContent")).includes('load'), 'the folded line shows delay and load');
-  await tapEl('rsum');
-  check((await debug()).readoutOpen === true, 'tapping the line opens the readout');
-  await tapEl('rsum');
+  const labels = await evaluate("[...document.querySelectorAll('.key .lab')].map((l) => l.textContent)");
+  check(labels.includes('C3') && !labels.includes('C-1'), `middle C is named C3, as on the desktop (${labels})`);
 
   // Both C4 hexagons (top of the lower bank, start of the upper) at once: one note.
   const c4a = await keyPoint(60, 0);
@@ -321,13 +343,11 @@ try {
   await tapEl('octup');
 
   // The piano keys are still there behind the toggle, and the toggle comes back.
-  const piano = await evaluate(`(() => { const b = document.querySelectorAll('#keymode button')[1].getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
-  await tap(piano[0], piano[1]);
+  await tapMenuIdx('#keymode button', 1);
   d = await debug();
-  check(d.mode === 'piano' && d.range === 'C4–C5', `Keys: Piano shows the piano strip (${d.mode}, ${d.range})`);
+  check(d.mode === 'piano' && d.range === 'C3–C4', `Keys: Piano shows the piano strip (${d.mode}, ${d.range})`);
   await playChord('Burley piano', shots && join(shots, 'piano-390x844.png'));
-  const honey = await evaluate(`(() => { const b = document.querySelectorAll('#keymode button')[0].getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
-  await tap(honey[0], honey[1]);
+  await tapMenuIdx('#keymode button', 0);
   check((await debug()).mode === 'honeycomb', 'and back to the honeycomb');
 
   // --- the preset browser ---
@@ -384,19 +404,15 @@ try {
   check(!(await debug()).browserOpen, 'Done closes it');
   // Each synth keeps its own last preset.
   const burleyNow = (await debug()).presetIndex;
-  await tapSel('#synths button', 1);
-  await sleep(300);
+  await chooseSynth(1);
   await tapEl('next');
   await tapEl('next');
   const cicadaNow = (await debug()).presetIndex;
-  await tapSel('#synths button', 0);
-  await sleep(300);
+  await chooseSynth(0);
   check((await debug()).presetIndex === burleyNow, `back on Burley: its last preset (${(await debug()).preset})`);
-  await tapSel('#synths button', 1);
-  await sleep(300);
+  await chooseSynth(1);
   check((await debug()).presetIndex === cicadaNow, `back on Cicada: its last preset (${(await debug()).preset})`);
-  await tapSel('#synths button', 0);
-  await sleep(300);
+  await chooseSynth(0);
 
   // --- quick edit ---
   await tapEl('edit');
@@ -452,8 +468,7 @@ try {
   // Steeple's and Cicada's panels.
   for (const [i, name, want] of [[1, 'Cicada', ['position', 'warp_amount', 'cutoff']], [2, 'Steeple', ['attack', 'release', 'level']]]) {
     await tapEl('eclose');
-    await tapSel('#synths button', i);
-    await sleep(400);
+    await chooseSynth(i);
     await tapEl('edit');
     d = await debug();
     const k = d.controls.map((c) => c.key);
@@ -462,8 +477,7 @@ try {
   }
   await tapEl('eclose');
   check(!(await debug()).editorOpen, 'Done closes the panel');
-  await tapSel('#synths button', 0);
-  await sleep(300);
+  await chooseSynth(0);
   // Back to Burley's first preset for the stepping checks below.
   await tapEl('pname');
   await tapSel('#blist .brow', 0);
@@ -484,10 +498,8 @@ try {
   await playChord(`Burley "${d.preset}"`, shots && join(shots, 'honey-390x844-folded.png'));
 
   for (const [i, name] of [[1, 'Cicada'], [2, 'Steeple']]) {
-    await evaluate(`document.querySelectorAll('#synths button')[${i}].scrollIntoView()`);
-    const r = await evaluate(`(() => { const b = document.querySelectorAll('#synths button')[${i}].getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
-    await tap(r[0], r[1]);
-    await sleep(500);
+    await chooseSynth(i);
+    await sleep(200);
     d = await debug();
     check(d.synth === name, `switch to ${name} (its last preset: ${d.preset})`);
     report[name.toLowerCase() + 'DropsAfterSwitch'] = d.drops && d.dropBase ? d.drops.events - d.dropBase.events : null;
@@ -509,20 +521,20 @@ try {
     'every other bank is tinted',
   );
 
-  // Landscape: the controls in a column at the left, the keys the whole height and larger than
-  // in portrait.
+  // Landscape: the header and the transport on one row, the keys the rest, larger than in
+  // portrait.
   for (const [w, h] of [[800, 330], [844, 390], [915, 412]]) {
     await phone(w, h);
     await sleep(500);
     const g = await evaluate(`(() => { const kb = document.getElementById('kb').getBoundingClientRect();
-      const side = document.getElementById('side').getBoundingClientRect();
+      const top = document.getElementById('top').getBoundingClientRect();
+      const tr = document.getElementById('transport').getBoundingClientRect();
       const hex = document.querySelector('.key.hex').getBoundingClientRect();
-      return { kbH: kb.height, kbX: kb.x, sideW: side.width, sideBottom: side.bottom, hexW: hex.width + 3,
+      return { kbH: kb.height, oneRow: Math.abs(top.top - tr.top) < 4, hexW: hex.width + 3,
         n: document.querySelectorAll('.key.hex').length }; })()`);
     report[`land${w}x${h}`] = `${(await debug()).range}, ${g.n} keys, hexagons ${g.hexW.toFixed(0)} px (portrait ${portraitHex.toFixed(0)})`;
-    check(g.kbH >= h - 70, `${w}x${h}: the keys get the height below the transport bar (${g.kbH.toFixed(0)} of ${h})`);
-    check(g.kbX >= g.sideW && g.sideW <= 220, `${w}x${h}: the controls sit in a column at the left (${g.sideW.toFixed(0)} px)`);
-    check(g.sideBottom <= h + 1, `${w}x${h}: the folded controls fit the height`);
+    check(g.oneRow, `${w}x${h}: the header and the transport share one row`);
+    check(g.kbH >= h - 66, `${w}x${h}: the keys get everything below it (${g.kbH.toFixed(0)} of ${h})`);
     check(g.hexW > portraitHex * 1.2, `${w}x${h}: hexagons larger than in portrait (${g.hexW.toFixed(0)} vs ${portraitHex.toFixed(0)} px)`);
     await playChord(`Steeple landscape ${w}x${h}`, shots && join(shots, `land-${w}x${h}.png`));
   }
@@ -540,7 +552,7 @@ try {
   await tapEl('edit');
   await sleep(300);
   check((await debug()).editorOpen, 'landscape: Edit opens the panel');
-  check(await evaluate("(() => { const s = document.getElementById('side'); return s.scrollWidth <= s.clientWidth + 1; })()"), 'landscape: the control column does not overflow sideways');
+  check(await evaluate("(() => { const s = document.getElementById('heads'); return s.scrollWidth <= s.clientWidth + 1; })()"), 'landscape: the top row does not overflow sideways');
   if (shots) {
     const { data } = await page('Page.captureScreenshot', { format: 'png' });
     writeFileSync(join(shots, 'edit-915x412.png'), Buffer.from(data, 'base64'));
@@ -561,7 +573,7 @@ try {
   await sleep(300);
   d = await debug();
   check(d.view === 'roll', `Roll shows the piano roll (${d.view})`);
-  await tapEl('fit');
+  await inMenu('rmore', 'fit');
   const STRIP = 44;
   // Where (tick, pitch) is on the page, `dt` ticks into the cell.
   const cell = async (tick, pitch, dt = 0) => {
@@ -616,7 +628,7 @@ try {
   check((await notesOf()).length === 2, 'Del deletes the selected note');
   // A drag on empty space scrolls and never adds a note.
   const vBefore = (await debug()).rollView;
-  const e0 = await cell(5000, 50);
+  const e0 = [(await cell(5000, 60))[0], await evaluate("(() => { const b = document.getElementById('roll').getBoundingClientRect(); return b.y + b.height / 2; })()")];
   await drag(e0, [e0[0], e0[1] + 120]);
   const vAfter = (await debug()).rollView;
   check((await notesOf()).length === 2 && vAfter.top !== vBefore.top, `dragging empty space scrolls without adding notes (top ${vBefore.top.toFixed(1)} -> ${vAfter.top.toFixed(1)})`);
@@ -632,11 +644,15 @@ try {
   await sleep(150);
   const zoomed = (await debug()).rollView;
   check(zoomed.tpp < vAfter.tpp * 0.7 && (await notesOf()).length === 2, `a pinch zooms time (${vAfter.tpp.toFixed(1)} -> ${zoomed.tpp.toFixed(1)} ticks/px)`);
-  await tapEl('fit');
+  await inMenu('rmore', 'fit');
 
   // Play: one note on beat 3 (1 s in at 120 bpm): silence before it, sound after it.
+  await tapEl('rmore');
+  await sleep(150);
   await tapEl('clear');
+  check((await evaluate("document.getElementById('clear').textContent")).startsWith('Sure'), 'Clear asks first');
   await tapEl('clear');
+  await tapEl('rclose');
   check((await notesOf()).length === 0, 'Clear (asked twice) empties the pattern');
   for (const [t, p] of [[1920, 60], [2880, 64], [3840, 67], [4800, 72], [5760, 67], [6720, 64]]) {
     c = await cell(t, p, 60);
@@ -693,17 +709,64 @@ try {
   await tapEl('rec');
   check(!(await debug()).armed, 'Rec off');
 
+  // --- a tidy portrait: at most three rows above the roll, none wrapping ---
+  const shot = async (name) => {
+    if (!shots) return;
+    const { data } = await page('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(shots, name), Buffer.from(data, 'base64'));
+  };
+  const rowsOk = (ids) =>
+    evaluate(`(${JSON.stringify(ids)}).map((id) => { const el = document.getElementById(id); if (!el || el.offsetParent === null) return [id, 'hidden'];
+      const kids = [...el.children].filter((k) => k.offsetParent !== null && getComputedStyle(k).display !== 'none');
+      const tops = new Set(kids.map((k) => Math.round(k.getBoundingClientRect().top)));
+      const r = el.getBoundingClientRect(); const right = Math.max(...kids.map((k) => k.getBoundingClientRect().right));
+      return [id, tops.size === 1 && el.scrollWidth <= el.clientWidth + 1 && right <= r.right + 1 ? 'ok' : 'wraps ' + tops.size + ' ' + el.scrollWidth + '/' + el.clientWidth]; })`);
+  for (const [w, h] of [[360, 780], [390, 844], [412, 800]]) {
+    await phone(w, h);
+    await sleep(500);
+    const rows = await rowsOk(['top', 'transport', 'editbar']);
+    check(rows.every(([, r]) => r === 'ok'), `${w}px roll view: no control row wraps (${rows.map((r) => r.join(' ')).join(', ')})`);
+    const above = await evaluate(`(() => { const app = document.getElementById('app').getBoundingClientRect(); const box = document.getElementById('rollbox').getBoundingClientRect();
+      const tops = new Set(['top', 'transport', 'editbar'].map((id) => Math.round(document.getElementById(id).getBoundingClientRect().top)));
+      return { rows: tops.size, px: box.top - app.top }; })()`);
+    check(above.rows === 3 && above.px < 160, `${w}px: three rows above the roll (${above.rows} rows, ${above.px.toFixed(0)} px)`);
+    const v = (await debug()).rollView;
+    check(v.row >= 16, `${w}px: finger-sized pitch rows (${v.row.toFixed(1)} px)`);
+    if (w === 412) await shot('tidy-roll-412x800.png');
+  }
+  await tapEl('view');
+  await sleep(300);
+  for (const [w, h] of [[360, 780], [390, 844], [412, 800]]) {
+    await phone(w, h);
+    await sleep(500);
+    const rows = await rowsOk(['top', 'transport']);
+    check(rows.every(([, r]) => r === 'ok'), `${w}px keys view: no control row wraps (${rows.map((r) => r.join(' ')).join(', ')})`);
+    const kbTop = await evaluate("document.getElementById('kbwrap').getBoundingClientRect().top");
+    check(kbTop < 110, `${w}px: the keys start right under the two rows (${kbTop.toFixed(0)} px)`);
+    if (w === 412) {
+      await shot('tidy-keys-412x800.png');
+      await tapEl('menu');
+      await sleep(300);
+      check(!(await evaluate("document.getElementById('menupane').hidden")), 'the "…" menu opens');
+      await shot('tidy-menu-412x800.png');
+      await tapEl('mclose');
+    }
+  }
+  await tapEl('view');
+  await sleep(300);
+
   // Landscape: the roll takes the keys' place.
   await phone(844, 390);
   await sleep(500);
-  const kbShown = await evaluate("getComputedStyle(document.getElementById('kb')).display !== 'none'");
+  const kbShown = await evaluate("getComputedStyle(document.getElementById('kbwrap')).display !== 'none'");
   check(!kbShown && (await debug()).view === 'roll', 'landscape: the roll in place of the keys');
-  await tapEl('fit');
+  await inMenu('rmore', 'fit');
   await tapEl('play');
   await sleep(1300);
   if (shots) {
     const { data } = await page('Page.captureScreenshot', { format: 'png' });
     writeFileSync(join(shots, 'roll-844x390.png'), Buffer.from(data, 'base64'));
+    writeFileSync(join(shots, 'tidy-roll-844x390.png'), Buffer.from(data, 'base64'));
   }
   await tapEl('play');
   await tapEl('view');
@@ -721,12 +784,15 @@ try {
   await holdOne();
 
   // Full screen, where the browser has it.
+  await tapEl('menu');
+  await sleep(200);
   if (!(await evaluate("document.getElementById('fs').hidden"))) {
     await tapEl('fs');
     await sleep(500);
     const on = (await debug()).fullscreen;
     report.fullscreen = on ? 'entered' : 'the browser refused (headless)';
     if (on) {
+      check(await evaluate("document.body.classList.contains('fs')"), 'full screen drops the status-bar margin');
       await tapEl('fs');
       await sleep(400);
       check(!(await debug()).fullscreen, 'the full-screen button leaves full screen again');
@@ -734,13 +800,11 @@ try {
   } else {
     report.fullscreen = 'button hidden: not offered by this browser';
   }
-  await tapEl('rsum');
 
   const readout = await evaluate(
     "['r-delay','r-load','r-drop','r-rate','r-level','r-state'].map((id) => id + ': ' + document.getElementById(id).textContent + ' | ' + document.getElementById(id + '-s').textContent)",
   );
   console.log('     readout as shown:\n       ' + readout.join('\n       '));
-  console.log('     folded line: ' + (await evaluate("document.getElementById('rsum-t').textContent")));
   check(!readout.some((l) => l.includes('– |')), 'every readout field has a value');
   d = await debug();
   check(d.errors.length === 0, `the page reported no errors (${d.errors})`);

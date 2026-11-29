@@ -27,9 +27,14 @@ pub const MIN_LENGTH: i64 = 60;
 /// How far past a note's right end a touch still grabs the edge, and how far inside it, in px.
 pub const EDGE_OUT: f32 = 14.0;
 pub const EDGE_IN: f32 = 18.0;
-/// The thinnest a pitch row is drawn, in px (finger-sized rows come from zooming).
+/// The thinnest a pitch row is drawn, in px (pinching out), and the thickest.
 pub const MIN_ROW: f32 = 10.0;
 pub const MAX_ROW: f32 = 64.0;
+/// How many pitch rows the roll shows when it opens or is fitted: an octave and a half.
+pub const FIT_ROWS: f32 = 18.0;
+/// The rows' height when fitted stays within these, px.
+pub const FIT_ROW_MIN: f32 = 16.0;
+pub const FIT_ROW_MAX: f32 = 48.0;
 
 /// Keeps a tempo in range (NaN: 120).
 pub fn clamp_bpm(bpm: f32) -> f32 {
@@ -407,22 +412,20 @@ impl Roll {
         self.clamp_view();
     }
 
-    /// Shows the whole pattern across the width, and the notes' pitches (or the octaves around
-    /// middle C when there are none) down the height, rows at least finger-sized when they fit.
-    pub fn fit(&mut self) {
+    /// Shows the whole pattern across the width and about an octave and a half
+    /// ([`FIT_ROWS`]) down the height, centred on the notes, or on `centre` (the keys' own
+    /// octave) when there are none, else on middle C.
+    pub fn fit(&mut self, centre: Option<u8>) {
         let len = self.length() as f64;
-        let (lo, hi) = match (self.notes.iter().map(|n| n.pitch).min(), self.notes.iter().map(|n| n.pitch).max()) {
-            (Some(lo), Some(hi)) => (lo.saturating_sub(2), hi.saturating_add(3).min(128)),
-            _ => (48, 73),
+        let mid = match (self.notes.iter().map(|n| n.pitch).min(), self.notes.iter().map(|n| n.pitch).max()) {
+            (Some(lo), Some(hi)) => (f32::from(lo) + f32::from(hi) + 1.0) / 2.0,
+            _ => f32::from(centre.unwrap_or(60)) + 0.5,
         };
         let v = &mut self.view;
         v.x_tick = 0.0;
         v.tpp = (len / f64::from(v.width.max(1.0))).max(0.5);
-        let span = f32::from(hi.max(lo + 12) - lo);
-        v.row = (v.height / span).clamp(MIN_ROW, MAX_ROW);
-        // Centre the notes' range when the rows end up larger than needed.
-        let rows = v.height / v.row;
-        v.top = f32::from(lo) + span + (rows - span) / 2.0;
+        v.row = (v.height / FIT_ROWS).clamp(FIT_ROW_MIN, FIT_ROW_MAX);
+        v.top = mid + v.height / v.row / 2.0;
         self.clamp_view();
     }
 
@@ -651,12 +654,23 @@ mod tests {
         let mut r = roll();
         r.notes.push(note(60, 0, 240, 100));
         r.notes.push(note(67, 960, 240, 100));
-        r.fit();
+        r.fit(None);
         assert_eq!(r.view.x_tick, 0.0);
         assert!((r.view.tpp * 400.0 - r.length() as f64).abs() < 1e-6, "the pattern across the width");
         let lo = r.view.pitch_at(r.view.height - 1.0).unwrap();
         let hi = r.view.pitch_at(0.0).unwrap();
-        assert!(lo <= 58 && hi >= 69, "{lo}..{hi}");
+        assert!(lo <= 58 && hi >= 69 && hi - lo <= 19, "an octave and a half around the notes: {lo}..{hi}");
+        assert!((r.view.row - 300.0 / FIT_ROWS).abs() < 1e-3);
+        // An empty pattern opens around the keys' octave.
+        let mut e = roll();
+        e.fit(Some(40));
+        let (lo, hi) = (e.view.pitch_at(e.view.height - 1.0).unwrap(), e.view.pitch_at(0.0).unwrap());
+        assert!(lo <= 40 && hi >= 40 && (39..=41).contains(&((lo + hi) / 2)), "{lo}..{hi}");
+        // A short roll keeps rows finger-sized: fewer of them show.
+        let mut s = roll();
+        s.resize(400.0, 120.0);
+        s.fit(None);
+        assert_eq!(s.view.row, FIT_ROW_MIN);
         r.zoom(2.0, 200.0, 1.0, 0.0);
         assert!((r.view.tick_at(200.0) - 3840.0).abs() < 1e-6, "zoomed around the fingers");
         r.scroll(-100.0, 0.0);
