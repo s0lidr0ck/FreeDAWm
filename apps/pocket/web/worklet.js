@@ -11,6 +11,7 @@
 
 const BLOCK = 128;
 const RING = 10; // windows in the "avg" (10 x 0.1 s)
+const FADE = 4; // blocks of fade-out before a synth or preset switch (about 10 ms)
 
 class PocketProcessor extends AudioWorkletProcessor {
   constructor(options) {
@@ -33,12 +34,18 @@ class PocketProcessor extends AudioWorkletProcessor {
     this.win = Math.max(1, Math.round((0.1 * sampleRate) / BLOCK));
     this.every = Math.max(1, Math.round((0.25 * sampleRate) / BLOCK));
     this.ring = new Float64Array(RING);
+    this.peakAll = 0;
+    this.pending = null; // a synth/preset switch waiting for its fade-out
+    this.fade = 0;
     this.reset();
     this.port.onmessage = (e) => this.message(e.data);
     this.port.postMessage({ ready: this.ok, error: this.error });
   }
 
-  reset() {
+  // Since Reset counts, or since the last synth/preset switch (a new sound is a new measurement;
+  // the all-time peak is kept, and cleared only by Reset counts).
+  reset(all = true) {
+    if (all) this.peakAll = 0;
     this.blocks = 0;
     this.winMs = 0;
     this.winBlocks = 0;
@@ -57,9 +64,9 @@ class PocketProcessor extends AudioWorkletProcessor {
     if (m.on !== undefined) this.x.note_on(m.on, m.vel === undefined ? 100 : m.vel);
     else if (m.off !== undefined) this.x.note_off(m.off);
     else if (m.load) {
-      const t0 = Date.now();
-      const ok = this.x.load(m.load[0], m.load[1]) === 1;
-      this.port.postMessage({ loaded: m.load, ok, ms: Date.now() - t0 });
+      // Fade the old sound out over a few blocks, then switch (in process()).
+      this.pending = m.load;
+      this.fade = FADE;
     } else if (m.panic) this.x.all_off();
     else if (m.reset) this.reset();
   }
@@ -67,6 +74,13 @@ class PocketProcessor extends AudioWorkletProcessor {
   process(_inputs, outputs) {
     const out = outputs[0];
     if (!this.ok || !out || !out[0]) return true;
+    if (this.pending && this.fade <= 0) {
+      const t0 = Date.now();
+      const ok = this.x.load(this.pending[0], this.pending[1]) === 1;
+      this.port.postMessage({ loaded: this.pending, ok, ms: Date.now() - t0 });
+      this.pending = null;
+      this.reset(false);
+    }
     const frames = out[0].length;
     let spent = 0;
     for (let at = 0; at + BLOCK <= frames; at += BLOCK) {
@@ -86,6 +100,15 @@ class PocketProcessor extends AudioWorkletProcessor {
       if (out[1]) out[1].set(this.right, at);
       this.blocks++;
     }
+    if (this.pending) {
+      // The fade: a straight line from this block's start to its end, down to silence.
+      const from = this.fade / FADE;
+      const to = (this.fade - 1) / FADE;
+      for (const ch of out) {
+        for (let i = 0; i < ch.length; i++) ch[i] *= from + ((to - from) * i) / ch.length;
+      }
+      this.fade--;
+    }
     const budget = (frames * 1000) / sampleRate;
     if (spent - 1 >= budget) this.late++;
     if (spent > this.worstMs) this.worstMs = spent;
@@ -97,6 +120,7 @@ class PocketProcessor extends AudioWorkletProcessor {
       this.ringAt = (this.ringAt + 1) % RING;
       if (this.ringN < RING) this.ringN++;
       if (load > this.peak) this.peak = load;
+      if (load > this.peakAll) this.peakAll = load;
       this.winMs = 0;
       this.winBlocks = 0;
     }
@@ -110,6 +134,7 @@ class PocketProcessor extends AudioWorkletProcessor {
         blocks: this.blocks,
         avg: this.ringN ? sum / this.ringN : 0,
         peak: this.peak,
+        peakAll: this.peakAll,
         late: this.late,
         worstMs: this.worstMs,
         level: this.x.take_peak(),

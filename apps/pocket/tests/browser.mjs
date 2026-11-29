@@ -1,7 +1,8 @@
 // FreeDAWm Pocket: the headless-Chrome check. Serves the built site, opens it in Chrome emulating
 // a phone (touch, 390x844 portrait then 844x390 landscape), taps "Tap to start", plays chords
-// and slides with several fingers on each synth, and checks that sound came out of the audio
-// graph, the keys and presets respond, and nothing was logged as an error.
+// and slides with several fingers on each synth on the honeycomb (and once on the piano keys),
+// and checks that sound came out of the audio graph, the keys, octaves, presets and the folding
+// readout respond, and nothing was logged as an error.
 //
 // Needs only Node 22+ (built-in WebSocket) and a Chrome or Chromium; no packages. It talks to
 // Chrome over the DevTools protocol directly.
@@ -166,11 +167,16 @@ async function tapEl(id) {
   const r = await evaluate(`(() => { const b = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
   await tap(r[0], r[1]);
 }
-// Where to put a finger on `note`: low on a white key, high on a black one.
-async function keyPoint(note) {
-  return evaluate(`(() => { const el = document.querySelector('.key[data-note="${note}"]'); if (!el) return null; const b = el.getBoundingClientRect();
-    return [b.x + b.width / 2, b.y + b.height * (el.classList.contains('black') ? 0.5 : 0.85)]; })()`);
+// Where to put a finger on `note` (the `nth` key with that note: a C can be on both banks): the
+// middle of a hexagon, low on a white piano key, high on a black one.
+async function keyPoint(note, nth = 0) {
+  return evaluate(`(() => { const el = document.querySelectorAll('.key[data-note="${note}"]')[${nth}]; if (!el) return null; const b = el.getBoundingClientRect();
+    const f = el.classList.contains('hex') || el.classList.contains('black') ? 0.5 : 0.85;
+    return [b.x + b.width / 2, b.y + b.height * f]; })()`);
 }
+// "C3–C5" moved by `k` octaves.
+const moved = (range, k) => range.replace(/-?\d+/g, (o) => String(+o + k));
+const HONEY_RANGES = ['C3–C5', 'C2–C6']; // two one-octave banks, two two-octave or four one-octave banks
 async function lowestC() {
   return evaluate(`Math.min(...[...document.querySelectorAll('.key')].map((k) => +k.dataset.note))`);
 }
@@ -244,19 +250,63 @@ try {
   d = await debug();
   check(await evaluate("document.getElementById('start').hidden"), 'the start screen goes away');
   check(d.synth === 'Burley', `starts on Burley (${d.synth})`);
-  check(d.range === 'C4–C5', `portrait shows one octave from middle C (${d.range})`);
+  check(d.mode === 'honeycomb', `the honeycomb is the default (${d.mode})`);
+  const hexes = await evaluate("document.querySelectorAll('.key.hex').length");
+  check(HONEY_RANGES.includes(d.range) && (hexes === 26 || hexes === 52), `portrait: one-octave banks of 13 hexagons around middle C (${d.range}, ${hexes} keys)`);
+  const hexW = await evaluate("Math.min(...[...document.querySelectorAll('.key.hex')].map((k) => k.getBoundingClientRect().width + 3))");
+  check(hexW >= 46, `hexagons at least as wide as the old piano keys (${hexW.toFixed(1)} px)`);
+  check(d.readoutOpen === true && d.dropBase === null, 'readout open and dropouts not counting before the first note');
+  report.dropsBeforeFirstNote = d.drops;
 
-  report.burley = (await playChord('Burley portrait', shots && join(shots, 'pocket-390x844.png')))?.stats;
+  report.burley = (await playChord('Burley portrait', shots && join(shots, 'honey-390x844.png')))?.stats;
+  d = await debug();
+  check(d.readoutOpen === false, 'the readout folds to one line at the first note');
+  check(d.dropBase !== null, 'dropouts count from the first note');
+  check((await evaluate("document.getElementById('rsum-t').textContent")).includes('load'), 'the folded line shows delay and load');
+  await tapEl('rsum');
+  check((await debug()).readoutOpen === true, 'tapping the line opens the readout');
+  await tapEl('rsum');
+
+  // Both C4 hexagons (top of the lower bank, start of the upper) at once: one note.
+  const c4a = await keyPoint(60, 0);
+  const c4b = await keyPoint(60, 1);
+  check(!!c4a && !!c4b && Math.abs(c4a[1] - c4b[1]) > 20, 'C4 is on both banks');
+  await touch('touchStart', [{ id: 1, x: c4a[0], y: c4a[1] }]);
+  await touch('touchStart', [{ id: 1, x: c4a[0], y: c4a[1] }, { id: 2, x: c4b[0], y: c4b[1] }]);
+  await sleep(200);
+  check(JSON.stringify((await debug()).down) === '[60]', `two fingers on the same note hold it once (${(await debug()).down})`);
+  await touch('touchEnd', []);
+  await sleep(200);
+  check((await debug()).down.length === 0, 'and both lifting lets go');
+
+  // A touch in the gap where E# would be still plays a key (no dead gaps).
+  const gap = await evaluate(`(() => { const k = (n, i = 0) => document.querySelectorAll('.key[data-note="' + n + '"]')[i].getBoundingClientRect();
+    const e = k(52), f = k(53), cs = k(49); return [(e.x + e.width / 2 + f.x + f.width / 2) / 2, cs.y + cs.height / 2]; })()`);
+  await touch('touchStart', [{ id: 1, x: gap[0], y: gap[1] }]);
+  await sleep(150);
+  const gapNotes = (await debug()).down;
+  await touch('touchEnd', []);
+  check(gapNotes.length === 1, `a touch in a gap plays the nearest key (${gapNotes})`);
   await until('Burley: the 8-note load test ran', async () => typeof (await debug()).bench === 'number');
   report.burleyTest8 = (await debug()).bench;
 
   const before = (await debug()).range;
   await tapEl('octup');
-  check((await debug()).range === 'C5–C6', `Oct + moves the keys up (${before} -> ${(await debug()).range})`);
+  check((await debug()).range === moved(before, 1), `Oct + moves every bank up (${before} -> ${(await debug()).range})`);
   await tapEl('octdn');
   await tapEl('octdn');
-  check((await debug()).range === 'C3–C4', `Oct - moves them down (${(await debug()).range})`);
+  check((await debug()).range === moved(before, -1), `Oct - moves them down (${(await debug()).range})`);
   await tapEl('octup');
+
+  // The piano keys are still there behind the toggle, and the toggle comes back.
+  const piano = await evaluate(`(() => { const b = document.querySelectorAll('#keymode button')[1].getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
+  await tap(piano[0], piano[1]);
+  d = await debug();
+  check(d.mode === 'piano' && d.range === 'C4–C5', `Keys: Piano shows the piano strip (${d.mode}, ${d.range})`);
+  await playChord('Burley piano', shots && join(shots, 'piano-390x844.png'));
+  const honey = await evaluate(`(() => { const b = document.querySelectorAll('#keymode button')[0].getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
+  await tap(honey[0], honey[1]);
+  check((await debug()).mode === 'honeycomb', 'and back to the honeycomb');
 
   const p0 = (await debug()).preset;
   await tapEl('next');
@@ -269,7 +319,7 @@ try {
   check(d.presetIndex > 1, `previous from the first goes round to the last (${d.presetIndex}: ${d.preset})`);
   await sleep(300);
   report.burleyPresetPlayed = d.preset;
-  await playChord(`Burley "${d.preset}"`);
+  await playChord(`Burley "${d.preset}"`, shots && join(shots, 'honey-390x844-folded.png'));
 
   for (const [i, name] of [[1, 'Cicada'], [2, 'Steeple']]) {
     await evaluate(`document.querySelectorAll('#synths button')[${i}].scrollIntoView()`);
@@ -278,21 +328,30 @@ try {
     await sleep(500);
     d = await debug();
     check(d.synth === name && d.presetIndex === 0, `switch to ${name} (${d.synth}, ${d.preset})`);
+    report[name.toLowerCase() + 'DropsAfterSwitch'] = d.drops && d.dropBase ? d.drops.events - d.dropBase.events : null;
     await evaluate("document.getElementById('reset').click()");
     report[name.toLowerCase()] = (await playChord(`${name} portrait`))?.stats;
     await until(`${name}: the 8-note load test ran`, async () => typeof (await debug()).bench === 'number');
     report[name.toLowerCase() + 'Test8'] = (await debug()).bench;
+    d = await debug();
+    report[name.toLowerCase() + 'DropsAfterChordAndTest'] = d.drops && d.dropBase ? d.drops.events - d.dropBase.events : null;
   }
 
   await phone(844, 390);
-  await until('landscape relayout', async () => (await debug()).range === 'C3–C5');
-  check((await debug()).range === 'C3–C5', 'landscape shows two octaves');
-  await playChord('Steeple landscape', shots && join(shots, 'pocket-844x390.png'));
+  await until('landscape relayout', async () => (await evaluate("document.querySelector('.key.hex').getBoundingClientRect().width")) > 0 && (await debug()).range !== '');
+  await sleep(300);
+  d = await debug();
+  const lhex = await evaluate("document.querySelectorAll('.key.hex').length");
+  check(HONEY_RANGES.includes(d.range) && (lhex === 26 || lhex === 50), `landscape: two banks (${d.range}, ${lhex} keys)`);
+  report.landscape = `${d.range}, ${lhex} keys, hexagons ${(await evaluate("document.querySelector('.key.hex').getBoundingClientRect().width + 3")).toFixed(0)} px wide`;
+  await playChord('Steeple landscape', shots && join(shots, 'honey-844x390.png'));
+  await tapEl('rsum');
 
   const readout = await evaluate(
     "['r-delay','r-load','r-drop','r-rate','r-level','r-state'].map((id) => id + ': ' + document.getElementById(id).textContent + ' | ' + document.getElementById(id + '-s').textContent)",
   );
   console.log('     readout as shown:\n       ' + readout.join('\n       '));
+  console.log('     folded line: ' + (await evaluate("document.getElementById('rsum-t').textContent")));
   check(!readout.some((l) => l.includes('– |')), 'every readout field has a value');
   d = await debug();
   check(d.errors.length === 0, `the page reported no errors (${d.errors})`);

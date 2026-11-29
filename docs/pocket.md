@@ -14,10 +14,41 @@ What it has:
   code and factory presets as the desktop, followed by a safety limiter (ceiling −1 dBFS, no
   added delay) so big chords cannot go past full scale;
 - a synth switcher (Burley, Cicada, Steeple) and preset ‹ › buttons with the preset's name;
-- a multi-touch keyboard filling the lower part of the screen: chords, sliding a finger from key
-  to key, Oct − / Oct + buttons; one octave in portrait, two in landscape (more on a tablet);
-- the readout (below), a **Reset counts** button, the screen kept awake while it is open
-  (Screen Wake Lock, where the browser has it), and the version and commit under the title.
+- a multi-touch keyboard filling the lower part of the screen, the **honeycomb** by default (below),
+  or the earlier piano strip with **Keys: Honeycomb | Piano** (the choice is remembered): chords,
+  sliding a finger from key to key, Oct − / Oct + buttons;
+- the readout (below), which folds to one line after the first note so the keys get the room
+  (tap the line to open or close it; once you have, it stays as you left it); a **Reset counts**
+  button inside it; the screen kept awake while it is open (Screen Wake Lock, where the browser has
+  it); the version and commit under the title.
+
+### The honeycomb keyboard
+
+Hexagonal keys in **banks**. A bank is one octave (or two) as two interlocking lines of
+hexagons: the naturals C D E F G A B C on the lower line, light; the sharps above, dark, each
+nestled between its two naturals. There is no hexagon where a piano has no black key (between
+E and F, and B and C), so the piano's pattern is still there. The Cs are labelled with their octave
+(middle C = C4); held keys light up blue.
+
+Banks are stacked, each continuing where the one below ends; the C at a junction is on both banks
+(playing both sounds it once). There are at least two banks; in portrait, where the width limits
+the size of the hexagons, as many more (up to four) as fit without making them smaller, so the
+screen is not left empty: on a 390×844 phone that is four one-octave banks, C2 to C6, hexagons
+about 46 px (7 mm) wide. In landscape the height limits the size, so there are two banks; each
+spans two octaves when the hexagons stay as large as with one, or at least 69 px (about 11 mm)
+wide, otherwise one octave (an 844×390 phone with the readout folded: one-octave banks C3 to C5,
+hexagons about 67 px wide). When there is height to spare the hexagons are stretched upwards a
+little (up to 1.4×) and the keyboard sits at the bottom, near the thumbs. Oct − / Oct + move every
+bank by an octave.
+
+A touch plays the hexagon whose centre is nearest, so every point of the keyboard plays a key
+(the gaps where a sharp is missing go to the nearest neighbour). Each finger plays one key; a
+finger sliding across the keys plays each hexagon it enters (glissando); two fingers on the same
+note sound it once. (A finger never plays two keys at once: on hexagons this small that would
+mostly give unwanted notes.)
+
+The geometry is in `apps/pocket/src/honey.rs`, plain Rust with its tests; the page only draws the
+hexagons it is given.
 
 No synth editing yet, no recording, no saving.
 
@@ -54,14 +85,15 @@ cross-origin isolation headers are needed (nothing uses shared memory).
 
 ### Tests
 
-- `cargo test -p soundcraft-pocket`: the keyboard layout and touch-to-note mapping, the octave
-  limits, two fingers on one key, the limiter, preset stepping, and each synth playing a note and
+- `cargo test -p soundcraft-pocket`: both keyboard layouts and their touch-to-note mapping (the
+  honeycomb's interlocking, no dead gaps, banks, stretch), the octave limits, two fingers on one key, the limiter, preset stepping, and each synth playing a note and
   an 8-note chord under full scale.
 - `node apps/pocket/tests/browser.mjs [dist/pocket/public] [--shots DIR]` (after
   `cargo xtask pocket`; needs Node 22 and Chrome or Chromium, no packages): opens the site in
   headless Chrome emulating a phone with touch, taps start, plays a three-finger chord and a slide
-  on each synth in portrait and landscape, steps presets and octaves, and checks that sound reached
-  the output, the keys let go, and nothing was logged as an error.
+  on each synth on the honeycomb in portrait and landscape (and once on the piano keys), presses
+  one note on two banks, touches a gap, steps presets and octaves, folds and opens the readout,
+  and checks that sound reached the output, the keys let go, and nothing was logged as an error.
 
 ## Putting it on a phone (GitHub Actions and Vercel)
 
@@ -97,12 +129,15 @@ here (no Vercel account was used), so the first run is the real test of that ste
 
 | Field | What it means | Good / bad |
 |---|---|---|
-| **Delay** | What the browser reports between the audio thread and the speaker: `base` (the browser's own buffering) + `out` (the phone's output path), in milliseconds. "measured" is Chrome's own running average of the delay of the sound actually played, where it reports it. The real touch-to-sound delay is this **plus** the touch screen's own delay (often 10–30 ms on Android) and about one block. | Under ~20 ms feels like an instrument; 20–40 ms is playable for sketching; over ~50 ms feels late. |
-| **Load avg / peak** | How much of each audio block's time the synth takes to render, in the audio thread: the average of the last second and the worst 0.1 s since **Reset counts**. The audio thread only has a millisecond clock, so light loads can read low (even 0 %); heavier loads read truer. **8-note test** is the same synth and preset rendering an 8-note chord on the page's thread, timed with a fine clock, right after each switch: a steady estimate of what a full chord costs. **late blocks**: blocks that certainly took longer than their time. | Under 50 % is comfortable; over ~70 % (or any late blocks) the phone is close to its limit and dropouts will follow. Turns yellow at 40/60 %, red at 70/90 %. |
-| **Dropouts** | Chrome's count of moments the sound card got nothing in time (underruns) since Reset counts, and how many ms of silence it filled in. If the browser does not report them, the late blocks are shown instead with a "?". | Should stay 0 while playing. A dropout when switching presets is expected (the new preset is made in the audio thread). |
+| **Delay** | (Shows "high delay: Bluetooth?" in yellow when the output part is over 100 ms.) What the browser reports between the audio thread and the speaker: `base` (the browser's own buffering) + `out` (the phone's output path), in milliseconds. "measured" is Chrome's own running average of the delay of the sound actually played, where it reports it. The real touch-to-sound delay is this **plus** the touch screen's own delay (often 10–30 ms on Android) and about one block. | Under ~20 ms feels like an instrument; 20–40 ms is playable for sketching; over ~50 ms feels late. |
+| **Load avg / peak** | How much of each audio block's time the synth takes to render, in the audio thread: the average of the last second and the worst 0.1 s since the last synth or preset switch (each sound is measured on its own) or **Reset counts**; "all-time" is the worst since Reset counts, shown when it is higher. The audio thread only has a millisecond clock, so light loads can read low (even 0 %); heavier loads read truer. **8-note test** is the same synth and preset rendering an 8-note chord on the page's thread, timed with a fine clock, right after each switch: a steady estimate of what a full chord costs. **late blocks**: blocks that certainly took longer than their time. | Under 50 % is comfortable; over ~70 % (or any late blocks) the phone is close to its limit and dropouts will follow. Turns yellow at 40/60 %, red at 70/90 %. |
+| **Dropouts** | Chrome's count of moments the sound card got nothing in time (underruns) since the first note (start-up hiccups are not counted) or since Reset counts, as the line says, and how many ms of silence it filled in. If the browser does not report them, the late blocks are shown instead with a "?". | Should stay 0 while playing. Switching **to Cicada**, or between Cicada presets, does cause some (see Known limits). |
 | **Rate / buffer** | The sample rate (Android phones: usually 48 kHz) and the block size the synth renders in (128 frames, about 2.7 ms at 48 kHz); `device ≈` is the browser's buffer worked out from `base` (in frames). | — |
 | **Out / limiter** | The loudest output in the last quarter second (dBFS), and how far the limiter turned it down (now, and the most since Reset counts). | The limiter working now and then on big chords is normal. |
 | **Audio** | `running`, or `suspended` / `interrupted` (the phone paused the sound; tap to resume), or `stalled` (the audio thread stopped answering). Also whether the screen is kept on and how long the last preset switch took in the audio thread. | — |
+
+The folded line shows the delay, load (avg/peak), dropouts, and "Bluetooth?" or the audio state
+when they need attention.
 
 For a go/no-go: play the heaviest presets you care about (Cicada and Steeple, chords of 6–8
 notes) for a minute, then read Load peak, late blocks and Dropouts; and judge the delay by playing
@@ -118,10 +153,17 @@ quick repeated notes.
   USB headphones for the test.
 - The reported delay comes from the browser and phone; some phones report 0 or a rough figure for
   `out`. Trust your ears and the "measured" figure where shown.
-- Switching synth or preset makes the new one in the audio thread; it can click or drop out
-  briefly (the Audio field shows how long it took).
+- Switching synth or preset fades the old sound out (about 10 ms), then makes the new one in the
+  audio thread. Burley and Steeple are made in well under a millisecond; **Cicada builds its
+  wavetables each time** (about 120 ms on a desktop processor, longer on a phone), so switching to
+  Cicada or between Cicada presets causes a burst of dropouts (about 26 counted in headless Chrome
+  here, none for the other two). Not fixed in this step: the cure is to build Cicada once and reuse
+  it, or build it off the audio thread.
+- In landscape, opening or folding the readout changes the keyboard's height, so the banks can
+  change between one and two octaves.
 - Velocity is fixed (100); no sustain pedal; a finger sliding to another key restarts the note
-  there (legato on mono presets).
+  there (legato on mono presets). Nothing here stands in the way of a piano roll later: the
+  keyboard only turns touches into note numbers, and the synth takes notes from anywhere.
 - The first visit downloads about 5.5 MB (the module holds all of FreeDAWm's built-in DSP; Vercel
   sends it compressed, about 2.5 MB). After that the browser keeps it.
 - Tested here only in headless desktop Chrome with phone emulation (no real phone, no real sound

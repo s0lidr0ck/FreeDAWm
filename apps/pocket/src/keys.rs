@@ -1,5 +1,38 @@
-//! The on-screen piano: which keys fit the screen, where each one is, and which note a finger at
-//! a point is on. The page draws the rectangles and asks [`Layout::note_at`] for every touch.
+//! The on-screen keyboard: which keys fit the screen, where each one is, and which note a finger
+//! at a point is on. Two layouts: the honeycomb ([`crate::honey`], the default) and a piano strip.
+//! The page draws the shapes and asks [`Layout::note_at`] for every touch.
+
+/// Which keyboard the page shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Hexagonal keys, two banks stacked ([`crate::honey`]).
+    Honeycomb,
+    /// A strip of piano keys.
+    Piano,
+}
+
+impl Mode {
+    /// The page's number for a mode: 0 honeycomb, anything else piano.
+    pub fn from_code(code: u32) -> Mode {
+        if code == 0 { Mode::Honeycomb } else { Mode::Piano }
+    }
+}
+
+/// The keyboard for `mode` on a `width` × `height` area, `shift` octaves from its usual place
+/// (pulled back to the nearest shift that keeps every key inside MIDI's 0–127; the shift kept
+/// is [`Layout::shift`]).
+pub fn layout(mode: Mode, width: f32, height: f32, shift: i32) -> Layout {
+    match mode {
+        Mode::Honeycomb => crate::honey::layout(width, height, shift),
+        Mode::Piano => {
+            let whites = whites_for(width);
+            let (base, kept) = base_for(whites, shift);
+            let mut l = Layout::new(width, height, base, whites);
+            l.shift = kept;
+            l
+        }
+    }
+}
 
 /// The narrowest a white key is made, in CSS pixels (a fingertip is about 45).
 pub const MIN_WHITE: f32 = 46.0;
@@ -17,7 +50,10 @@ const WHITE_STEPS: [u8; 7] = [0, 2, 4, 5, 7, 9, 11];
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Key {
     pub note: u8,
+    /// A black key (piano) or a sharp (honeycomb).
     pub black: bool,
+    /// A hexagon: (`x`, `y`, `w`, `h`) is its bounding box, its centre is the box's.
+    pub hex: bool,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -49,7 +85,7 @@ pub fn default_base(whites: usize) -> u8 {
 }
 
 /// The note of white key `i` counted from `base`.
-fn white_note(base: u8, i: usize) -> Option<u8> {
+pub(crate) fn white_note(base: u8, i: usize) -> Option<u8> {
     let octave = u8::try_from(i / 7).ok()?;
     let step = *WHITE_STEPS.get(i % 7)?;
     base.checked_add(octave.checked_mul(12)?)?.checked_add(step).filter(|n| *n <= 127)
@@ -72,7 +108,11 @@ pub fn base_for(whites: usize, shift: i32) -> (u8, i32) {
 pub struct Layout {
     pub base: u8,
     pub whites: usize,
-    keys: Vec<Key>,
+    /// The octave shift this layout was made with.
+    pub shift: i32,
+    pub(crate) keys: Vec<Key>,
+    /// For the honeycomb: how to find the nearest hexagon.
+    pub(crate) grid: Option<crate::honey::Grid>,
 }
 
 impl Layout {
@@ -86,7 +126,7 @@ impl Layout {
         let mut keys = Vec::with_capacity(whites * 2);
         for i in 0..whites {
             let Some(note) = white_note(base, i) else { break };
-            keys.push(Key { note, black: false, x: i as f32 * ww, y: 0.0, w: ww, h: height });
+            keys.push(Key { note, black: false, hex: false, x: i as f32 * ww, y: 0.0, w: ww, h: height });
         }
         let bw = ww * BLACK_WIDTH;
         for i in 0..whites.saturating_sub(1) {
@@ -95,9 +135,9 @@ impl Layout {
             if matches!(i % 7, 2 | 6) || note >= 127 {
                 continue;
             }
-            keys.push(Key { note: note + 1, black: true, x: (i + 1) as f32 * ww - bw / 2.0, y: 0.0, w: bw, h: height * BLACK_DEPTH });
+            keys.push(Key { note: note + 1, black: true, hex: false, x: (i + 1) as f32 * ww - bw / 2.0, y: 0.0, w: bw, h: height * BLACK_DEPTH });
         }
-        Layout { base, whites, keys }
+        Layout { base, whites, shift: 0, keys, grid: None }
     }
 
     /// Every key: the white ones left to right, then the black ones.
@@ -105,9 +145,13 @@ impl Layout {
         &self.keys
     }
 
-    /// The note under a finger at (`x`, `y`): a black key where one is (they lie on top), else
-    /// the white key; `None` off the keyboard.
+    /// The note under a finger at (`x`, `y`): on the honeycomb the hexagon whose centre is
+    /// nearest (no dead gaps anywhere on the keyboard); on the piano a black key where one is
+    /// (they lie on top), else the white key. `None` off the keyboard.
     pub fn note_at(&self, x: f32, y: f32) -> Option<u8> {
+        if let Some(g) = &self.grid {
+            return g.nearest(&self.keys, x, y);
+        }
         let mut black = self.keys.iter().filter(|k| k.black);
         if let Some(k) = black.find(|k| k.contains(x, y)) {
             return Some(k.note);

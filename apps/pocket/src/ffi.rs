@@ -8,7 +8,7 @@
 //! right after the call, before calling in again.
 
 use crate::engine::{self, Engine};
-use crate::keys::{self, Layout};
+use crate::keys::{self, Layout, Mode};
 use std::cell::RefCell;
 
 thread_local! {
@@ -197,19 +197,20 @@ pub extern "C" fn bench_done() {
 
 // --- keyboard (the page's instance) -----------------------------------------------------------
 
-/// Lays the keyboard out on `width` × `height` CSS pixels, `shift` octaves from its default
-/// place; returns the number of keys (read them with `keys_ptr`, 6 numbers each).
+/// Lays the keyboard out on `width` × `height` CSS pixels: `mode` 0 the honeycomb, 1 the piano,
+/// `shift` octaves from its usual place. Returns the number of keys; read them with `keys_ptr`,
+/// 6 numbers each: x, y, w, h (the bounding box), note, kind (0 white key, 1 black key,
+/// 2 natural hexagon, 3 sharp hexagon). `layout_shift` is the shift kept.
 #[unsafe(no_mangle)]
-pub extern "C" fn layout(width: f32, height: f32, shift: i32) -> u32 {
-    let whites = keys::whites_for(width);
-    let (base, _) = keys::base_for(whites, shift);
-    let l = Layout::new(width, height, base, whites);
+pub extern "C" fn layout(width: f32, height: f32, shift: i32, mode: u32) -> u32 {
+    let l = keys::layout(Mode::from_code(mode), width, height, shift);
     let n = l.keys().len();
     KEYS.with(|k| {
         if let Ok(mut k) = k.try_borrow_mut() {
             k.clear();
             for key in l.keys() {
-                k.extend_from_slice(&[key.x, key.y, key.w, key.h, f32::from(key.note), if key.black { 1.0 } else { 0.0 }]);
+                let kind = f32::from(u8::from(key.black) + 2 * u8::from(key.hex));
+                k.extend_from_slice(&[key.x, key.y, key.w, key.h, f32::from(key.note), kind]);
             }
         }
     });
@@ -226,11 +227,17 @@ pub extern "C" fn keys_ptr() -> *const f32 {
     KEYS.with(|k| k.try_borrow().map_or(std::ptr::null(), |k| k.as_ptr()))
 }
 
-/// The octave shift the keyboard can take for `width` (the one asked for, or the nearest that
-/// keeps every key inside MIDI's range).
+/// The octave shift the last layout kept (the one asked for, or the nearest that keeps every key
+/// inside MIDI's range).
 #[unsafe(no_mangle)]
-pub extern "C" fn clamp_shift(width: f32, shift: i32) -> i32 {
-    keys::base_for(keys::whites_for(width), shift).1
+pub extern "C" fn layout_shift() -> i32 {
+    LAYOUT.with(|s| s.try_borrow().ok().and_then(|s| s.as_ref().map(|l| l.shift)).unwrap_or(0))
+}
+
+/// The octave shift a layout of `mode` on `width` × `height` would keep for `shift`.
+#[unsafe(no_mangle)]
+pub extern "C" fn clamp_shift(width: f32, height: f32, shift: i32, mode: u32) -> i32 {
+    keys::layout(Mode::from_code(mode), width, height, shift).shift
 }
 
 /// The note under (`x`, `y`) on the last layout, or −1.

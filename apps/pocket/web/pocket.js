@@ -14,6 +14,7 @@
     synth: 0,
     preset: 0,
     shift: 0,
+    mode: 0, // 0 honeycomb, 1 piano
     synths: [],
     ctx: null,
     node: null,
@@ -25,7 +26,11 @@
     statsAt: 0,
     wake: null,
     wakeMsg: 'not asked',
-    dropBase: { events: 0, secs: 0 },
+    // Dropouts count from the first note (start-up hiccups are not playing) or from Reset counts.
+    dropBase: null,
+    dropSince: 'first note',
+    readoutOpen: true,
+    readoutTouched: false, // the player opened or closed it: no more automatic closing
     heard: 0, // loudest sample the analyser saw (tests read it)
     switchMs: null,
     errors: [],
@@ -33,6 +38,23 @@
 
   const text = (len) => decoder.decode(new Uint8Array(x.memory.buffer, x.text_ptr(), len));
   const presetCount = () => x.preset_count(st.synth);
+  const store = {
+    get(k) {
+      try {
+        return localStorage.getItem('pocket.' + k);
+      } catch (_) {
+        return null;
+      }
+    },
+    set(k, v) {
+      try {
+        localStorage.setItem('pocket.' + k, v);
+      } catch (_) {
+        /* private window: not remembered */
+      }
+    },
+  };
+  st.mode = store.get('keys') === 'piano' ? 1 : 0;
 
   function say(go, msg, bad) {
     $('startgo').textContent = go;
@@ -90,16 +112,36 @@
     st.bench = null;
     benchTimer = setTimeout(bench, 400);
   }
+  // It waits while keys are held and works in short slices, so the page never hogs the
+  // processor while you play.
   function bench() {
+    if (down.size > 0) {
+      benchTimer = setTimeout(bench, 500);
+      return;
+    }
     const rate = st.ctx.sampleRate;
-    if (x.bench_prepare(rate, st.synth, st.preset) !== 1) return;
+    const synth = st.synth;
+    const preset = st.preset;
+    if (x.bench_prepare(rate, synth, preset) !== 1) return;
     x.bench_run(20); // the attack, and warm caches
-    const blocks = Math.max(1, Math.round((0.3 * rate) / 128));
-    const t0 = performance.now();
-    x.bench_run(blocks);
-    const spent = performance.now() - t0;
-    x.bench_done();
-    st.bench = spent / ((blocks * 128 * 1000) / rate);
+    let left = Math.max(1, Math.round((0.3 * rate) / 128));
+    const total = left;
+    let spent = 0;
+    const slice = () => {
+      if (synth !== st.synth || preset !== st.preset) return x.bench_done();
+      const n = Math.min(16, left);
+      const t0 = performance.now();
+      x.bench_run(n);
+      spent += performance.now() - t0;
+      left -= n;
+      if (left > 0) {
+        benchTimer = setTimeout(slice, 4);
+        return;
+      }
+      x.bench_done();
+      st.bench = spent / ((total * 128 * 1000) / rate);
+    };
+    slice();
   }
 
   $('prev').addEventListener('click', () => choose(st.synth, x.preset_step(st.synth, st.preset, -1)));
@@ -107,7 +149,7 @@
 
   // --- keyboard ---------------------------------------------------------------------------------
 
-  const keyEls = new Map(); // note -> element
+  const keyEls = new Map(); // note -> its elements (on the honeycomb a C can be on both banks)
   const fingers = new Map(); // pointerId -> note (-1: off the keys)
   const down = new Map(); // note -> fingers on it
 
@@ -118,17 +160,23 @@
   function layoutKeys() {
     if (!x) return;
     const r = kb.getBoundingClientRect();
-    st.shift = x.clamp_shift(r.width, st.shift);
-    const n = x.layout(r.width, r.height, st.shift);
+    const n = x.layout(r.width, r.height, st.shift, st.mode);
+    st.shift = x.layout_shift();
     const f = new Float32Array(x.memory.buffer, x.keys_ptr(), n * 6).slice();
     kb.textContent = '';
+    kb.classList.toggle('honey', st.mode === 0);
     keyEls.clear();
     for (let i = 0; i < n; i++) {
-      const [kx, ky, kw, kh, note, black] = f.subarray(i * 6, i * 6 + 6);
+      const [kx, ky, kw, kh, note, kind] = f.subarray(i * 6, i * 6 + 6);
+      const black = kind === 1 || kind === 3;
+      const hex = kind >= 2;
       const el = document.createElement('div');
-      el.className = black ? 'key black' : 'key white';
+      el.className = (hex ? 'key hex ' : 'key ') + (black ? 'black' : 'white');
       el.dataset.note = String(note);
-      el.style.cssText = `left:${kx}px;top:${ky}px;width:${kw}px;height:${kh}px`;
+      // Hexagons are drawn a little smaller than their cell, so the gaps show; touches use the
+      // whole cell (nearest centre).
+      const g = hex ? 1.5 : 0;
+      el.style.cssText = `left:${kx + g}px;top:${ky + g}px;width:${kw - 2 * g}px;height:${kh - 2 * g}px`;
       if (!black && note % 12 === 0) {
         const lab = document.createElement('span');
         lab.className = 'lab';
@@ -136,12 +184,18 @@
         el.append(lab);
       }
       if (down.get(note)) el.classList.add('down');
-      keyEls.set(note, el);
+      if (!keyEls.has(note)) keyEls.set(note, []);
+      keyEls.get(note).push(el);
       kb.append(el);
     }
     $('range').textContent = text(x.range_name());
-    $('octdn').disabled = x.clamp_shift(r.width, st.shift - 1) === st.shift;
-    $('octup').disabled = x.clamp_shift(r.width, st.shift + 1) === st.shift;
+    $('octdn').disabled = x.clamp_shift(r.width, r.height, st.shift - 1, st.mode) === st.shift;
+    $('octup').disabled = x.clamp_shift(r.width, r.height, st.shift + 1, st.mode) === st.shift;
+    [...$('keymode').children].forEach((b, i) => b.setAttribute('aria-pressed', String(i === st.mode)));
+  }
+
+  function light(note, on) {
+    for (const el of keyEls.get(note) || []) el.classList.toggle('down', on);
   }
 
   function press(note) {
@@ -150,8 +204,8 @@
     down.set(note, c);
     if (c === 1) {
       if (st.node) st.node.port.postMessage({ on: note });
-      const el = keyEls.get(note);
-      if (el) el.classList.add('down');
+      light(note, true);
+      firstNote();
     }
   }
 
@@ -161,18 +215,14 @@
     if (c === 1) {
       down.delete(note);
       if (st.node) st.node.port.postMessage({ off: note });
-      const el = keyEls.get(note);
-      if (el) el.classList.remove('down');
+      light(note, false);
     } else down.set(note, c - 1);
   }
 
   // Fingers still down stay "on the keyboard" but sound nothing until they move to another key.
   function letGoOfKeys() {
     for (const id of fingers.keys()) fingers.set(id, -1);
-    for (const note of down.keys()) {
-      const el = keyEls.get(note);
-      if (el) el.classList.remove('down');
-    }
+    for (const note of down.keys()) light(note, false);
     down.clear();
     if (st.node) st.node.port.postMessage({ panic: 1 });
   }
@@ -207,6 +257,10 @@
     if (!fingers.has(e.pointerId)) return;
     release(fingers.get(e.pointerId));
     fingers.delete(e.pointerId);
+    if (st.foldPending && fingers.size === 0) {
+      st.foldPending = false;
+      if (!st.readoutTouched) showReadout(false);
+    }
   };
   kb.addEventListener('pointerup', lift);
   kb.addEventListener('pointercancel', lift);
@@ -223,7 +277,41 @@
     st.shift += 1;
     layoutKeys();
   });
+  [...$('keymode').children].forEach((b, i) =>
+    b.addEventListener('click', () => {
+      if (st.mode === i) return;
+      letGoOfKeys();
+      st.mode = i;
+      store.set('keys', i === 0 ? 'honeycomb' : 'piano');
+      layoutKeys();
+    }),
+  );
   new ResizeObserver(() => layoutKeys()).observe(kb);
+
+  // The readout folds to one line so the keys get the room; it folds by itself after the first
+  // note (when the fingers lift) unless the player has opened or closed it.
+  function showReadout(open) {
+    st.readoutOpen = open;
+    $('readout').classList.toggle('open', open);
+    $('rsum').setAttribute('aria-expanded', String(open));
+  }
+  $('rsum').addEventListener('click', () => {
+    st.readoutTouched = true;
+    showReadout(!st.readoutOpen);
+  });
+
+  function dropCounts() {
+    const ps = st.ctx && st.ctx.playbackStats;
+    return ps && typeof ps.underrunEvents === 'number' ? { events: ps.underrunEvents, secs: ps.underrunDuration || 0 } : null;
+  }
+
+  function firstNote() {
+    if (st.dropBase === null && st.ctx) {
+      st.dropBase = dropCounts() || { events: 0, secs: 0 };
+      // Folded once every finger is up: the keys move when the readout folds.
+      st.foldPending = !st.readoutTouched;
+    }
+  }
 
   // --- audio --------------------------------------------------------------------------------------
 
@@ -342,9 +430,10 @@
   $('reset').addEventListener('click', () => {
     if (st.node) st.node.port.postMessage({ reset: 1 });
     const ps = st.ctx && st.ctx.playbackStats;
-    if (ps) {
-      st.dropBase = { events: ps.underrunEvents || 0, secs: ps.underrunDuration || 0 };
-      if (typeof ps.resetLatency === 'function') ps.resetLatency();
+    if (ps && typeof ps.resetLatency === 'function') ps.resetLatency();
+    if (st.ctx) {
+      st.dropBase = dropCounts() || { events: 0, secs: 0 };
+      st.dropSince = 'reset';
     }
     st.stats = null;
     st.switchMs = null;
@@ -373,7 +462,12 @@
     const total = base + outL;
     let sub = `base ${ms(base)} + out ${ms(outL)}`;
     if (ps && typeof ps.averageLatency === 'number' && ps.averageLatency > 0) sub += ` · measured ${ms(ps.averageLatency)}`;
-    set('r-delay', total > 0 ? `${ms(total)} ms` : 'not reported', sub);
+    // Bluetooth headphones and speakers report their own long delay as output delay.
+    const high = outL > 0.1;
+    if (high) sub = 'high delay: Bluetooth? · ' + sub;
+    set('r-delay', total > 0 ? `${ms(total)} ms` : 'not reported', sub, high ? 'warn' : '');
+    const sum = [total > 0 ? `${Math.round(total * 1000)} ms` : 'delay ?'];
+    if (high) sum.push('Bluetooth?');
 
     const rate = ctx.sampleRate;
     const s = st.stats;
@@ -385,13 +479,19 @@
       const t = typeof st.bench === 'number' ? st.bench : 0;
       const cls = s.peak >= 0.9 || s.avg >= 0.7 || t >= 0.7 ? 'bad' : s.peak >= 0.6 || s.avg >= 0.4 || t >= 0.4 ? 'warn' : '';
       const b = typeof st.bench === 'number' ? pct(st.bench) : 'testing';
-      set('r-load', `${pct(s.avg)} / ${pct(s.peak)}`, `8-note test ${b} · late blocks ${s.late}`, cls);
+      const all = s.peakAll > s.peak + 0.005 ? ` · all-time ${pct(s.peakAll)}` : '';
+      set('r-load', `${pct(s.avg)} / ${pct(s.peak)}`, `8-note test ${b} · late ${s.late}${all}`, cls);
+      sum.push(`load ${pct(s.avg)}/${pct(s.peak)}`);
       set('r-level', `${db(s.level)} dB`, s.limitMax > 0.05 ? `limiter now ${s.limit.toFixed(1)}, most ${s.limitMax.toFixed(1)} dB` : 'limiter idle');
     }
-    if (ps && typeof ps.underrunEvents === 'number') {
-      const n = ps.underrunEvents - st.dropBase.events;
-      const secs = (ps.underrunDuration || 0) - st.dropBase.secs;
-      set('r-drop', String(n), `${ms(secs)} ms of silence filled in`, n > 0 ? 'bad' : '');
+    const now = dropCounts();
+    if (now && st.dropBase === null) {
+      set('r-drop', '–', 'counted from the first note', '');
+    } else if (now) {
+      const n = now.events - st.dropBase.events;
+      const secs = now.secs - st.dropBase.secs;
+      set('r-drop', String(n), `since ${st.dropSince} · ${ms(secs)} ms filled in`, n > 0 ? 'bad' : '');
+      sum.push(`drops ${n}`);
     } else {
       const late = s ? s.late : 0;
       set('r-drop', `≤ ${late}?`, 'browser does not count them; late blocks shown', late > 0 ? 'warn' : '');
@@ -400,6 +500,9 @@
     const state = ctx.state === 'running' ? (fresh ? 'running' : 'stalled') : ctx.state;
     const sw = st.switchMs === null ? '' : ` · last switch ${st.switchMs} ms`;
     set('r-state', state, st.wakeMsg + sw, state === 'running' ? '' : 'bad');
+    if (state !== 'running') sum.push(state);
+    $('rsum-t').textContent = sum.join(' · ');
+    $('rsum-t').classList.toggle('warn', high);
   }
 
   // --- start-up ------------------------------------------------------------------------------------
@@ -433,6 +536,11 @@
       heard: st.heard,
       stats: st.stats,
       bench: st.bench,
+      mode: st.mode === 0 ? 'honeycomb' : 'piano',
+      shift: st.shift,
+      readoutOpen: st.readoutOpen,
+      drops: dropCounts(),
+      dropBase: st.dropBase,
       errors: st.errors.slice(),
       sampleRate: st.ctx ? st.ctx.sampleRate : 0,
     }),
