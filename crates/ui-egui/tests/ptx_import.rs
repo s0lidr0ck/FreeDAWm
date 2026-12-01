@@ -114,6 +114,10 @@ fn the_file_dialog_lists_the_files_each_import_reads() {
     assert!(lists("file.import_clip_groups", "scgrp"));
     assert!(lists("file.import_dawproject", "dawproject"));
     assert!(lists("session.open", "fdawm"));
+    // Import › Session Data lists session files (both extensions), not bundles or audio.
+    assert_eq!(open_filter("file.import_session_data", &[]).1, ["fdawm", "scraft"]);
+    // Import › Video lists the movies the reader opens (MP4 and QuickTime), not audio files.
+    assert_eq!(open_filter("file.import_video", &[]).1, ["mp4", "m4v", "mov"]);
     // Audio import, and anything without a list of its own, lists the audio files.
     assert!(lists("file.import_audio", "wav") && lists("file.import_audio", "flac"));
     assert_eq!(open_filter("something.else", &["txt"]), ("Files", vec!["txt".to_string()]));
