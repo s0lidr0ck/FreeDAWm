@@ -61,7 +61,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.close_plugin_windows", "Close Plug-in Windows", "", Some("Cmd+Alt+W")),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     ("window.vocal_editor", "Vocal Editor", "Window > Vocal Editor", None),
-    ("window.spectrum", "Tangle", "", None),
+    ("window.spectrum", "Tangle", "", Some("Cmd+8")),
     ("window.vocal_studio", "Vocal Studio", "", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
