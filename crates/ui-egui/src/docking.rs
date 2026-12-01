@@ -61,7 +61,7 @@ impl Panel {
             Self::Clips => "Clips",
             Self::Midi => "MIDI Editor",
             Self::Vocal => "Vocal Editor",
-            Self::Spectrum => "Spectrum",
+            Self::Spectrum => "Tangle",
             Self::Memory => "Memory Locations",
             Self::History => "Undo History",
             Self::Browser => "Plugin Browser",

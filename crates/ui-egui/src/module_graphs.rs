@@ -620,7 +620,7 @@ impl Streams {
 }
 
 /// A new smoothed spectrum of `ring` when it has new samples; cleared while it was never fed.
-/// (CleanQ's analyser frame; the Spectrum editor takes its frames the same way.)
+/// (CleanQ's analyser frame; the Tangle editor takes its frames the same way.)
 pub(crate) fn feed_spectrum(
     spec: &mut Vec<f32>,
     seen: &mut usize,

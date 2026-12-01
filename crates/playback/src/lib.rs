@@ -693,7 +693,7 @@ pub fn ara_board() -> Arc<soundcraft_mix::ara::AraBoard> {
     BOARD.get_or_init(|| Arc::new(soundcraft_mix::ara::AraBoard::default())).clone()
 }
 
-/// The Spectrum editor's taps (one per process, made on first use off the audio thread): every
+/// The Tangle editor's taps (one per process, made on first use off the audio thread): every
 /// live engine feeds them while the editor is open; offline renders never do (see
 /// `soundcraft_mix::spectrum_tap`). They are never freed, so the audio thread never drops them.
 pub fn spectrum_taps() -> &'static soundcraft_mix::spectrum_tap::SpectrumTaps {

@@ -1167,7 +1167,7 @@ pub struct MixEngine {
     retired_links: Vec<Arc<LinkSlab>>,
     /// The armed Scout capture (see [`MixEngine::arm_scout`]).
     scout: Option<Box<scout::ScoutRig>>,
-    /// The Spectrum editor's taps (live engines only: [`MixEngine::set_spectrum_taps`]).
+    /// The Tangle editor's taps (live engines only: [`MixEngine::set_spectrum_taps`]).
     spectrum: Option<&'static spectrum_tap::SpectrumTaps>,
     /// The taps are attached and the editor is open, as read at the start of this block.
     spectrum_on: bool,
@@ -1447,7 +1447,7 @@ impl MixEngine {
         None
     }
 
-    /// Attaches the Spectrum editor's taps (the live engines do; offline renders never): while
+    /// Attaches the Tangle editor's taps (the live engines do; offline renders never): while
     /// the editor is open each shown strip and the master feed their mono sum into its slot (see
     /// [`spectrum_tap`]). The taps live for the whole process, so nothing is dropped here.
     pub fn set_spectrum_taps(&mut self, taps: Option<&'static spectrum_tap::SpectrumTaps>) {
@@ -2477,7 +2477,7 @@ impl MixEngine {
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
         let frames = frames.min(self.max_block);
-        // One atomic load a block: closed, the Spectrum editor costs nothing more.
+        // One atomic load a block: closed, the Tangle editor costs nothing more.
         self.spectrum_on = self.spectrum.is_some_and(spectrum_tap::SpectrumTaps::is_active);
         let stopped = self.monitor_only;
         // Stopped, the transport stays where it is: the same block again is no seek (a held live

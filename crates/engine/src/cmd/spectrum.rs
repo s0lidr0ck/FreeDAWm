@@ -1,4 +1,4 @@
-//! The Spectrum editor's view state, kept with the session as `edit` flags (as the Mix window's
+//! The Tangle editor's view state, kept with the session as `edit` flags (as the Mix window's
 //! `mix.pitch_expanded` is): which tracks' curves it shows, whether it follows the Edit window's
 //! track selection instead, and whether it shows its stereo scope. None of these is an undo step (a view
 //! setting); sessions saved before the editor existed have none of the flags and load with the
@@ -24,7 +24,7 @@ pub const MAX_VISIBLE: usize = 24;
 
 /// Why a curve cannot be switched on at [`MAX_VISIBLE`].
 pub fn cap_reason() -> String {
-    format!("The Spectrum shows at most {MAX_VISIBLE} curves at once: hide one first")
+    format!("Tangle shows at most {MAX_VISIBLE} curves at once: hide one first")
 }
 
 /// What one curve of the editor stands for.
@@ -96,55 +96,55 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
             noundo "spectrum.show",
-            "Show in Spectrum",
+            "Show in Tangle",
             [],
             None,
-            "{track? | tracks? | master?: true | section?: \"tracks\"|\"buses\"|\"master\", shown?: bool} → {shown, curves: n, capped?}. Shows (true) or hides (false) these curves in the Spectrum editor; without `shown` it flips the first one's state and gives it to every one named. A section shows as many of its curves as the cap leaves room for (`capped` then true). Without `track`/`tracks`/`master`/`section`, the selected tracks. Saved in the session; not an undo step (a view setting).",
+            "{track? | tracks? | master?: true | section?: \"tracks\"|\"buses\"|\"master\", shown?: bool} → {shown, curves: n, capped?}. Shows (true) or hides (false) these curves in the Tangle editor; without `shown` it flips the first one's state and gives it to every one named. A section shows as many of its curves as the cap leaves room for (`capped` then true). Without `track`/`tracks`/`master`/`section`, the selected tracks. Saved in the session; not an undo step (a view setting).",
             always,
             show_cmd
         ),
         cmd!(
             noundo "spectrum.show_all",
-            "Show All in Spectrum",
+            "Show All in Tangle",
             [],
             None,
-            "{} → {curves: n}. Shows every track's curve (and the master's) in the Spectrum editor, and stops it following the selection. Not an undo step.",
+            "{} → {curves: n}. Shows every track's curve (and the master's) in the Tangle editor, and stops it following the selection. Not an undo step.",
             always,
             |e, _| set_all(e, true)
         ),
         cmd!(
             noundo "spectrum.hide_all",
-            "Hide All in Spectrum",
+            "Hide All in Tangle",
             [],
             None,
-            "{} → {curves: n}. Hides every curve in the Spectrum editor, and stops it following the selection. Not an undo step.",
+            "{} → {curves: n}. Hides every curve in the Tangle editor, and stops it following the selection. Not an undo step.",
             always,
             |e, _| set_all(e, false)
         ),
         cmd!(
             noundo "spectrum.only_selected",
-            "Spectrum: Only Selected Tracks",
+            "Tangle: Only Selected Tracks",
             [],
             None,
-            "{on?: bool} → {on}. The Spectrum editor shows only the tracks selected in the Edit window (and follows the selection), whatever each track's own switch says; off, the switches decide again. Without `on` it flips. Not an undo step.",
+            "{on?: bool} → {on}. The Tangle editor shows only the tracks selected in the Edit window (and follows the selection), whatever each track's own switch says; off, the switches decide again. Without `on` it flips. Not an undo step.",
             always,
             |e, p| flag_cmd(e, p, "spectrum.only_selected", ONLY_SELECTED)
         ),
         cmd!(
             noundo "spectrum.scope",
-            "Spectrum: Stereo Scope",
+            "Tangle: Stereo Scope",
             [],
             None,
-            "{on?: bool} → {on}. Shows (or hides) the Spectrum editor's stereo scope beside the graph: each shown track's left and right as a vectorscope, in its curve's colour and line. Without `on` it flips. Not an undo step.",
+            "{on?: bool} → {on}. Shows (or hides) the Tangle editor's stereo scope beside the graph: each shown track's left and right as a vectorscope, in its curve's colour and line. Without `on` it flips. Not an undo step.",
             always,
             |e, p| flag_cmd(e, p, "spectrum.scope", SCOPE)
         ),
         cmd!(
             noundo "spectrum.tilt",
-            "Spectrum: Tilt",
+            "Tangle: Tilt",
             [],
             None,
-            "{on?: bool} → {on}. Tilts the Spectrum editor's drawn curves up 4.5 dB an octave about 1 kHz (off by default; the pointer's reading stays untilted). Without `on` it flips. Saved in the session; not an undo step.",
+            "{on?: bool} → {on}. Tilts the Tangle editor's drawn curves up 4.5 dB an octave about 1 kHz (off by default; the pointer's reading stays untilted). Without `on` it flips. Saved in the session; not an undo step.",
             always,
             |e, p| flag_cmd(e, p, "spectrum.tilt", TILT)
         ),
@@ -360,7 +360,7 @@ mod tests {
         e.execute("spectrum.show", &json!({"track": a.0, "shown": true})).unwrap();
         assert!(!e.session().edit.flags.iter().any(|f| f.ends_with(&format!(".{}", a.0))));
         // Not an undo step.
-        assert!(e.undo_label().is_none_or(|l| !l.contains("Spectrum")), "{:?}", e.undo_label());
+        assert!(e.undo_label().is_none_or(|l| !l.contains("Tangle")), "{:?}", e.undo_label());
     }
 
     #[test]

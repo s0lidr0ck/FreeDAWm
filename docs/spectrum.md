@@ -1,13 +1,15 @@
-# Spectrum
+# Tangle
 
-The Spectrum editor draws the live frequency spectrum of your tracks in one shared graph, each
+The Tangle editor draws the live frequency spectrum of your tracks in one shared graph, each
 track's curve in its own colour, so you can see which tracks crowd the same
 frequency range: a kick and a bass fighting over 60 to 100 Hz, two guitars stacked in the
-low mids. Open it with **Window › Editors › Spectrum** (also in Search), or the **SPECTRUM** tab of
+low mids. Open it with **Window › Editors › Tangle** (also in Search), or the **TANGLE** tab of
 the lower dock's strip. It is a tab of the lower dock beside the Vocal and MIDI editors, and can
 be moved, floated or closed like them.
 
-"Spectrum" is a working name.
+It shows where tracks tangle in frequency. Until 2026-12-01 it was called Spectrum; the
+Spectrum meter plug-in (Insert › Utilities › Spectrum, one track's spectrum inside its chain) is
+a different thing and keeps its name.
 
 ## What it shows
 
@@ -111,6 +113,7 @@ The audio thread only copies samples; the analysis is done by the window.
   frame. In a dock too small to fit it beside the graph it is not drawn and costs nothing; its
   button says why.
 
-For agents and scripts the commands are `window.spectrum`, `spectrum.show`
+For agents and scripts the commands keep their earlier ids (sessions, scripts and layouts saved
+before the rename keep working): `window.spectrum`, `spectrum.show`
 (`{track | tracks | master: true | section: "tracks" | "buses" | "master", shown?}`), `spectrum.show_all`, `spectrum.hide_all`,
 `spectrum.only_selected`, `spectrum.scope` and `spectrum.tilt` (each `{on?}`).
