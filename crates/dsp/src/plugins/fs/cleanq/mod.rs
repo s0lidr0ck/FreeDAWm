@@ -37,6 +37,20 @@
 //!   ~1e-38, far under the fidelity bar; `silence_tail_is_cheap` guards the CPU side.
 //! - No tail (`getTailLengthSeconds` is 0). Preset dirty-tracking, guides, the capture and the
 //!   editor are UI-only.
+//!
+//! FreeDAWm additions (not in the C++), after the C++ parameters so its order is kept:
+//! - **Key input** ([`Plugin::process_with_sidechain`]): each band has a `Listen` switch
+//!   (`b01_listen` .. `b24_listen`, Self / Key, Self by default). A dynamic band on Key runs its
+//!   own detector band-pass (centred on the band's frequency, its Q) over the key instead of the
+//!   track, so a kick keying a 60 Hz bass band reacts to the kick's energy around 60 Hz. The
+//!   key is read in the band's place, as Comp reads it in its channel mode: Stereo takes the
+//!   louder side of the key, Left / Right that side, Mid / Side the key's mid or side. The host
+//!   gives one key buffer per channel (a mono source keys both sides alike, so its side is
+//!   silent: a Side band on Key needs a stereo source with a difference between its sides).
+//!   With no key routed a band on Key does nothing dynamic (it stays at its static gain); it
+//!   never falls back to the track. Bands on Self are untouched, sample for sample.
+//! - The key lines up with the audio it controls in every setting: the EQ itself has no
+//!   latency, and the dynamic ceiling's frame delay comes after it, on the already-keyed audio.
 
 pub mod clean_q_capture;
 pub mod clean_q_ceiling;
@@ -45,7 +59,11 @@ pub mod clean_q_dsp;
 pub mod clean_q_dyn_ceiling;
 pub mod clean_q_guide_templates;
 pub mod clean_q_guides;
+#[cfg(test)]
+mod key_tests;
 mod presets;
+#[cfg(test)]
+mod self_reference;
 
 use std::sync::Arc;
 
@@ -107,11 +125,25 @@ pub const C_MAX_CUT: usize = FIRST_CEIL_PARAM + 3;
 pub const C_ATTACK: usize = FIRST_CEIL_PARAM + 4;
 pub const C_RELEASE: usize = FIRST_CEIL_PARAM + 5;
 pub const C_DELTA: usize = FIRST_CEIL_PARAM + 6;
-pub const NUM_HOST_PARAMS: usize = FIRST_CEIL_PARAM + 7; // 254
+/// The C++ layout ends here (254 values); FreeDAWm's own parameters follow.
+pub const NUM_CPP_PARAMS: usize = FIRST_CEIL_PARAM + 7; // 254
+/// Each band's `Listen` switch (Self / Key), band 1 first: FreeDAWm's, after the C++ layout.
+pub const FIRST_LISTEN_PARAM: usize = NUM_CPP_PARAMS;
+pub const NUM_HOST_PARAMS: usize = FIRST_LISTEN_PARAM + q::NUM_BANDS; // 278
+
+/// `Listen` choice: the band's detector hears the track itself.
+pub const LISTEN_SELF: f32 = 0.0;
+/// `Listen` choice: the band's detector hears the sidechain key.
+pub const LISTEN_KEY: f32 = 1.0;
 
 /// Host parameter index for one band field.
 pub const fn band_param(slot: usize, field: usize) -> usize {
     NUM_GLOBAL_PARAMS + slot * NUM_BAND_FIELDS + field
+}
+
+/// Host parameter index of one band's `Listen` switch.
+pub const fn listen_param(slot: usize) -> usize {
+    FIRST_LISTEN_PARAM + slot
 }
 
 /// Folds the host's 247 unpacked band and global values into the 127 the DSP speaks (the dynamic
@@ -184,6 +216,7 @@ const fn ranged(id: &'static str, name: &'static str, min: f32, max: f32, defaul
 const ON_CHOICES: [&str; 3] = ["Off", "Bypassed", "Active"];
 const TYPE_CHOICES: [&str; 7] = ["Bell", "Low Shelf", "High Shelf", "Low Cut", "High Cut", "Notch", "Band Pass"];
 const PLACE_CHOICES: [&str; 5] = ["Stereo", "Left", "Right", "Mid", "Side"];
+const LISTEN_CHOICES: [&str; 2] = ["Self", "Key"];
 const SLOPE_CHOICES: [&str; 8] = ["6 dB/oct", "12 dB/oct", "18 dB/oct", "24 dB/oct", "36 dB/oct", "48 dB/oct", "72 dB/oct", "96 dB/oct"];
 const SOLO_CHOICES: [&str; 25] = [
     "None", "Band 1", "Band 2", "Band 3", "Band 4", "Band 5", "Band 6", "Band 7", "Band 8", "Band 9", "Band 10", "Band 11", "Band 12", "Band 13",
@@ -191,7 +224,7 @@ const SOLO_CHOICES: [&str; 25] = [
 ];
 
 /// The table, built in declaration order like `getParamDefs()`: the seven globals, band 1..24 x ten
-/// fields, then the dynamic ceiling's seven.
+/// fields, then the dynamic ceiling's seven; then FreeDAWm's: each band's `Listen` switch.
 macro_rules! cleanq_params {
     ($( ($tag:literal, $num:literal) ),* $(,)?) => {
         [
@@ -223,11 +256,15 @@ macro_rules! cleanq_params {
             ranged("ceilAttack", "Ceiling Attack", 1.0, 100.0, 5.0, Unit::Ms, "Ceiling"),
             ranged("ceilRelease", "Ceiling Release", 20.0, 1000.0, 120.0, Unit::Ms, "Ceiling"),
             fs_toggle("ceilDelta", "Ceiling Delta", 0.0, "Ceiling"),
+            $(
+                fs_choice(concat!("b", $tag, "_listen"), concat!("B", $num, " Listen"), LISTEN_SELF, concat!("Band ", $num), &LISTEN_CHOICES),
+            )*
         ]
     };
 }
 
-/// Parameters in the C++ order (`Parameters.h`), ids, ranges and defaults verbatim.
+/// Parameters in the C++ order (`Parameters.h`), ids, ranges and defaults verbatim, then
+/// FreeDAWm's own (each band's `Listen`).
 pub static CLEANQ_PARAMS: [ParamInfo; NUM_HOST_PARAMS] = cleanq_params!(
     ("01", 1),
     ("02", 2),
@@ -263,7 +300,7 @@ pub static CLEANQ_INFO: PluginInfo = PluginInfo {
     params: &CLEANQ_PARAMS,
     is_instrument: false,
     audiosuite: false,
-    sidechain: false,
+    sidechain: true,
     link: None,
     references: 0,
     midi_out: false,
@@ -511,8 +548,9 @@ impl CleanQ {
 }
 
 impl CleanQ {
-    /// `processBlock`: the engine, then the dynamic ceiling after everything else.
-    fn process_block(&mut self, io: &mut [Vec<f32>], frames: usize) {
+    /// `processBlock`: the engine, then the dynamic ceiling after everything else. `key`: the
+    /// sidechain (FreeDAWm), `None` when no source is routed.
+    fn process_block(&mut self, io: &mut [Vec<f32>], frames: usize, key: Option<&[Vec<f32>]>) {
         let nc = self.channels.min(io.len());
         if nc == 0 {
             return;
@@ -520,7 +558,10 @@ impl CleanQ {
         self.processed = true;
 
         self.push_params();
-        self.dsp.process(io, nc, frames);
+        for slot in 0..q::NUM_BANDS {
+            self.dsp.set_listen_key(slot, self.p.v(listen_param(slot)) > 0.5f32);
+        }
+        self.dsp.process_keyed(io, nc, frames, key);
         flush_non_finite(io, nc, frames);
 
         // ---- the dynamic ceiling, after everything else
@@ -599,7 +640,12 @@ impl Plugin for CleanQ {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        self.process_block(io, frames);
+        self.process_block(io, frames, None);
+        self.publish_live();
+    }
+
+    fn process_with_sidechain(&mut self, io: &mut [Vec<f32>], frames: usize, key: Option<&[Vec<f32>]>) {
+        self.process_block(io, frames, key);
         self.publish_live();
     }
     fn latency(&self) -> usize {
@@ -704,16 +750,21 @@ mod tests {
 
     #[test]
     fn table_matches_the_cpp_order_and_defaults() {
-        assert_eq!(CLEANQ_PARAMS.len(), 254);
+        assert_eq!(CLEANQ_PARAMS.len(), 278);
         let ids: Vec<&str> = CLEANQ_PARAMS.iter().map(|p| p.id).collect();
         assert_eq!(ids[..7], ["outGain", "bypass", "invert", "solo", "autoGain", "dynAttack", "dynRelease"]);
         assert_eq!(ids[7..17], ["b01_on", "b01_type", "b01_place", "b01_slope", "b01_dyn", "b01_freq", "b01_gain", "b01_q", "b01_thr", "b01_range"]);
         assert_eq!(ids[band_param(23, F_RANGE)], "b24_range");
-        assert_eq!(ids[247..], ["ceilOn", "ceilThr", "ceilAmount", "ceilMaxCut", "ceilAttack", "ceilRelease", "ceilDelta"]);
+        assert_eq!(ids[247..254], ["ceilOn", "ceilThr", "ceilAmount", "ceilMaxCut", "ceilAttack", "ceilRelease", "ceilDelta"]);
+        // FreeDAWm's after the C++ layout: each band's Listen, Self by default.
+        assert_eq!((ids[listen_param(0)], ids[listen_param(23)]), ("b01_listen", "b24_listen"));
+        assert_eq!(CLEANQ_PARAMS[listen_param(4)].default, LISTEN_SELF);
+        assert_eq!(CLEANQ_PARAMS[listen_param(4)].choices, ["Self", "Key"]);
+        assert_eq!((CLEANQ_PARAMS[listen_param(4)].name, CLEANQ_PARAMS[listen_param(4)].group), ("B5 Listen", "Band 5"));
         let mut unique = ids.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 254);
+        assert_eq!(unique.len(), 278);
         assert_eq!(CLEANQ_PARAMS[G_DYN_ATTACK].default, 0.540725);
         assert_eq!(CLEANQ_PARAMS[G_DYN_RELEASE].default, 0.433677);
         assert_eq!(CLEANQ_PARAMS[band_param(4, F_THRESHOLD)].default, -20.0);

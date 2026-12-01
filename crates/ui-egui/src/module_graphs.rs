@@ -746,6 +746,11 @@ pub fn cq_param_id(slot: usize, field: usize) -> &'static str {
     CLEANQ_PARAMS.get(cq::band_param(slot, field)).map_or("", |p| p.id)
 }
 
+/// The id of CleanQ band `slot`'s Listen switch (Self / Key).
+pub fn cq_listen_id(slot: usize) -> &'static str {
+    CLEANQ_PARAMS.get(cq::listen_param(slot)).map_or("", |p| p.id)
+}
+
 /// A cached CleanQ curve: the hash of what it was computed from, and the curve.
 type CurveCache = (u64, std::sync::Arc<Vec<f32>>);
 
