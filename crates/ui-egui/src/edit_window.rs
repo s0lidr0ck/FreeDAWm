@@ -2035,11 +2035,12 @@ fn folder_block_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane
             continue;
         }
         let mode_at = |p: Pos2| {
-            let near = |x: f32| (p.x - x).abs() < 6.0;
+            // The same trim zone as a clip's.
+            let edge = edge_under(p.x, x0, x1);
             match tool {
                 Tool::Trim => Some(if (p.x - x0) < (x1 - p.x) { BlockDrag::TrimStart } else { BlockDrag::TrimEnd }),
-                _ if near(x0) => Some(BlockDrag::TrimStart),
-                _ if near(x1) => Some(BlockDrag::TrimEnd),
+                _ if edge == Some(true) => Some(BlockDrag::TrimStart),
+                _ if edge == Some(false) => Some(BlockDrag::TrimEnd),
                 Tool::Smart if p.y < lane.center().y => None,
                 _ => Some(BlockDrag::Move),
             }
@@ -3786,17 +3787,7 @@ fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, 
         None
     };
     let upper = origin.y < lane.center().y;
-    let near_edge = |c: &Clip| -> Option<bool> {
-        let xs = x_of(&s, tl, c.start);
-        let xe = x_of(&s, tl, c.end());
-        if (origin.x - xs).abs() < 6.0 {
-            Some(true)
-        } else if (origin.x - xe).abs() < 6.0 {
-            Some(false)
-        } else {
-            None
-        }
-    };
+    let near_edge = |c: &Clip| edge_under(origin.x, x_of(&s, tl, c.start), x_of(&s, tl, c.end()));
     // Effective tool under the Smart tool; on a breakpoint every tool that edits one grabs it.
     let eff = match tool {
         _ if point_hit.is_some() || clip_point_hit.is_some() || gain_point.is_some() => Tool::Grabber,
@@ -4806,6 +4797,28 @@ fn move_delta(plan: &DragPlan, s: &Session, from: TrackId, raw: Samples, flip: b
         ops::grid_delta(s, c, raw, mode == EditMode::GridRelative)
     } else {
         raw
+    }
+}
+
+/// How far either side of a clip's edge a press trims it, in points.
+const TRIM_ZONE: f32 = 10.0;
+
+/// The trim zone of a clip `width` points wide on screen: [`TRIM_ZONE`], but never more than a
+/// third of the clip, so a short clip keeps a middle that moves it.
+fn trim_zone(width: f32) -> f32 {
+    TRIM_ZONE.min(width.max(0.0) / 3.0)
+}
+
+/// Which edge of a clip drawn from `xs` to `xe` a press at `x` grabs: `Some(true)` its start,
+/// `Some(false)` its end, `None` neither.
+fn edge_under(x: f32, xs: f32, xe: f32) -> Option<bool> {
+    let zone = trim_zone(xe - xs);
+    if (x - xs).abs() < zone {
+        Some(true)
+    } else if (x - xe).abs() < zone {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -5879,6 +5892,28 @@ mod tests {
         fade_shot(&mut h, "light-headers");
         h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
         h.run_steps(2);
+    }
+
+    #[test]
+    fn the_trim_zone_is_ten_points_but_leaves_a_short_clip_a_middle_to_move_by() {
+        // A wide clip: 10 points either side of each edge trims; further in moves.
+        assert_eq!(trim_zone(300.0), 10.0);
+        assert_eq!(edge_under(109.0, 100.0, 400.0), Some(true));
+        assert_eq!(edge_under(91.0, 100.0, 400.0), Some(true));
+        assert_eq!(edge_under(111.0, 100.0, 400.0), None);
+        assert_eq!(edge_under(391.0, 100.0, 400.0), Some(false));
+        assert_eq!(edge_under(409.0, 100.0, 400.0), Some(false));
+        // A short one: a third of its width, so its middle third still moves it.
+        assert_eq!(trim_zone(24.0), 8.0);
+        assert_eq!(edge_under(107.0, 100.0, 124.0), Some(true));
+        assert_eq!(edge_under(112.0, 100.0, 124.0), None, "the middle of a short clip moves it");
+        assert_eq!(edge_under(117.0, 100.0, 124.0), Some(false));
+        for w in [0.0, 1.0, 3.0, 9.0, 29.0, 30.0, 31.0, 1000.0] {
+            let z = trim_zone(w);
+            assert!(z <= 10.0 && z <= w / 3.0 + 1e-6, "{w}: {z}");
+            assert_eq!(edge_under(100.0 + w / 2.0, 100.0, 100.0 + w), None, "{w}: the middle moves");
+        }
+        assert_eq!(trim_zone(-5.0), 0.0);
     }
 
     #[test]
