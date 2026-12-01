@@ -477,6 +477,9 @@ fn mono_and_wide_buffers() {
 
 #[test]
 fn silence_tail_is_cheap() {
+    // Under flush-to-zero, as every host thread runs plug-ins (the mix, the audio callback, offline
+    // renders: `soundcraft_mix` and `soundcraft_playback` test that they do).
+    let _fpu = soundcraft_sysmem::FlushDenormals::new();
     let mut cases = Vec::new();
     for source in 0..7 {
         let time = |signal_s: usize, silence_s: usize| {
@@ -1030,6 +1033,9 @@ fn attack_time_extremes_still_boost() {
 
 #[test]
 fn a_minute_of_silence_stays_cheap() {
+    // Under flush-to-zero, as every host thread runs plug-ins (the mix, the audio callback, offline
+    // renders: `soundcraft_mix` and `soundcraft_playback` test that they do).
+    let _fpu = soundcraft_sysmem::FlushDenormals::new();
     // Fix round 1. The one-pole states flush to 0 below 1e-30, so after a note a minute of
     // silence costs no more than a minute of signal (no denormal crawl), and the gains land on
     // 0 dB exactly: the output is the delayed input again, bit for bit.
