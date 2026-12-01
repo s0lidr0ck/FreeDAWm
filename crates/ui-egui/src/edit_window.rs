@@ -1074,8 +1074,13 @@ fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, 
     // Lower layers first (Options › Overlap › Layer), so the clip heard is the one on top.
     let mut shown: Vec<&Clip> = track.clips().iter().filter(|c| c.range().overlaps(&view)).collect();
     shown.sort_by_key(|c| c.layer);
+    // A clip being moved or trimmed is drawn where it goes by `overlay`; its place here dims.
+    let left = left_behind(ui.ctx(), &s, app.engine.revision, app.gesture.as_ref());
+    let mut faded = painter.clone();
+    faded.multiply_opacity(LEFT_BEHIND_OPACITY);
+    let look = if auto_view.is_some() { ClipLook::Dim } else { ClipLook::Plain };
     for clip in shown {
-        draw_clip(app, &painter, &s, track, clip, tl, lane, auto_view.is_some());
+        draw_clip(app, if left.contains(&clip.id) { &faded } else { &painter }, &s, track, clip, tl, lane, look);
     }
     // A closed folder's lane shows its members' clips as blocks: a selection on it edits them all.
     if track.is_folder() && !track.folder_open {
@@ -1264,7 +1269,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text_dim);
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         for c in &pl.clips {
-            draw_clip(app, &painter, &s, track, c, tl, lane, false);
+            draw_clip(app, &painter, &s, track, c, tl, lane, ClipLook::Plain);
         }
         let resp = ui.interact(lane, ui.id().with(("pl_lane", track.id.0, i)), Sense::click());
         if resp.clicked()
@@ -2672,7 +2677,20 @@ fn grid_veil(line: Color32, bg: Color32) -> Color32 {
     }
 }
 
-fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, clip: &Clip, tl: Rect, lane: Rect, dim: bool) {
+/// How a clip is drawn: as itself, dimmed under an automation lane, or as the live preview of a
+/// drag or trim (no handles, badges or tooltips; a spectral track's preview is a waveform, so a
+/// moving clip never asks for new analysis).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipLook {
+    Plain,
+    Dim,
+    Preview,
+}
+
+fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, clip: &Clip, tl: Rect, lane: Rect, look: ClipLook) {
+    let dim = look == ClipLook::Dim;
+    // Handles, badges and hover tips belong to the clip where it is, not to a preview of it.
+    let quiet = look != ClipLook::Plain;
     let x0 = x_of(s, tl, clip.start);
     let x1 = x_of(s, tl, clip.end()).max(x0 + 1.0);
     let r = Rect::from_min_max(pos2(x0, lane.min.y + 1.0), pos2(x1, lane.max.y - 1.0));
@@ -2714,7 +2732,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
     let body_r = Rect::from_min_max(pos2(r.min.x, r.min.y + name_h), r.max);
     let vis = body_r.intersect(lane);
     // The waveform and fade curve share the same temporary envelope every frame.
-    let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !dim));
+    let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !quiet));
     match &clip.content {
         _ if track.view == "blocks" => {}
         ClipContent::Audio { source, .. } => {
@@ -2728,7 +2746,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
                         preview = Clip { fade_in, fade_out, ..clip.clone() };
                         &preview
                     };
-                    if track.view == "spectral" {
+                    if track.view == "spectral" && look != ClipLook::Preview {
                         let pass = painter.ctx().cumulative_pass_nr();
                         crate::spectral::draw(&painter.with_clip_rect(vis), s, tl, shown, audio, pass, body_r);
                         if crate::spectral::pending() {
@@ -2773,7 +2791,8 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
         }
     }
     let prev = crossfade_partner(track, clip);
-    if s.edit.flag("waveform.overlapped_crossfades")
+    if !quiet
+        && s.edit.flag("waveform.overlapped_crossfades")
         && track.view != "blocks"
         && let Some(prev) = prev
         && let ClipContent::Audio { source, .. } = &prev.content
@@ -2825,7 +2844,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
             painter.add(Shape::convex_polygon(vec![pos2(x - 4.0, y), pos2(x + 4.0, y), pos2(x, y + 6.0)], col, Stroke::NONE));
         }
     }
-    if !dim && let (Some(b), Some(text)) = (clean_badge(s, tl, lane, clip), clean_badge_text(s, clip)) {
+    if !quiet && let (Some(b), Some(text)) = (clean_badge(s, tl, lane, clip), clean_badge_text(s, clip)) {
         let on = clip.clean_alt().is_some_and(|k| !k.bypass);
         let fill = if s.clean_missing(clip) {
             Color32::from_rgba_unmultiplied(200, 120, 20, 230)
@@ -2838,19 +2857,19 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
         painter.text(b.center(), Align2::CENTER_CENTER, text, bold(8.5), Color32::from_rgb(240, 240, 240));
     }
     // The pitch view paints the badge over its line instead (`track_row`).
-    if !dim
+    if !quiet
         && track.view != "pitch"
         && let Some((b, text)) = crate::vocal_track::tuned_badge(painter.ctx(), s, tl, lane, clip)
     {
         crate::vocal_track::paint_badge(painter, b, text);
     }
-    if !dim && let Some(icon) = clip_gain_icon(s, tl, lane, clip) {
+    if !quiet && let Some(icon) = clip_gain_icon(s, tl, lane, clip) {
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 200);
         painter.line_segment([pos2(icon.center().x, icon.min.y), pos2(icon.center().x, icon.max.y)], Stroke::new(1.0, col));
         painter.rect_filled(Rect::from_center_size(pos2(icon.center().x, icon.center().y + 2.0), vec2(icon.width(), 3.0)), 1.0, col);
         painter.text(pos2(icon.max.x + 3.0, icon.center().y), Align2::LEFT_CENTER, format!("{:+.1} dB", clip.gain_db), regular(9.5), col);
     }
-    if !dim && let Some(hr) = clip_gain_handle(s, tl, lane, track, clip) {
+    if !quiet && let Some(hr) = clip_gain_handle(s, tl, lane, track, clip) {
         let text_col = Color32::from_rgb(12, 12, 12);
         painter.rect(hr, 1.0, body, Stroke::new(1.0, text_col), StrokeKind::Inside);
         painter.line_segment([pos2(hr.min.x + 2.0, hr.center().y), pos2(hr.max.x - 2.0, hr.center().y)], Stroke::new(1.5, text_col));
@@ -2867,13 +2886,13 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
-        if !dim && s.edit.tool == Tool::Smart && AutoParam::parse(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
+        if !quiet && s.edit.tool == Tool::Smart && AutoParam::parse(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
             let col = Color32::from_rgba_unmultiplied(255, 255, 255, if active || hovered { 230 } else { 200 });
             painter.with_clip_rect(vis).circle(midpoint, 3.5, body, Stroke::new(1.0, col));
         }
     }
     // The fade-out of the clip this one crossfades with, drawn over the overlap.
-    if let Some(c) = prev.filter(|c| c.fade_out.len > 0) {
+    if let Some(c) = prev.filter(|c| !quiet && c.fade_out.len > 0) {
         let (a, b) = (x_of(s, tl, c.end().saturating_sub(c.fade_out.len)), x_of(s, tl, c.end()));
         let pts = fade_curve_points(c.fade_out, false, a, b, body_r, painter.ctx().pixels_per_point());
         painter.with_clip_rect(vis).add(Shape::line(pts, Stroke::new(1.2, fade_col)));
@@ -2884,7 +2903,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
         painter.text(pos2(r.max.x - 18.0, r.min.y + 7.0), Align2::RIGHT_CENTER, "★".repeat(usize::from(clip.rating.min(5))), regular(9.0), ov);
     }
     // Clip Notes: a mark in the name bar, and the notes beside the pointer while it rests there.
-    if !clip.notes.is_empty() && name_h > 0.0 {
+    if !quiet && !clip.notes.is_empty() && name_h > 0.0 {
         let mark = Rect::from_center_size(pos2(r.max.x - 8.0, r.min.y + 7.0), vec2(12.0, 12.0));
         painter.text(mark.center(), Align2::CENTER_CENTER, "✎", regular(10.0), ov);
         let ctx = painter.ctx();
@@ -2930,7 +2949,7 @@ fn draw_clip(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track
     if s.edit.flag("view.clip.effects_status") && !clip.effects.is_empty() {
         painter.text(pos2(r.max.x - 6.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX", bold(9.0), Color32::from_rgb(250, 230, 120));
     }
-    if s.edit.flag("view.clip.overlap_shadows") {
+    if !quiet && s.edit.flag("view.clip.overlap_shadows") {
         // Shade where a later clip covers this one (crossfades and layered edits).
         for o in track.clips() {
             if o.id != clip.id && o.start > clip.start && o.start < clip.end() {
@@ -4291,6 +4310,18 @@ fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. })) {
         return;
     }
+    // Esc lets go of a clip move or trim: only its preview was drawn, so nothing changes.
+    if matches!(app.gesture, Some(Gesture::MoveClips { .. } | Gesture::TrimStart { .. } | Gesture::TrimEnd { .. }))
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        if app.ui.status == "Copy" {
+            app.ui.status.clear();
+        }
+        app.gesture = None;
+        app.join_next_edit = false;
+        ctx.request_repaint();
+        return;
+    }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let p = ctx.pointer_latest_pos();
     if !ctx.input(|i| i.pointer.any_down()) {
@@ -4722,11 +4753,11 @@ fn drag_snap(s: &Session, at: Samples, flip: bool) -> Samples {
 
 /// What a clip drag works out once per target track rather than every frame: where the tracks go
 /// (None when the clips can't land there), each destination's earliest clip and Shuffle slots,
-/// the clips that move (track, start, length) and the clip Grid snaps.
+/// the clips that move (id, track, start) and the clip Grid snaps.
 struct DragPlan {
     dest: Option<Vec<(TrackId, TrackId)>>,
     groups: Vec<(TrackId, Samples, Vec<Samples>)>,
-    moving: Vec<(TrackId, Samples, Samples)>,
+    moving: Vec<(ClipId, TrackId, Samples)>,
     grabbed: Option<Clip>,
 }
 
@@ -4750,7 +4781,7 @@ fn drag_plan(ctx: &egui::Context, s: &Session, revision: u64, clips: &[ClipId], 
     };
     let ids: HashSet<ClipId> = clips.iter().copied().collect();
     let movable = |c: &&Clip| ids.contains(&c.id) && !ops::locked(c);
-    let moving = s.tracks.iter().flat_map(|t| t.clips().iter().filter(movable).map(|c| (t.id, c.start, c.length))).collect();
+    let moving = s.tracks.iter().flat_map(|t| t.clips().iter().filter(movable).map(|c| (c.id, t.id, c.start))).collect();
     let mine: Vec<&Clip> = s.track(from).map(|t| t.clips().iter().filter(movable).collect()).unwrap_or_default();
     let grabbed = mine.iter().rev().find(|c| c.range().contains(grab_at)).or_else(|| mine.iter().min_by_key(|c| c.start)).map(|c| (*c).clone());
     let plan = Arc::new(DragPlan { dest, groups, moving, grabbed });
@@ -4776,6 +4807,104 @@ fn move_delta(plan: &DragPlan, s: &Session, from: TrackId, raw: Samples, flip: b
     } else {
         raw
     }
+}
+
+/// One clip of a Grabber drag where it is drawn while it moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MovedClip {
+    clip: ClipId,
+    /// The track it is on now and the one it lands on.
+    from: TrackId,
+    to: TrackId,
+    start: Samples,
+}
+
+/// Where a Grabber drag (`gesture`) draws its clips while it moves: the place each would land if
+/// let go now, worked out as the drop does (Shuffle slots, the tracks the clips go to). Empty when
+/// the clips cannot land on the track under the pointer. Drawing only: the session changes once,
+/// on release.
+fn move_preview(ctx: &egui::Context, s: &Session, revision: u64, gesture: Option<&Gesture>) -> Vec<MovedClip> {
+    let Some(Gesture::MoveClips { clips, delta, from_track, to_track, grab_at, .. }) = gesture else { return Vec::new() };
+    let plan = drag_plan(ctx, s, revision, clips, (*from_track, *to_track), *grab_at);
+    let Some(dest) = &plan.dest else { return Vec::new() };
+    plan.moving
+        .iter()
+        .map(|&(clip, from, start)| {
+            let to = ops::lands(dest, from);
+            let start = plan.groups.iter().find(|g| g.0 == to).map_or(start.saturating_add(*delta), |(_, first, slots)| {
+                ops::nearest_slot(slots, first.saturating_add(*delta)).saturating_add(start.saturating_sub(*first))
+            });
+            MovedClip { clip, from, to, start }
+        })
+        .collect()
+}
+
+/// The clip a trim gesture is dragging, as it would be if let go now (its track too): the edge
+/// where the pointer has it and the material that edge shows. A stretch trim stretches the
+/// material; the loop trim repeats it. Drawing only, from the clip's existing overview.
+fn trim_preview(s: &Session, gesture: Option<&Gesture>) -> Option<(TrackId, Clip)> {
+    let (id, start, to, stretch, looped) = match gesture? {
+        Gesture::TrimStart { clip, to, stretch, .. } => (*clip, true, *to, *stretch, false),
+        Gesture::TrimEnd { clip, to, stretch, looped, .. } => (*clip, false, *to, *stretch, *looped),
+        _ => return None,
+    };
+    let (track, c) = s.find_clip(id)?;
+    Some((track, trimmed_clip(s, c, start, to, stretch, looped)))
+}
+
+/// How see-through a clip's live preview is while it is dragged or trimmed.
+const PREVIEW_OPACITY: f32 = 0.8;
+/// How faint a dragged or trimmed clip's own place is until the drop.
+const LEFT_BEHIND_OPACITY: f32 = 0.35;
+
+/// The clips whose place on the timeline is left behind by the gesture: a move (not a copy) or a
+/// trim. They are dimmed there while their preview follows the pointer.
+fn left_behind(ctx: &egui::Context, s: &Session, revision: u64, gesture: Option<&Gesture>) -> HashSet<ClipId> {
+    match gesture {
+        Some(Gesture::MoveClips { copy: false, .. }) => move_preview(ctx, s, revision, gesture).into_iter().map(|m| m.clip).collect(),
+        Some(Gesture::TrimStart { clip, .. } | Gesture::TrimEnd { clip, .. }) => HashSet::from([*clip]),
+        _ => HashSet::new(),
+    }
+}
+
+/// [`trim_preview`]'s clip: `c` with its start (or end) moved to `to`.
+fn trimmed_clip(s: &Session, c: &Clip, start: bool, to: Samples, stretch: bool, looped: bool) -> Clip {
+    let mut n = c.clone();
+    let (a, b) = if start { (to.min(c.end().saturating_sub(1)).max(0), c.end()) } else { (c.start, to.max(c.start.saturating_add(1))) };
+    if stretch && (c.is_audio() || matches!(c.content, ClipContent::Midi { .. })) {
+        let rel = (b - a) as f64 / c.length.max(1) as f64;
+        if let ClipContent::Midi { sequence } = &mut n.content {
+            for note in &mut sequence.notes {
+                note.start = soundcraft_time::to_samples(note.start as f64 * rel);
+                note.length = soundcraft_time::to_samples(note.length as f64 * rel).max(1);
+            }
+        } else {
+            n.stretch = c.stretch_ratio() * rel;
+        }
+        let scale = |x: Samples| soundcraft_time::to_samples(x as f64 * rel);
+        n.fade_in.len = scale(c.fade_in.len);
+        n.fade_out.len = scale(c.fade_out.len);
+        n.gain_env.iter_mut().for_each(|p| p.0 = scale(p.0));
+        n.loop_len = scale(c.loop_len);
+        n.loop_phase = scale(c.loop_phase);
+        (n.start, n.length) = (a, b - a);
+    } else if looped && c.is_audio() && !start {
+        if n.loop_len <= 0 {
+            (n.loop_len, n.loop_phase) = (c.length.max(1), 0);
+        }
+        n.length = b - a;
+        n.clamp_fades();
+    } else if start {
+        n.trim_start_to(a);
+        // The notes stay where they sound: re-anchored to the new start, as the engine does.
+        let ticks = s.tempo.samples_to_ticks(a, s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        if let ClipContent::Midi { sequence } = &mut n.content {
+            sequence.notes.iter_mut().for_each(|note| note.start = note.start.saturating_sub(ticks));
+        }
+    } else {
+        n.trim_end_to(b);
+    }
+    n
 }
 
 /// The dragged clips with one from the grabbed track first: `edit.move_clips` sends that track to
@@ -5081,28 +5210,23 @@ fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         layout.last_follow_to = follow_to;
         scroll_to = follow_to;
     }
-    // Ghost of a clip move.
-    if let Some(Gesture::MoveClips { clips, delta, from_track, to_track, grab_at, .. }) = &app.gesture
-        && let plan = drag_plan(ui.ctx(), s, app.engine.revision, clips, (*from_track, *to_track), *grab_at)
-        && let Some(dest) = &plan.dest
-    {
-        for &(t, start, len) in &plan.moving {
-            let d = ops::lands(dest, t);
-            let start = plan
-                .groups
-                .iter()
-                .find(|g| g.0 == d)
-                .map_or(start + delta, |(_, first, slots)| ops::nearest_slot(slots, first + delta) + (start - first));
-            if let Some((_, r)) = app.edit_layout.rows.iter().find(|(i, _)| *i == d.0) {
-                let x0 = x_of(s, tl, start);
-                let x1 = x_of(s, tl, start + len);
-                painter.rect_stroke(
-                    Rect::from_min_max(pos2(x0, r[1] + 1.0), pos2(x1, r[3] - 1.0)),
-                    2.0,
-                    Stroke::new(2.0, Color32::WHITE),
-                    StrokeKind::Inside,
-                );
-            }
+    // A clip move or trim: the clips themselves where they would land, slightly see-through (their
+    // places left behind are dimmed in `track_row`). Drawing only; the drop makes the one edit.
+    let mut previews: Vec<(TrackId, Clip, TrackId)> = Vec::new();
+    for m in move_preview(ui.ctx(), s, app.engine.revision, app.gesture.as_ref()) {
+        if let Some(c) = s.track(m.from).and_then(|t| t.clips().iter().find(|c| c.id == m.clip)) {
+            previews.push((m.from, Clip { start: m.start, ..c.clone() }, m.to));
+        }
+    }
+    if let Some((t, c)) = trim_preview(s, app.gesture.as_ref()) {
+        previews.push((t, c, t));
+    }
+    let mut ghost = painter.with_clip_rect(tl.intersect(area));
+    ghost.multiply_opacity(PREVIEW_OPACITY);
+    for (from, clip, to) in &previews {
+        if let (Some(track), Some(dest), Some((_, r))) = (s.track(*from), s.track(*to), app.edit_layout.rows.iter().find(|(i, _)| *i == to.0)) {
+            let lane = lane_rect(dest, Rect::from_min_max(pos2(r[0], r[1]), pos2(r[2], r[3])), tl);
+            draw_clip(app, &ghost.with_clip_rect(lane), s, track, clip, tl, lane, ClipLook::Preview);
         }
     }
     if let Some(Gesture::MidiClip { track, from, to }) = &app.gesture
@@ -5111,13 +5235,6 @@ fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     {
         let ghost = Rect::from_min_max(pos2(x_of(s, tl, r.start), row[1] + 1.0), pos2(x_of(s, tl, r.end), row[3] - 1.0));
         painter.rect_stroke(ghost, 2.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
-    }
-    if let Some(Gesture::TrimStart { to, clip, .. } | Gesture::TrimEnd { to, clip, .. }) = &app.gesture
-        && let Some((tid, _)) = s.find_clip(*clip)
-        && let Some((_, r)) = app.edit_layout.rows.iter().find(|(i, _)| *i == tid.0)
-    {
-        let x = x_of(s, tl, *to);
-        painter.line_segment([pos2(x, r[1]), pos2(x, r[3])], Stroke::new(2.0, Color32::WHITE));
     }
     if let Some(Gesture::Crossfade { track, edge, to }) = &app.gesture
         && let Some((_, r)) = app.edit_layout.rows.iter().find(|(id, _)| *id == track.0)
@@ -5644,6 +5761,146 @@ mod tests {
         let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
         assert_eq!(after.start, clip.start, "the clip moved instead of being trimmed");
         assert!(after.end() < clip.end(), "the clip end did not move");
+    }
+
+    /// Presses at `at`, moves to `to` a frame at a time and stays pressed.
+    fn hold_drag(h: &mut Harness<SoundApp>, at: Pos2, to: Pos2) {
+        h.hover_at(at);
+        h.step();
+        h.drag_at(at);
+        h.step();
+        for k in 1..=6 {
+            h.hover_at(at + (to - at) * (k as f32 / 6.0));
+            h.step();
+        }
+    }
+
+    /// How many times `text` was painted in the last frame.
+    fn painted_text(h: &Harness<SoundApp>, text: &str) -> usize {
+        h.output().shapes.iter().filter(|c| matches!(&c.shape, Shape::Text(t) if t.galley.job.text == text)).count()
+    }
+
+    #[test]
+    fn a_dragged_clip_follows_the_pointer_and_moves_once_on_release() {
+        let mut h = smart_demo();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe - xs > 120.0 && (xs + xe) / 2.0 > tl.min.x + 80.0 && (xs + xe) / 2.0 < tl.max.x - 80.0);
+        let s = h.state().engine.session().clone();
+        let grab = pos2((x_of(&s, tl, clip.start) + x_of(&s, tl, clip.end())) / 2.0, lane.min.y + lane.height() * 0.75);
+        let by = sample_at(&s, tl, grab.x + 60.0) - sample_at(&s, tl, grab.x);
+        let (undo, revision) = (h.state().engine.undo_history().len(), h.state().engine.revision);
+        let names = painted_text(&h, &clip.name);
+        hold_drag(&mut h, grab, grab + vec2(60.0, 0.0));
+        // While held: the session is untouched, the clip is drawn where it would land as well as
+        // (dimmed) where it is.
+        assert_eq!(h.state().engine.revision, revision, "the drag changed the session before the release");
+        assert_eq!(h.state().engine.session().find_clip(clip.id).unwrap().1.start, clip.start);
+        let app = h.state();
+        let moved = move_preview(&h.ctx, app.engine.session(), app.engine.revision, app.gesture.as_ref());
+        assert_eq!(moved.iter().find(|m| m.clip == clip.id).map(|m| m.start), Some(clip.start + by), "{moved:?}");
+        assert!(left_behind(&h.ctx, app.engine.session(), app.engine.revision, app.gesture.as_ref()).contains(&clip.id));
+        assert_eq!(painted_text(&h, &clip.name), names + 1, "the moving clip is drawn with its name");
+        h.drop_at(grab + vec2(60.0, 0.0));
+        h.step();
+        assert_eq!(h.state().engine.session().find_clip(clip.id).unwrap().1.start, clip.start + by);
+        assert_eq!(h.state().engine.undo_history().len(), undo + 1, "one undo step for the drag");
+        assert_eq!(painted_text(&h, &clip.name), names, "the preview goes with the release");
+    }
+
+    #[test]
+    fn esc_lets_go_of_a_clip_drag_or_trim_without_changing_anything() {
+        let mut h = smart_demo();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe - xs > 120.0 && xs > tl.min.x + 80.0 && xe < tl.max.x - 80.0);
+        let s = h.state().engine.session().clone();
+        let mid = pos2((x_of(&s, tl, clip.start) + x_of(&s, tl, clip.end())) / 2.0, lane.min.y + lane.height() * 0.75);
+        let end = pos2(x_of(&s, tl, clip.end()) - 2.0, lane.center().y);
+        let undo = h.state().engine.undo_history().len();
+        for (from, to) in [(mid, mid + vec2(60.0, 0.0)), (end, end - vec2(40.0, 0.0))] {
+            hold_drag(&mut h, from, to);
+            assert!(h.state().gesture.is_some());
+            h.key_press(egui::Key::Escape);
+            h.step();
+            assert!(h.state().gesture.is_none(), "Esc dropped the gesture");
+            h.drop_at(to);
+            h.step();
+            let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
+            assert_eq!((after.start, after.length), (clip.start, clip.length));
+            assert_eq!(h.state().engine.undo_history().len(), undo);
+        }
+    }
+
+    #[test]
+    fn a_trimmed_edge_follows_the_pointer_and_trims_once_on_release() {
+        let mut h = smart_demo();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe > tl.min.x + 100.0 && xe < tl.max.x - 20.0 && xe - xs > 100.0);
+        let press = pos2(x_of(h.state().engine.session(), tl, clip.end()) - 2.0, lane.center().y);
+        let (undo, revision) = (h.state().engine.undo_history().len(), h.state().engine.revision);
+        hold_drag(&mut h, press, press - vec2(40.0, 0.0));
+        assert_eq!(h.state().engine.revision, revision, "the trim changed the session before the release");
+        let (_, shown) = trim_preview(h.state().engine.session(), h.state().gesture.as_ref()).expect("a trim preview");
+        assert_eq!(shown.start, clip.start);
+        assert!(shown.end() < clip.end(), "the preview's end follows the pointer");
+        h.drop_at(press - vec2(40.0, 0.0));
+        h.step();
+        let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
+        assert_eq!(after.end(), shown.end(), "the release trims to where the preview showed");
+        assert_eq!(h.state().engine.undo_history().len(), undo + 1);
+    }
+
+    /// Pictures of a clip drag, a trim and the light theme's track headers, for a person to look
+    /// at: `FREEDAWM_FADE_SHOTS=<folder> cargo test -p soundcraft-ui-egui --lib edit_feel_pictures -- --ignored`.
+    #[test]
+    #[ignore = "writes pictures; run by hand with FREEDAWM_FADE_SHOTS set"]
+    fn edit_feel_pictures() {
+        let _palette = crate::theme::lock_test_palette();
+        let mut h = smart_demo();
+        h.run_steps(2);
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe - xs > 120.0 && xs > tl.min.x + 80.0 && xe < tl.max.x - 200.0);
+        let s = h.state().engine.session().clone();
+        let mid = pos2((x_of(&s, tl, clip.start) + x_of(&s, tl, clip.end())) / 2.0, lane.min.y + lane.height() * 0.75);
+        fade_shot(&mut h, "drag-before");
+        hold_drag(&mut h, mid, mid + vec2(140.0, 40.0));
+        fade_shot(&mut h, "drag-during");
+        h.key_press(egui::Key::Escape);
+        h.drop_at(mid);
+        h.run_steps(2);
+        let end = pos2(x_of(&s, tl, clip.end()) - 2.0, lane.center().y);
+        fade_shot(&mut h, "trim-before");
+        hold_drag(&mut h, end, end - vec2(70.0, 0.0));
+        fade_shot(&mut h, "trim-during");
+        h.key_press(egui::Key::Escape);
+        h.drop_at(end);
+        h.run_steps(2);
+        h.state_mut().run("ui.theme", json!({"mode": "light"})).unwrap();
+        h.run_steps(3);
+        fade_shot(&mut h, "light-headers");
+        h.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
+        h.run_steps(2);
+    }
+
+    #[test]
+    fn a_trim_preview_keeps_the_material_where_it_sounds() {
+        let s = Session::default();
+        let c = Clip::audio(ClipId(1), "a", soundcraft_model::SourceId(1), 2000, 1000, 4000);
+        // The start trimmed in: the material at a time is the same before and after.
+        let n = trimmed_clip(&s, &c, true, 1500, false, false);
+        assert_eq!((n.start, n.length), (1500, 3500));
+        assert_eq!(n.material_at(0), c.material_at(500));
+        // Out past where it was: earlier material shows.
+        let n = trimmed_clip(&s, &c, true, 800, false, false);
+        assert_eq!((n.start, n.length), (800, 4200));
+        // A stretch trim of the end stretches it; the loop trim repeats it.
+        let n = trimmed_clip(&s, &c, false, 9000, true, false);
+        assert_eq!((n.start, n.length), (1000, 8000));
+        assert!((n.stretch - 2.0).abs() < 1e-9);
+        let n = trimmed_clip(&s, &c, false, 13_000, false, true);
+        assert_eq!((n.length, n.loop_len), (12_000, 4000));
+        // Never past the other edge.
+        assert_eq!(trimmed_clip(&s, &c, true, 99_999, false, false).length, 1);
+        assert_eq!(trimmed_clip(&s, &c, false, -5, false, false).length, 1);
     }
 
     #[test]
