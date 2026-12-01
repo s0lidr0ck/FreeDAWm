@@ -1008,6 +1008,8 @@ fn loaders(launch: Launch) -> (Prepare, Audio, Finish) {
         app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
         app.extra.ui_scale = prefs.ui_scale;
         app.ui = prefs;
+        // New empty sessions (this one too) start on the tool last chosen here; Smart on a new install.
+        app.start_on_preferred_tool(!demo);
         // The Library (plugin presets, chains, track presets, Juke presets, templates): the
         // settings folder, unless the preferences name another.
         app.library_default = prefs_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
