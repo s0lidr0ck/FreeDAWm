@@ -45,7 +45,11 @@ pub mod clean_q_dsp;
 pub mod clean_q_dyn_ceiling;
 pub mod clean_q_guide_templates;
 pub mod clean_q_guides;
+#[cfg(test)]
+mod key_tests;
 mod presets;
+#[cfg(test)]
+mod self_reference;
 
 use std::sync::Arc;
 
