@@ -1576,7 +1576,8 @@ impl SoundApp {
         if id == "edit.undo" && midi_devices::loop_undo_applies(self) {
             return midi_devices::undo_last_pass(self);
         }
-        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_dawproject");
+        let replacing =
+            matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_dawproject" | "file.import_ptx");
         // (a running render refuses the session commands below, through `render::blocked`)
         if replacing && ml_ui::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
@@ -1662,7 +1663,8 @@ impl SoundApp {
     /// The second half of [`SoundApp::run`]: the command itself and what the UI does after it.
     /// A render job runs its command through this once its renders are ready.
     pub(crate) fn run_command(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_dawproject");
+        let replacing =
+            matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_dawproject" | "file.import_ptx");
         match self.engine.execute(id, &params) {
             Ok(v) => {
                 // A sidechain the command silenced (or cleared) shows in the status line.
@@ -1683,7 +1685,7 @@ impl SoundApp {
                 if id == "file.import_dawproject" {
                     dawproject_report::offer(self, &v);
                 }
-                if matches!(id, "file.import_aaf" | "file.import_ptx")
+                if matches!(id, "file.import_aaf" | "file.import_ptx" | "file.import_ptx_into")
                     && let Some(summary) = v.get("summary").and_then(serde_json::Value::as_str)
                 {
                     // Tracks, clips, markers, offline files, anything not carried (the full

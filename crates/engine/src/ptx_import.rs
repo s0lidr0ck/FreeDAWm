@@ -1,5 +1,9 @@
 //! File › Import › Pro Tools Session... (`file.import_ptx`): a Pro Tools session (`.ptx`, Pro
-//! Tools 10 and later) as new tracks in the open session, one undo step, as AAF import does.
+//! Tools 10 and later) opened as a new, unsaved session of its own ([`new_session_from_path`],
+//! through the open job like File › Import › DAWproject...); and File › Import › Pro Tools Session
+//! into Current Session... (`file.import_ptx_into`, [`merge_path`]): its tracks, clips and markers
+//! added below the open session's tracks, one undo step, as AAF import does, with the open
+//! session's tempo map, meters, keys, timecode and master kept.
 //!
 //! The file is read by `soundcraft-ptx` (the reader of ptx-session-kit, vendored and hardened)
 //! into its decoded document; this module, FreeDAWm's own, maps that onto the session: tracks
@@ -20,10 +24,11 @@
 //! there or cannot be read comes in offline under its name, as missing audio does when a session
 //! opens (relink it with Clip › Relink Audio...).
 //!
-//! Positions: a session with no clips yet takes the Pro Tools session's tempo map, meters, key
-//! signatures, timecode start and frame rate, so everything sits where it sat; a session with
-//! clips keeps its own and the Pro Tools session is placed by timecode against it (bar-based MIDI
-//! keeps its time in seconds, not its bars). `at` places the session start anywhere instead.
+//! Positions: a new session (or, through [`import_bytes`], a session with no clips yet) takes the
+//! Pro Tools session's tempo map, meters, key signatures, timecode start and frame rate, so
+//! everything sits where it sat; importing into the open session keeps its own and places the Pro
+//! Tools session by timecode against it (bar-based MIDI keeps its time in seconds, not its bars).
+//! `at` places the session start anywhere instead.
 
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
@@ -59,24 +64,81 @@ const MAX_POS: Samples = 1 << 44;
 /// Pro Tools ticks per FreeDAWm tick (960 000 to the quarter note against 960).
 const PT_TICKS_PER_TICK: f64 = 1000.0;
 
-/// Reads the `.ptx` at `path` and imports it ([`import_bytes`]); audio is looked for beside it.
-pub fn import_path(e: &mut Engine, path: &str, at: Option<Samples>) -> Result<Value> {
+/// The `.ptx` at `path`: its bytes, its file name and its folder (where its audio is looked for).
+fn read(path: &str) -> Result<(Vec<u8>, String, Option<PathBuf>)> {
     let bytes = crate::io::read_file_max(path, MAX_PTX_BYTES)?;
     let p = Path::new(path);
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
-    import_bytes(e, &bytes, &name, p.parent(), at)
+    Ok((bytes, name, p.parent().map(Path::to_path_buf)))
 }
 
-/// Imports a `.ptx` held in memory; its audio is looked for in `dir`'s `Audio Files` and `dir`.
-pub fn import_bytes(e: &mut Engine, bytes: &[u8], file: &str, dir: Option<&Path>, at: Option<Samples>) -> Result<Value> {
+/// The decoded session, or why not.
+fn decode(bytes: &[u8], file: &str) -> Result<PtxDocument> {
     let doc = soundcraft_ptx::decode_bytes(file, bytes).map_err(|err| EngineError::Io(format!("{file}: {err}")))?;
     if doc.tracks.is_empty() {
         return Err(EngineError::Io(format!("{file}: no tracks found (damaged, or not a Pro Tools 10 or later session)")));
     }
+    Ok(doc)
+}
+
+/// Reads the `.ptx` at `path` and imports it ([`import_bytes`]); audio is looked for beside it.
+pub fn import_path(e: &mut Engine, path: &str, at: Option<Samples>) -> Result<Value> {
+    let (bytes, name, dir) = read(path)?;
+    import_bytes(e, &bytes, &name, dir.as_deref(), at)
+}
+
+/// Imports a `.ptx` held in memory; its audio is looked for in `dir`'s `Audio Files` and `dir`.
+/// A session with no clips yet takes the Pro Tools session's tempo map, meters, keys, timecode
+/// and master (what a new session made from it gets); one with clips keeps its own.
+pub fn import_bytes(e: &mut Engine, bytes: &[u8], file: &str, dir: Option<&Path>, at: Option<Samples>) -> Result<Value> {
+    let doc = decode(bytes, file)?;
     let copy = e.copy_imported_audio;
-    let s = e.session_mut();
-    let mut p = Placer::new(s, &doc, dir, copy);
+    Placer::new(e.session_mut(), &doc, dir, copy).place(at, file)
+}
+
+/// File › Import › Pro Tools Session into Current Session... (`file.import_ptx_into`): reads the
+/// `.ptx` at `path` and adds it to the open session ([`merge_bytes`]).
+pub fn merge_path(e: &mut Engine, path: &str, at: Option<Samples>) -> Result<Value> {
+    let (bytes, name, dir) = read(path)?;
+    merge_bytes(e, &bytes, &name, dir.as_deref(), at)
+}
+
+/// Adds a `.ptx` held in memory to the open session: its tracks below the session's (a name the
+/// session already has gets a number, so both are kept), its clips, markers and groups; the
+/// session's tempo map, meters, key signatures, timecode start, frame rate, sample rate and master
+/// stay as they are, whatever the session holds, and the Pro Tools session is placed by its
+/// timecode against the session's (or at `at`).
+pub fn merge_bytes(e: &mut Engine, bytes: &[u8], file: &str, dir: Option<&Path>, at: Option<Samples>) -> Result<Value> {
+    let doc = decode(bytes, file)?;
+    let copy = e.copy_imported_audio;
+    let mut p = Placer::new(e.session_mut(), &doc, dir, copy);
+    p.merge = true;
     p.place(at, file)
+}
+
+/// File › Import › Pro Tools Session... (`file.import_ptx`): the `.ptx` at `path` as a new
+/// session, named after the file, at the Pro Tools session's sample rate and bit depth, with its
+/// tempo map, meters, keys, timecode start and frame rate. Touches no engine (it runs on the open
+/// job's worker); returns the session and the import's result (its report is also in the
+/// session's Notes). `copy`: the session copies imported audio (else it is referred to where it is).
+pub fn new_session_from_path(path: &str, copy: bool) -> Result<(Session, Value)> {
+    let (bytes, name, dir) = read(path)?;
+    new_session_from_bytes(&bytes, &name, dir.as_deref(), copy)
+}
+
+/// [`new_session_from_path`] for a `.ptx` held in memory.
+pub fn new_session_from_bytes(bytes: &[u8], file: &str, dir: Option<&Path>, copy: bool) -> Result<(Session, Value)> {
+    let doc = decode(bytes, file)?;
+    let sr = doc.format.sample_rate.filter(|r| (8_000..=768_000).contains(r)).and_then(|r| SampleRate::new(r).ok()).unwrap_or(SampleRate::HZ_48000);
+    let name = Path::new(file).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| file.to_string());
+    let mut s = Session::new(name, sr);
+    s.bit_depth = match doc.format.bit_depth {
+        Some(16) => soundcraft_model::BitDepthSetting::Int16,
+        Some(32) => soundcraft_model::BitDepthSetting::Float32,
+        _ => soundcraft_model::BitDepthSetting::Int24,
+    };
+    let v = Placer::new(&mut s, &doc, dir, copy).place(None, file)?;
+    Ok((s, v))
 }
 
 /// What a report line says about a part of the session.
@@ -313,6 +375,9 @@ struct Placer<'a> {
     ids: Vec<Option<TrackId>>,
     clips: usize,
     shift: Samples,
+    /// Into the open session (`file.import_ptx_into`): its tempo map, meters, keys, timecode and
+    /// master are kept whatever it holds.
+    merge: bool,
 }
 
 impl<'a> Placer<'a> {
@@ -365,6 +430,7 @@ impl<'a> Placer<'a> {
             ids: Vec::new(),
             clips: 0,
             shift: 0,
+            merge: false,
             s,
             doc,
         }
@@ -373,7 +439,7 @@ impl<'a> Placer<'a> {
     fn place(&mut self, at: Option<Samples>, file: &str) -> Result<Value> {
         let doc = self.doc;
         let sr = self.clock.sr;
-        let empty = self.s.tracks.iter().all(|t| t.clips().is_empty());
+        let empty = !self.merge && self.s.tracks.iter().all(|t| t.clips().is_empty());
         // Timecode and the session's maps.
         let rate = doc.timeline.timecode_rate_code.and_then(frame_rate);
         // A timecode from the file is checked before it is counted (a crafted one overflows).
@@ -418,6 +484,9 @@ impl<'a> Placer<'a> {
                 doc.meter_used.len(),
                 doc.key_signatures.len()
             ));
+        } else if self.merge {
+            self.report
+                .left("the tempo map, meters and key signatures: imported into the open session, which keeps its own (positions are kept in time)");
         } else {
             self.report.left("the tempo map, meters and key signatures: the session has clips and keeps its own (positions are kept in time)");
         }
@@ -480,6 +549,10 @@ impl<'a> Placer<'a> {
             match master {
                 Some(_) if !empty => {
                     self.report.left(format!("\"{}\" (master fader): the session keeps its own master", t.name));
+                    return None;
+                }
+                None if self.merge => {
+                    self.report.left(format!("\"{}\" (master fader): imported into the open session, which has no master", t.name));
                     return None;
                 }
                 Some(m) => m,

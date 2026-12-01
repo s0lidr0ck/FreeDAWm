@@ -42,6 +42,7 @@ pub fn blocked(id: &str) -> bool {
             | "session.close"
             | "session.revert"
             | "file.import_dawproject"
+            | "file.import_ptx"
             | "track.freeze"
             | "track.commit"
             | "track.bounce"
@@ -261,6 +262,9 @@ fn finish(app: &mut SoundApp, job: &OpenJob, loaded: LoadedSession) {
         app.ui.status = note;
     } else if job.id == "file.import_dawproject" {
         crate::dawproject_report::offer(app, &v);
+    } else if job.id == "file.import_ptx" {
+        // Tracks, clips, markers, offline files, anything not carried (the report is in Notes).
+        app.ui.status = v.get("summary").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
     } else if job.id == "session.open" || job.id == "session.revert" {
         let problems = missing.saturating_add(job.failed.len());
         app.ui.status = match (missing, job.failed.len()) {

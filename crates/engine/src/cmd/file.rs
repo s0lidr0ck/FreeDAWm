@@ -102,17 +102,26 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(
-            "file.import_ptx",
+            noundo "file.import_ptx",
             "Pro Tools Session...",
             ["File", "Import"],
             None,
-            "{path, at?: where the Pro Tools session starts (default: by its start timecode; an empty session takes its timecode, tempo map, meters and keys)} — a Pro Tools session (.ptx, Pro Tools 10 and later) as new tracks in the open session: tracks with names, comments, colours, folders, mute, solo, volume, pan, sends, buses, groups; audio clips with fades, crossfades, clip gain, loops and alternate playlists; MIDI notes and controllers; markers; volume/pan/mute automation; EQ3, Dyn3 and Trim as FreeDAWm's own; audio found in its Audio Files folder, else offline under its name; returns {tracks, clips, markers, offline: [name: why], exact, approximated, skipped: [what was left out], summary, report_text} (the report is also saved in the Notes tab)",
+            "{path} — opens a Pro Tools session (.ptx, Pro Tools 10 and later) as a new unsaved session, loading in the background like Open, at its sample rate and bit depth with its timecode start, frame rate, tempo map, meters and keys: tracks with names, comments, colours, folders, mute, solo, volume, pan, sends, buses, groups, the master; audio clips with fades, crossfades, clip gain, loops and alternate playlists; MIDI notes and controllers; markers; volume/pan/mute automation; EQ3, Dyn3 and Trim as FreeDAWm's own; audio found in its Audio Files folder, else offline under its name; returns {name, sample_rate, tracks, clips, markers, offline: [name: why], exact, approximated, skipped: [what was left out], summary, report_text} (the report is also saved in the Notes tab)",
             always,
+            |e, p| open_through_job(e, "file.import_ptx", p)
+        ),
+        cmd!(
+            "file.import_ptx_into",
+            "Pro Tools Session into Current Session...",
+            ["File", "Import"],
+            None,
+            "{path, at?: where it starts (default: by timecode)} — adds a .ptx's tracks (below the session's; a used name gets a number), clips, markers and groups as file.import_ptx reads them, one undo step; the session keeps its tempo map, meters, keys, timecode, rate (converted to, as Import Audio does) and master; needs a track; returns as file.import_ptx",
+            has_tracks_to_merge_into,
             |e, p| {
-                const C: &str = "file.import_ptx";
+                const C: &str = "file.import_ptx_into";
                 let path = str_param(p, "path").ok_or_else(|| bad(C, "`path` required"))?.to_string();
                 let at = position_param(e, C, p, "at")?;
-                crate::ptx_import::import_path(e, &path, at)
+                crate::ptx_import::merge_path(e, &path, at)
             }
         ),
         cmd!(
@@ -325,6 +334,16 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// The session-replacing commands run both halves of [`crate::open_job`] in one go (a UI host
 /// runs them a phase at a time behind its progress window instead).
+/// File › Import › Pro Tools Session into Current Session... needs a session with a track to add
+/// to: an empty one (a new or closed session) is better opened from the Pro Tools session itself.
+fn has_tracks_to_merge_into(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().tracks.iter().all(|t| t.kind == TrackKind::Master) {
+        Err("the session has no tracks yet: Pro Tools Session... opens it as a session of its own".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn open_through_job(e: &mut Engine, id: &str, p: &Value) -> Result<Value> {
     let req = crate::open_job::OpenRequest::from_command(e, id, p).ok_or_else(|| bad(id, "not a session-replacing command"))??;
     crate::open_job::open_now(e, req)

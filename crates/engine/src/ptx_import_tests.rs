@@ -42,9 +42,8 @@ fn seq(c: &Clip) -> &Sequence {
 }
 
 #[test]
-fn cr_min_comes_in_as_its_specification_says_in_one_undo_step() {
-    let mut e = Engine::default();
-    let steps = e.undo_history().len();
+fn cr_min_opens_as_a_new_session_as_its_specification_says() {
+    let mut e = crate::demo::demo_engine();
     let dir = std::env::temp_dir().join(format!("freedawm-ptx-min-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -52,8 +51,14 @@ fn cr_min_comes_in_as_its_specification_says_in_one_undo_step() {
     std::fs::write(&path, fixture("CR_min.ptx")).unwrap();
     let v = e.execute("file.import_ptx", &json!({"path": path.to_string_lossy()})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(e.undo_history().len(), steps + 1, "one undo step");
+    // A new, unsaved session named after the file replaced the demo: nothing to undo, closing it
+    // asks to save.
+    assert!(e.undo_history().is_empty());
+    assert!(e.is_dirty() && e.path.is_none());
     let s = e.session();
+    assert_eq!((s.name.as_str(), s.sample_rate.hz()), ("CR_min", 48_000));
+    assert_eq!((v["name"].as_str(), v["sample_rate"].as_u64()), (Some("CR_min"), Some(48_000)));
+    assert!(s.tracks.iter().all(|t| !t.name.starts_with("Demo")), "the demo's tracks are gone");
     // The session's timeline: 25 fps from 01:00:00:00, 120 BPM 4/4, C major then A minor at bar 2.
     assert_eq!(s.frame_rate, FrameRate::Fps25);
     assert_eq!(s.timecode_start, 3600 * 48_000);
@@ -119,9 +124,125 @@ fn cr_min_comes_in_as_its_specification_says_in_one_undo_step() {
     assert!(text.contains("Approximated: \"In_Keys\": Dyn3 Compressor/Limiter (insert a) came in as Compressor/Limiter"), "{text}");
     assert!(text.contains("Not carried: \"Au_Lead\": the automation of EQ3 7-Band"), "{text}");
     assert!(s.notes.iter().any(|n| n.tags.contains(&"ptx".to_string()) && n.text.starts_with("Pro Tools CR_min.ptx")));
-    // Undo takes all of it away.
-    e.execute("edit.undo", &json!({})).unwrap();
-    assert!(e.session().tracks.iter().all(|t| t.name != "Au_Lead"));
+}
+
+/// A session with tracks of its own, its tempo, meter, key and timecode set apart from the
+/// fixtures' (`CR_min`: 120 BPM 4/4, 25 fps from 01:00:00:00).
+fn own_session() -> Engine {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "audio", "name": "Au_Lead"})).unwrap();
+    e.execute("track.new", &json!({"kind": "midi", "name": "My Keys"})).unwrap();
+    let s = e.session_mut();
+    s.tempo.set_tempo(0, 97.0).unwrap();
+    s.tempo.set_meter(0, 3, 4).unwrap();
+    s.key_signatures = vec![(0, "E minor".to_string())];
+    s.timecode_start = 3600 * 48_000 - 96_000;
+    s.frame_rate = FrameRate::Fps24;
+    s.add_marker("Mine", MarkerKind::Marker, 480, 480);
+    e
+}
+
+fn ptx_path(dir: &Path, name: &str) -> String {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, fixture(name)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn importing_into_a_session_keeps_its_tracks_and_timeline_adds_the_rest_and_one_undo_removes_it() {
+    for name in ["CR_min.ptx", "CR_max3.ptx"] {
+        let mut e = own_session();
+        let before = e.session().clone();
+        let steps = e.undo_history().len();
+        let dir = std::env::temp_dir().join(format!("freedawm-ptx-into-{name}-{}", std::process::id()));
+        let path = ptx_path(&dir, name);
+        let v = e.execute("file.import_ptx_into", &json!({"path": path})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(e.undo_history().len(), steps + 1, "{name}: one undo step");
+        let s = e.session();
+        // The session's own tracks are untouched and still first; the imported ones follow.
+        let n = before.tracks.len();
+        assert!(s.tracks.len() > n, "{name}: tracks added");
+        assert_eq!(&s.tracks[..n], &before.tracks[..], "{name}: the session's tracks are as they were");
+        let made: Vec<TrackId> = v["tracks"].as_array().unwrap().iter().map(|t| TrackId(t.as_u64().unwrap())).collect();
+        assert!(!made.is_empty() && made.iter().all(|id| s.tracks[n..].iter().any(|t| t.id == *id)), "{name}: {made:?} below the session's");
+        // A name the session already has: both kept, the imported one numbered.
+        if name == "CR_min.ptx" {
+            assert_eq!(s.tracks.iter().filter(|t| t.name.starts_with("Au_Lead")).count(), 2);
+            assert!(
+                s.tracks[n..].iter().any(|t| t.name != "Au_Lead" && t.name.starts_with("Au_Lead")),
+                "{:?}",
+                s.tracks.iter().map(|t| &t.name).collect::<Vec<_>>()
+            );
+            assert!(s.tracks.iter().any(|t| t.name == "In_Keys") && s.tracks.iter().any(|t| t.name == "Md_Bass"));
+            // Placed by timecode: Pro Tools' 01:00:00:00 is 96 000 samples into this session.
+            let lead = s.tracks[n..].iter().find(|t| t.name.starts_with("Au_Lead")).unwrap();
+            assert_eq!(lead.clips()[0].start, 96_000);
+            assert!(s.markers.iter().any(|m| m.name == "Intro" && m.start == 96_000));
+        }
+        // The timeline, the master and the sample rate stay the session's.
+        assert_eq!(s.tempo, before.tempo, "{name}: tempo and meters kept");
+        assert_eq!(s.key_signatures, before.key_signatures);
+        assert_eq!((s.timecode_start, s.frame_rate, s.sample_rate), (before.timecode_start, before.frame_rate, before.sample_rate));
+        assert!(s.tracks.iter().all(|t| t.kind != TrackKind::Master), "{name}: no master brought in");
+        // Markers are added to the session's.
+        assert!(s.markers.iter().any(|m| m.name == "Mine"));
+        assert!(s.markers.len() > before.markers.len(), "{name}: markers added");
+        let text = v["report_text"].as_str().unwrap();
+        assert!(text.contains("imported into the open session, which keeps its own"), "{text}");
+        assert!(s.notes.iter().any(|x| x.tags.contains(&"ptx".to_string())));
+        // One undo takes all of it away.
+        e.execute("edit.undo", &json!({})).unwrap();
+        let s = e.session();
+        assert_eq!(s.tracks, before.tracks, "{name}");
+        assert_eq!(
+            (s.markers.len(), s.groups.len(), s.notes.len(), s.busses.len()),
+            (before.markers.len(), before.groups.len(), before.notes.len(), before.busses.len())
+        );
+    }
+}
+
+#[test]
+fn importing_into_a_session_at_another_rate_converts_positions_as_audio_import_does() {
+    let mut e = Engine::default();
+    e.execute("session.new", &json!({"sample_rate": 96_000})).unwrap();
+    e.execute("track.new", &json!({"kind": "audio"})).unwrap();
+    let dir = std::env::temp_dir().join(format!("freedawm-ptx-rate-{}", std::process::id()));
+    let path = ptx_path(&dir, "CR_min.ptx");
+    let v = e.execute("file.import_ptx_into", &json!({"path": path, "at": 0})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = e.session();
+    assert_eq!(s.sample_rate.hz(), 96_000, "the session keeps its rate");
+    // CR_min's lead clip is 192 000 samples at 48 kHz: four seconds, 384 000 samples here.
+    let lead = s.tracks.iter().find(|t| t.name == "Au_Lead").unwrap();
+    assert_eq!((lead.clips()[0].start, lead.clips()[0].length), (0, 384_000));
+    assert!(v["report_text"].as_str().unwrap().contains("converted from the Pro Tools session's 48000 Hz to this session's 96000 Hz"));
+}
+
+#[test]
+fn importing_into_an_empty_session_is_refused_with_a_reason() {
+    let mut e = Engine::default();
+    let why = crate::find_command("file.import_ptx_into").map(|c| (c.enabled)(&e));
+    assert!(matches!(&why, Some(Err(w)) if w.contains("no tracks yet")), "{why:?}");
+    let dir = std::env::temp_dir().join(format!("freedawm-ptx-empty-{}", std::process::id()));
+    let path = ptx_path(&dir, "CR_min.ptx");
+    assert!(e.execute("file.import_ptx_into", &json!({"path": path})).is_err());
+    assert!(e.session().tracks.is_empty());
+    // With a track, it is offered.
+    e.execute("track.new", &json!({"kind": "audio"})).unwrap();
+    assert!(crate::find_command("file.import_ptx_into").is_some_and(|c| (c.enabled)(&e).is_ok()));
+    // A file that is not a session changes nothing, and nothing is added to undo.
+    let steps = e.undo_history().len();
+    assert!(e.execute("file.import_ptx_into", &json!({"path": "/no/such/file.ptx"})).is_err());
+    assert_eq!((e.undo_history().len(), e.session().tracks.len()), (steps, 1));
+    // The new-session import of a missing file leaves the open session as it was.
+    assert!(e.execute("file.import_ptx", &json!({"path": "/no/such/file.ptx"})).is_err());
+    assert_eq!(e.session().tracks.len(), 1);
+    assert!(e.execute("file.import_ptx", &json!({"path": path})).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(e.session().name, "CR_min");
 }
 
 #[test]

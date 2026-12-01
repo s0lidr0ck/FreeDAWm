@@ -36,6 +36,7 @@ pub fn blocked(id: &str) -> bool {
             | "session.open"
             | "session.close"
             | "session.revert"
+            | "file.import_ptx"
     )
 }
 

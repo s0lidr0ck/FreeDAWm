@@ -99,6 +99,9 @@ pub enum OpenRequest {
     Fresh { session: Box<Session> },
     /// `file.import_dawproject {path}`: a DAWproject file as a new untitled session.
     DawProject { path: String },
+    /// `file.import_ptx {path}`: a Pro Tools session as a new untitled session; `copy`: the
+    /// engine copies imported audio (`Engine::copy_imported_audio`).
+    ProTools { path: String, copy: bool },
 }
 
 impl OpenRequest {
@@ -112,6 +115,11 @@ impl OpenRequest {
             "session.close" => Ok(OpenRequest::Fresh { session: Box::default() }),
             "file.import_dawproject" => match str_param(p, "path") {
                 Some(path) if crate::io::file_found(path) => Ok(OpenRequest::DawProject { path: path.to_string() }),
+                Some(path) => Err(bad(id, format!("no file at {path}"))),
+                None => Err(bad(id, "`path` required")),
+            },
+            "file.import_ptx" => match str_param(p, "path") {
+                Some(path) if crate::io::file_found(path) => Ok(OpenRequest::ProTools { path: path.to_string(), copy: e.copy_imported_audio }),
                 Some(path) => Err(bad(id, format!("no file at {path}"))),
                 None => Err(bad(id, "`path` required")),
             },
@@ -146,7 +154,7 @@ impl OpenRequest {
     /// The name the progress window shows: the file's stem, or the new session's name.
     pub fn display_name(&self) -> String {
         match self {
-            OpenRequest::Open { path } | OpenRequest::Revert { path } | OpenRequest::DawProject { path } => {
+            OpenRequest::Open { path } | OpenRequest::Revert { path } | OpenRequest::DawProject { path } | OpenRequest::ProTools { path, .. } => {
                 Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone())
             }
             OpenRequest::Template { name, .. } => name.clone(),
@@ -169,6 +177,8 @@ pub struct LoadedSession {
     pub import: Option<Box<DawImport>>,
     /// The folder a session bundle was unpacked into to open it ([`crate::io::unpack_bundle`]).
     pub unpacked: Option<String>,
+    /// A Pro Tools import's result ([`crate::ptx_import::new_session_from_path`]).
+    pub ptx: Option<Value>,
 }
 
 /// What a DAWproject import carries to the install, besides the session.
@@ -186,6 +196,7 @@ pub enum OpenRequestKind {
     Template,
     Fresh,
     DawProject,
+    ProTools,
 }
 
 /// The slow, thread-safe half: reads the file and its media, decodes the audio and builds the
@@ -203,21 +214,27 @@ pub fn load_session(req: OpenRequest, progress: &mut dyn FnMut(OpenProgress)) ->
                 (path, None)
             };
             let (session, missing) = crate::io::load_session_file_reporting(&path, Path::new(&path), false, progress)?;
-            Ok(LoadedSession { session, path: Some(path), missing, request: OpenRequestKind::Open, import: None, unpacked })
+            Ok(LoadedSession { session, path: Some(path), missing, request: OpenRequestKind::Open, import: None, unpacked, ptx: None })
         }
         OpenRequest::Revert { path } => {
             let (session, missing) = crate::io::load_session_file_reporting(&path, Path::new(&path), false, progress)?;
-            Ok(LoadedSession { session, path: Some(path), missing, request: OpenRequestKind::Revert, import: None, unpacked: None })
+            Ok(LoadedSession { session, path: Some(path), missing, request: OpenRequestKind::Revert, import: None, unpacked: None, ptx: None })
         }
         OpenRequest::Template { path, name } => {
             let (mut session, missing) = crate::io::load_session_file_reporting(&path, Path::new(&path), true, progress)?;
             session.name = name;
             session.folder = None;
-            Ok(LoadedSession { session, path: None, missing, request: OpenRequestKind::Template, import: None, unpacked: None })
+            Ok(LoadedSession { session, path: None, missing, request: OpenRequestKind::Template, import: None, unpacked: None, ptx: None })
         }
-        OpenRequest::Fresh { session } => {
-            Ok(LoadedSession { session: *session, path: None, missing: Vec::new(), request: OpenRequestKind::Fresh, import: None, unpacked: None })
-        }
+        OpenRequest::Fresh { session } => Ok(LoadedSession {
+            session: *session,
+            path: None,
+            missing: Vec::new(),
+            request: OpenRequestKind::Fresh,
+            import: None,
+            unpacked: None,
+            ptx: None,
+        }),
         OpenRequest::DawProject { path } => {
             let imported = crate::dawproject::import_path(&path, crate::dawproject::import::installed_from_caches(), progress)
                 .map_err(crate::EngineError::Io)?;
@@ -229,6 +246,19 @@ pub fn load_session(req: OpenRequest, progress: &mut dyn FnMut(OpenProgress)) ->
                 request: OpenRequestKind::DawProject,
                 import: Some(Box::new(DawImport { report, pending })),
                 unpacked: None,
+                ptx: None,
+            })
+        }
+        OpenRequest::ProTools { path, copy } => {
+            let (session, v) = crate::ptx_import::new_session_from_path(&path, copy)?;
+            Ok(LoadedSession {
+                session,
+                path: None,
+                missing: Vec::new(),
+                request: OpenRequestKind::ProTools,
+                import: None,
+                unpacked: None,
+                ptx: Some(v),
             })
         }
     }
@@ -238,7 +268,7 @@ pub fn load_session(req: OpenRequest, progress: &mut dyn FnMut(OpenProgress)) ->
 /// cleared, transport reset), the missing media is reported, and the command's result is
 /// returned as `session.open` / `session.new` / `session.close` / `session.revert` return it.
 pub fn install_loaded(e: &mut Engine, loaded: LoadedSession) -> Value {
-    let LoadedSession { mut session, path, missing, request, import, unpacked } = loaded;
+    let LoadedSession { mut session, path, missing, request, import, unpacked, ptx } = loaded;
     // A DAWproject import: plugin automation whose ranges are known now (the host made the
     // plugins first) is written, and the report goes into the Notes tab.
     let report = import.map(|imp| {
@@ -248,7 +278,7 @@ pub fn install_loaded(e: &mut Engine, loaded: LoadedSession) -> Value {
     });
     e.replace_session(session);
     e.path = path.clone();
-    if report.is_some() {
+    if report.is_some() || ptx.is_some() {
         // A new, unsaved session: closing it asks to save.
         e.mark_unsaved();
     }
@@ -267,6 +297,16 @@ pub fn install_loaded(e: &mut Engine, loaded: LoadedSession) -> Value {
         OpenRequestKind::DawProject => {
             let r = report.unwrap_or_default();
             json!({"name": s.name, "sample_rate": s.sample_rate.hz(), "tracks": s.tracks.len(), "report": r, "report_text": r.to_text()})
+        }
+        OpenRequestKind::ProTools => {
+            // The import's own result (tracks made, clips, markers, the report), with the new
+            // session's name and rate.
+            let mut v = ptx.unwrap_or_else(|| json!({}));
+            if let Some(o) = v.as_object_mut() {
+                o.insert("name".into(), json!(s.name));
+                o.insert("sample_rate".into(), json!(s.sample_rate.hz()));
+            }
+            v
         }
     }
 }
