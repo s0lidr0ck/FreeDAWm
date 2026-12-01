@@ -587,6 +587,9 @@ pub struct UiState {
     /// The Library folder (plugin presets, chains, track presets, Juke presets, templates) when
     /// the user moved it, say into a folder a sync service keeps; empty: the settings folder.
     pub library_dir: String,
+    /// The edit tool last chosen on this computer (`edit.tool`'s id); new empty sessions start on
+    /// it. None (a new install): the Smart Tool ([`UiState::new_session_tool`]).
+    pub edit_tool: Option<String>,
 }
 
 /// The plugin a successful command put on a track, if it was an insert (for the browser's recents).
@@ -608,6 +611,12 @@ pub const NEW_MIX_VIEWS: &[&str] = &["pitch"];
 pub const RENDER_HOLDS_DEVICE: &str = "Finish or cancel the render first";
 
 impl UiState {
+    /// The tool new empty sessions start on: the one last chosen here, the Smart Tool when none
+    /// was (a new install) or the saved one is unknown.
+    pub fn new_session_tool(&self) -> soundcraft_model::Tool {
+        self.edit_tool.as_deref().and_then(soundcraft_model::Tool::from_id).unwrap_or(soundcraft_model::Tool::Smart)
+    }
+
     /// Switches on, once, each of [`NEW_MIX_VIEWS`] these settings were saved without (an older
     /// `ui.json`), and records it, so a section the user turns off afterwards stays off. Returns
     /// whether anything changed. The host calls it on loading `ui.json`.
@@ -797,6 +806,7 @@ impl Default for UiState {
             show_plugin_browser: false,
             browser: browser::BrowserState::default(),
             library_dir: String::new(),
+            edit_tool: None,
         }
     }
 }
@@ -1695,6 +1705,12 @@ impl SoundApp {
                 if id == "app.quit" {
                     self.quit_requested = true;
                 }
+                if id == "edit.tool" {
+                    // Remembered on this computer: new empty sessions start on it.
+                    let tool = self.engine.session().edit.tool;
+                    self.ui.edit_tool = Some(tool.id().to_string());
+                    self.engine.new_session_tool = tool;
+                }
                 if id == "options.scrolling" {
                     // Re-selecting a scrolling mode resumes the playhead follow.
                     self.edit_layout.follow_hold = false;
@@ -1745,6 +1761,19 @@ impl SoundApp {
     /// this every frame, and a host that keeps `logic` from running (the launch splash) calls it.
     pub fn open_step(&mut self, ctx: &egui::Context) {
         open_progress::step(self, ctx);
+    }
+
+    /// Takes the tool new empty sessions start on from the preferences ([`UiState::new_session_tool`]:
+    /// the Smart Tool on a new install). With `empty_now` (the empty session the app starts with,
+    /// before any is opened) that session starts on it too, still unchanged as far as saving goes.
+    /// A session opened from a file keeps the tool it was saved with.
+    pub fn start_on_preferred_tool(&mut self, empty_now: bool) {
+        let tool = self.ui.new_session_tool();
+        self.engine.new_session_tool = tool;
+        if empty_now && self.engine.path.is_none() && self.engine.session().edit.tool != tool && !self.engine.is_dirty() {
+            self.engine.session_mut().edit.tool = tool;
+            self.engine.mark_clean();
+        }
     }
 
     /// What the UI lets go of when the session has just been replaced (open, new, close, revert):
@@ -3784,7 +3813,7 @@ fn one_f32() -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Services, SoundApp};
+    use super::{Services, SoundApp, UiState};
     use serde_json::json;
 
     #[test]
@@ -3827,6 +3856,51 @@ mod tests {
         let fell = 20.0 * (0.5 / ppm.level[0]).log10();
         assert!((fell - 24.0).abs() < 0.6, "fell {fell} dB");
         assert_eq!(crate::widgets::MeterScale::from_id("ppm"), Some(crate::widgets::MeterScale::Ppm));
+    }
+
+    #[test]
+    fn a_new_install_starts_on_the_smart_tool() {
+        use soundcraft_model::Tool;
+        // No ui.json, or one saved before the tool was remembered: the Smart Tool.
+        assert_eq!(UiState::default().new_session_tool(), Tool::Smart);
+        let older: UiState = serde_json::from_str(r#"{"show_splash": false}"#).unwrap();
+        assert_eq!(older.new_session_tool(), Tool::Smart);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.start_on_preferred_tool(true);
+        assert_eq!(app.engine.session().edit.tool, Tool::Smart, "the empty session at launch");
+        assert!(!app.engine.is_dirty(), "starting on it is no change to save");
+        for (command, params) in [("session.new", json!({"name": "B"})), ("session.close", json!({}))] {
+            app.run_sync(command, params).unwrap();
+            assert_eq!(app.engine.session().edit.tool, Tool::Smart, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_saved_tool_choice_is_kept() {
+        use soundcraft_model::Tool;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.start_on_preferred_tool(true);
+        app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
+        assert_eq!(app.ui.edit_tool.as_deref(), Some("grabber"), "the choice is remembered");
+        app.run_sync("session.new", json!({"name": "B"})).unwrap();
+        assert_eq!(app.engine.session().edit.tool, Tool::Grabber, "File › New starts on it");
+        // The next launch reads it back from ui.json.
+        let saved: UiState = serde_json::from_str(&serde_json::to_string(&app.ui).unwrap()).unwrap();
+        let mut next = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        next.ui = saved;
+        next.start_on_preferred_tool(true);
+        assert_eq!(next.engine.session().edit.tool, Tool::Grabber);
+        // A session opened from a file keeps its own: the preference is only for empty ones.
+        let mut opened = soundcraft_engine::Engine::default();
+        opened.path = Some("song.fdawm".into());
+        opened.session_mut().edit.tool = Tool::Pencil;
+        opened.mark_clean();
+        let mut app = SoundApp::new(opened, None, Services::default());
+        app.ui = UiState { edit_tool: Some("trim".into()), ..UiState::default() };
+        app.start_on_preferred_tool(true);
+        assert_eq!(app.engine.session().edit.tool, Tool::Pencil);
+        // A name the app no longer knows falls back to the Smart Tool.
+        assert_eq!(UiState { edit_tool: Some("lasso".into()), ..UiState::default() }.new_session_tool(), Tool::Smart);
     }
 
     #[test]

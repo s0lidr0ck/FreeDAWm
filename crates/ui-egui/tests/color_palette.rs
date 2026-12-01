@@ -36,12 +36,37 @@ fn every_colour_keeps_the_track_header_text_readable_in_both_themes() {
             }
         }
         // No tint: the header as it always was.
-        assert_eq!(track_backgrounds_with(&t, [222, 196, 72], false, 0.0).0, t.panel_bg2);
-        assert_eq!(track_backgrounds_with(&t, [222, 196, 72], false, f32::NAN).0, t.panel_bg2);
+        assert_eq!(track_backgrounds_with(&t, [222, 196, 72], false, 0.0).0, t.track_header);
+        assert_eq!(track_backgrounds_with(&t, [222, 196, 72], false, f32::NAN).0, t.track_header);
         // Tinted, it still takes the track's colour: a blue header is bluer than a red one.
         let blue = track_backgrounds_with(&t, GRID[MAIN_SHADE][8], false, 1.0).0;
         let red = track_backgrounds_with(&t, GRID[MAIN_SHADE][0], false, 1.0).0;
         assert!(blue.b() > blue.r() && red.r() > red.b(), "{name}: {blue:?} {red:?}");
+    }
+}
+
+#[test]
+fn light_track_headers_are_a_step_darker_and_their_names_read_at_four_and_a_half_to_one() {
+    let (light, dark) = (Tokens::LIGHT, Tokens::DARK);
+    let lum = |c: egui::Color32| contrast(c, egui::Color32::BLACK);
+    // Darker than the panels it used to share, and still plainly a light theme.
+    assert!(lum(light.track_header) < lum(light.panel_bg2), "{:?}", light.track_header);
+    assert!(contrast(light.track_header, egui::Color32::WHITE) < 1.7, "too dark for a light theme: {:?}", light.track_header);
+    // The dark theme's header is the colour it always was.
+    assert_eq!(dark.track_header, dark.panel_bg2);
+    // The track name (dimmer when not selected, darker when selected) and the dim labels, on
+    // every palette colour, at every tint the preference offers, including none.
+    let name = |selected: bool| if selected { light.text_dark } else { light.text.lerp_to_gamma(light.text_dim, 0.4) };
+    for c in palette().into_iter().chain(HARD) {
+        for tint in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            for selected in [false, true] {
+                let (head, _) = track_backgrounds_with(&light, c, selected, tint);
+                for (text, what) in [(name(selected), "name"), (light.text, "text"), (light.text_dim, "dim label")] {
+                    let k = contrast(text, head);
+                    assert!(k >= MIN_CONTRAST, "{c:?} tint {tint} selected={selected}: {what} on {head:?} is {k:.2}:1");
+                }
+            }
+        }
     }
 }
 

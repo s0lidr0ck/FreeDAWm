@@ -266,6 +266,9 @@ pub struct Engine {
     pub journal: Vec<(String, Value)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
+    /// The tool a new empty session (File › New without a template, Close) starts on. The app
+    /// sets it from its preferences; a session opened from a file keeps its own.
+    pub new_session_tool: soundcraft_model::Tool,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
     pub revision: u64,
     dirty: bool,
@@ -386,6 +389,7 @@ impl Engine {
             transport: TransportStatus::default(),
             journal: Vec::new(),
             path: None,
+            new_session_tool: soundcraft_model::Tool::default(),
             revision: 1,
             dirty: false,
             dirty_at: Cell::new((0, false)),

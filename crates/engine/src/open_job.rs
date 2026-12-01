@@ -112,7 +112,11 @@ impl OpenRequest {
         Some(match id {
             "session.open" => str_param(p, "path").map(|path| OpenRequest::Open { path: path.to_string() }).ok_or_else(|| bad(id, "`path` required")),
             "session.revert" => e.path.clone().map(|path| OpenRequest::Revert { path }).ok_or_else(|| bad(id, "the session has not been saved")),
-            "session.close" => Ok(OpenRequest::Fresh { session: Box::default() }),
+            "session.close" => {
+                let mut s = Session::default();
+                s.edit.tool = e.new_session_tool;
+                Ok(OpenRequest::Fresh { session: Box::new(s) })
+            }
             "file.import_dawproject" => match str_param(p, "path") {
                 Some(path) if crate::io::file_found(path) => Ok(OpenRequest::DawProject { path: path.to_string() }),
                 Some(path) => Err(bad(id, format!("no file at {path}"))),
@@ -129,7 +133,11 @@ impl OpenRequest {
                     SampleRate::new(i64_or(p, "sample_rate", 48_000).clamp(0, i64::from(u32::MAX)) as u32).map_err(|err| bad(id, err.to_string()))?;
                 let mut s = match str_param(p, "template").map(str::trim) {
                     Some("demo") => crate::demo::demo_session(),
-                    None | Some("" | "blank") => Session::new(name.clone(), sr),
+                    None | Some("" | "blank") => {
+                        let mut s = Session::new(name.clone(), sr);
+                        s.edit.tool = e.new_session_tool;
+                        s
+                    }
                     Some(path) => {
                         if !crate::io::file_found(path) {
                             return Err(bad(id, format!("no template file at {path}")));
@@ -397,5 +405,24 @@ mod tests {
             OpenRequest::from_command(&saved, "session.revert", &json!({})).unwrap().unwrap(),
             OpenRequest::Revert { path: "here.fdawm".into() }
         );
+    }
+
+    #[test]
+    fn new_empty_sessions_start_on_the_engines_new_session_tool() {
+        use soundcraft_model::Tool;
+        let fresh = |e: &Engine, id: &str, p: serde_json::Value| match OpenRequest::from_command(e, id, &p).unwrap().unwrap() {
+            OpenRequest::Fresh { session } => session.edit.tool,
+            other => panic!("{other:?}"),
+        };
+        let mut e = Engine::default();
+        assert_eq!(fresh(&e, "session.new", json!({})), Tool::default(), "an engine without the setting is as before");
+        for tool in [Tool::Smart, Tool::Trim] {
+            e.new_session_tool = tool;
+            assert_eq!(fresh(&e, "session.new", json!({"name": "A"})), tool);
+            assert_eq!(fresh(&e, "session.new", json!({"template": "blank"})), tool);
+            assert_eq!(fresh(&e, "session.close", json!({})), tool);
+        }
+        // The demo is a session of its own, with its own tool.
+        assert_eq!(fresh(&e, "session.new", json!({"template": "demo"})), crate::demo::demo_session().edit.tool);
     }
 }
