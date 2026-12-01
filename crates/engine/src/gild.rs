@@ -302,6 +302,8 @@ fn shifted(chans: &[Vec<f32>], rate: u32, cents: &dyn Fn(Option<f32>) -> f32, fo
 /// `chans` through a built-in module (wet as it sets it), its latency taken off, `extra` samples
 /// of tail rendered after.
 fn through(id: &str, params: &[(&str, f32)], chans: &[Vec<f32>], rate: f32, extra: usize, cancel: &AtomicBool) -> Result<Vec<Vec<f32>>, String> {
+    // Flush-to-zero, as the mix renders the module (see `soundcraft_sysmem::FlushDenormals`).
+    let _fpu = soundcraft_sysmem::FlushDenormals::new();
     let ch = chans.len().max(1);
     let mut p = soundcraft_dsp::create(id).ok_or_else(|| format!("{id} is not available"))?;
     p.prepare(rate, 1024, ch);

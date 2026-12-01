@@ -31,6 +31,8 @@ pub mod strip;
 pub mod synth;
 pub mod synth_mod;
 #[cfg(feature = "test-plugins")]
+pub mod test_ftz;
+#[cfg(feature = "test-plugins")]
 pub mod test_link;
 mod timed;
 pub mod utility;
@@ -111,7 +113,7 @@ const fn registry<const N: usize>(builtins: &[&'static PluginInfo], engines: &[&
 
 /// Plugins for tests only (feature `test-plugins`): found by id, never listed.
 #[cfg(feature = "test-plugins")]
-pub(crate) static TEST_REGISTRY: &[&PluginInfo] = &[&test_link::TEST_LINK_INFO, &test_link::TEST_LINK_BIG_INFO];
+pub(crate) static TEST_REGISTRY: &[&PluginInfo] = &[&test_link::TEST_LINK_INFO, &test_link::TEST_LINK_BIG_INFO, &test_ftz::TEST_FTZ_INFO];
 #[cfg(not(feature = "test-plugins"))]
 pub(crate) static TEST_REGISTRY: &[&PluginInfo] = &[];
 
@@ -192,6 +194,8 @@ fn instantiate_one(id: &str) -> Option<Box<dyn Plugin>> {
         "test_link" => Box::new(test_link::TestLink::new()),
         #[cfg(feature = "test-plugins")]
         "test_link_big" => Box::new(test_link::TestLink::big()),
+        #[cfg(feature = "test-plugins")]
+        "test_ftz" => Box::new(test_ftz::TestFtz),
         _ => return fs::engine(id).map(|e| (e.make)()),
     })
 }

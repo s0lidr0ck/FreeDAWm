@@ -428,6 +428,8 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
 
 /// Run plugin `id` with `params` over `audio`, in place.
 fn apply(id: &str, params: &[(String, f32)], audio: &mut [Vec<f32>], srf: f32) -> Result<()> {
+    // Flush-to-zero, as the mix renders the plug-in (see `soundcraft_sysmem::FlushDenormals`).
+    let _fpu = soundcraft_sysmem::FlushDenormals::new();
     let Some(mut pl) = soundcraft_dsp::create(id) else { return Err(bad("process.run", format!("cannot create `{id}`"))) };
     pl.prepare(srf, 1024, audio.len().max(1));
     for (k, v) in params {

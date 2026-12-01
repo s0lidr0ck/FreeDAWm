@@ -6194,6 +6194,7 @@ dependencies = [
  "serde",
  "serde_json",
  "soundcraft-audio-io",
+ "soundcraft-sysmem",
 ]
 
 [[package]]
@@ -6257,6 +6258,7 @@ dependencies = [
  "soundcraft-midi",
  "soundcraft-model",
  "soundcraft-plugin-bridge",
+ "soundcraft-sysmem",
  "soundcraft-time",
  "soundcraft-vst3-host",
  "thread-priority",
@@ -6344,6 +6346,7 @@ dependencies = [
  "soundcraft-midi",
  "soundcraft-mix",
  "soundcraft-model",
+ "soundcraft-sysmem",
  "soundcraft-time",
  "windows-registry",
 ]
@@ -6358,6 +6361,7 @@ dependencies = [
  "serde_json",
  "soundcraft-clap-host",
  "soundcraft-dsp",
+ "soundcraft-sysmem",
  "soundcraft-vst3-host",
 ]
 
