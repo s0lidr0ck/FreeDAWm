@@ -765,7 +765,7 @@ impl Dialogs {
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
 /// open instead. A take in progress is stopped first, so it counts as a change.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
-    if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_dawproject" | "app.quit")
+    if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_dawproject" | "file.import_ptx" | "app.quit")
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
     {
         return false;
@@ -805,6 +805,39 @@ fn path_key(id: &str) -> Option<&'static str> {
         Some("dir")
     } else {
         None
+    }
+}
+
+/// The audio files an import's Browse… lists by default: what File › Import › Audio reads.
+pub const AUDIO_EXTENSIONS: [&str; 18] =
+    ["wav", "wave", "bwf", "aif", "aiff", "aifc", "flac", "mp3", "ogg", "oga", "opus", "m4a", "m4b", "aac", "mp4", "caf", "mkv", "webm"];
+
+/// The open file dialog's filter for `purpose` (the command whose Browse… asks): the filter's
+/// name and the extensions it lists. `exts`, when the caller names some, is used for a purpose
+/// with no filter of its own; with neither, the audio files.
+pub fn open_filter(purpose: &str, exts: &[&str]) -> (&'static str, Vec<String>) {
+    let own = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<String>>();
+    match purpose {
+        // Sessions, and bundles (unpacked beside themselves when opened).
+        "session.open" => (
+            "FreeDAWm Session",
+            soundcraft_engine::model::SESSION_EXTENSIONS.iter().chain(&soundcraft_engine::io::BUNDLE_EXTENSIONS).map(|x| (*x).to_string()).collect(),
+        ),
+        "file.import_midi" => ("MIDI", own(&["mid", "midi", "smf"])),
+        // Uncompressed MusicXML only (a compressed .mxl is not read).
+        "file.import_musicxml" => ("MusicXML", own(&["musicxml", "xml"])),
+        "file.import_clip_groups" => ("Clip Groups", own(&["scgrp"])),
+        "file.import_dawproject" => ("DAWproject", own(&["dawproject"])),
+        // The AAF reader reads AAF files (OMF is not read yet).
+        "file.import_aaf" => ("AAF", own(&["aaf"])),
+        // Pro Tools 10 and later; the older .ptf and .pts are not read.
+        "file.import_ptx" | "file.import_ptx_into" => ("Pro Tools Session", own(&["ptx"])),
+        "scout.profile_import" => ("Sound Profile", own(&["json"])),
+        "track.load_preset" | "track.load_chain" => ("Preset", own(&["json"])),
+        "mix.multisample_load" => ("Instrument (SFZ, Decent Sampler)", own(&["sfz", "dspreset", "dslibrary"])),
+        // The files the caller asked for, when it named them.
+        _ if !exts.is_empty() => ("Files", own(exts)),
+        _ => ("Audio", own(&AUDIO_EXTENSIONS)),
     }
 }
 

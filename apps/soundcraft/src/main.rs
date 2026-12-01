@@ -621,31 +621,9 @@ fn save_prefs(ui: &UiState) {
 fn services() -> Services {
     let mut services = Services {
         pick_open: Some(Box::new(|purpose: &str, exts: &[&str]| {
-            let d = rfd::FileDialog::new();
-            let d = match purpose {
-                // Sessions, and bundles (unpacked beside themselves when opened).
-                "session.open" => {
-                    let exts: Vec<&str> =
-                        soundcraft_engine::model::SESSION_EXTENSIONS.iter().chain(&soundcraft_engine::io::BUNDLE_EXTENSIONS).copied().collect();
-                    d.add_filter("FreeDAWm Session", &exts)
-                }
-                "file.import_midi" => d.add_filter("MIDI", &["mid", "midi", "smf"]),
-                "file.import_dawproject" => d.add_filter("DAWproject", &["dawproject"]),
-                "file.import_ptx" => d.add_filter("Pro Tools Session", &["ptx"]),
-                "scout.profile_import" => d.add_filter("Sound Profile", &["json"]),
-                "track.load_preset" | "track.load_chain" => d.add_filter("Preset", &["json"]),
-                "mix.multisample_load" => d.add_filter("Instrument (SFZ, Decent Sampler)", &["sfz", "dspreset", "dslibrary"]),
-                // The files the caller asked for, when it named them.
-                _ if !exts.is_empty() => d.add_filter("Files", exts),
-                _ => d.add_filter(
-                    "Audio",
-                    &[
-                        "wav", "wave", "bwf", "aif", "aiff", "aifc", "flac", "mp3", "ogg", "oga", "opus", "m4a", "m4b", "aac", "mp4", "caf", "mkv",
-                        "webm",
-                    ],
-                ),
-            };
-            d.pick_file().map(|p| p.to_string_lossy().into_owned())
+            // Each command's own files (`dialogs::open_filter`, where a test checks them).
+            let (name, exts) = dialogs::open_filter(purpose, exts);
+            rfd::FileDialog::new().add_filter(name, &exts).pick_file().map(|p| p.to_string_lossy().into_owned())
         })),
         pick_save: Some(Box::new(|purpose: &str, default: &str| {
             let path = std::path::Path::new(default);
