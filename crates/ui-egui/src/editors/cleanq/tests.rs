@@ -398,3 +398,66 @@ fn guides_from_an_older_session_still_draw() {
     assert!(shown.iter().any(|s| s.starts_with("Sounds like") && s.ends_with("honk")), "read under the band: {shown:?}");
     assert!(!shown.iter().any(|s| s.starts_with("Usual move")), "no usual move to show");
 }
+
+// ---------------------------------------------------------------------------- the key switch
+fn listen_of(h: &Harness<SoundApp>, t: soundcraft_model::TrackId, m: ModuleId) -> Option<f32> {
+    h.state().engine.session().track(t).and_then(|x| x.mixer.module(m)).and_then(|i| i.params.get("b01_listen").copied())
+}
+
+/// A picture of the editor for a reviewer, when `SOUNDCRAFT_CLEANQ_PROOF_DIR` is set.
+fn proof(h: &mut Harness<SoundApp>, name: &str) {
+    if let Some(dir) = std::env::var_os("SOUNDCRAFT_CLEANQ_PROOF_DIR").map(std::path::PathBuf::from) {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(img) = h.render() {
+            let _ = img.save(dir.join(format!("{name}.png")));
+        }
+    }
+}
+
+/// The dynamic band's Listen switch: Self by default, Key one undo step; on Key with no key
+/// routed the band says so, and the warning goes once a source is picked.
+fn listen_switch(slim: bool) {
+    let (mut app, t, m) = app_with_cleanq();
+    app.ui.slim_editors = slim;
+    app.engine.execute("track.new", &json!({"name": "Kick"})).unwrap_or_default();
+    app.ui.drawer_tab = Some((t, m, "Band 1".into()));
+    let mut h = plain_harness(app, t, m);
+    h.run_steps(5);
+    let shown = texts(&h);
+    for want in ["DYNAMICS", "LISTEN", "Self", "Key"] {
+        assert!(shown.iter().any(|s| s == want), "{want} on the band card: {shown:?}");
+    }
+    assert_eq!(listen_of(&h, t, m).unwrap_or(0.0), 0.0, "Self until changed (the default)");
+    let steps = h.state().engine.undo_history().len();
+    click_text(&mut h, "Key");
+    assert_eq!(listen_of(&h, t, m), Some(1.0));
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1, "one undo step");
+    h.run_steps(2);
+    assert!(texts(&h).iter().any(|s| s == "LISTEN \u{00B7} NO KEY ROUTED"), "no key routed: the band says so");
+    proof(&mut h, if slim { "slim-key-no-source" } else { "band-key-no-source" });
+
+    // Pick a source: the warning goes.
+    let r = h.state_mut().engine.execute("mix.module_sidechain", &json!({"track": t.0, "module": m.0, "source": "Kick"}));
+    assert!(r.is_ok(), "{r:?}");
+    h.run_steps(3);
+    let shown = texts(&h);
+    assert!(shown.iter().any(|s| s == "LISTEN") && !shown.iter().any(|s| s.contains("NO KEY")), "{shown:?}");
+    proof(&mut h, if slim { "slim-key-routed" } else { "band-key-routed" });
+
+    // Back to Self: one more step, and undo takes it back to Key.
+    click_text(&mut h, "Self");
+    assert_eq!(listen_of(&h, t, m), Some(0.0));
+    h.state_mut().engine.undo();
+    h.run_steps(2);
+    assert_eq!(listen_of(&h, t, m), Some(1.0));
+}
+
+#[test]
+fn a_dynamic_band_listens_to_itself_or_the_key() {
+    listen_switch(false);
+}
+
+#[test]
+fn the_slim_drawer_has_the_listen_switch_too() {
+    listen_switch(true);
+}

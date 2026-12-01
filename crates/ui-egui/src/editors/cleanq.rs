@@ -28,7 +28,7 @@ use crate::editor_kit::icons::{cross, tri_down, turn_arrow};
 use crate::editor_kit::presets::{self, PresetState, RECALL_GESTURE};
 use crate::editor_kit::{Host, VstEditor, VstPalette, argb, rgb};
 use crate::editor_kit::{end_gesture, set_params, set_params_merged, set_state};
-use crate::module_graphs::cq_param_id;
+use crate::module_graphs::{cq_listen_id, cq_param_id};
 use crate::theme::{bold, regular};
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use serde_json::{Value, json};
