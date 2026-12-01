@@ -1,4 +1,4 @@
-//! The Spectrum editor's taps in the mix engine: they read what each track sends into the mix
+//! The Tangle editor's taps in the mix engine: they read what each track sends into the mix
 //! (after its fader, mute and pan), cost nothing while the editor is closed or a curve hidden, and
 //! allocate nothing while rendering.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

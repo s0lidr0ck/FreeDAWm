@@ -823,6 +823,10 @@ pub fn open_filter(purpose: &str, exts: &[&str]) -> (&'static str, Vec<String>) 
             "FreeDAWm Session",
             soundcraft_engine::model::SESSION_EXTENSIONS.iter().chain(&soundcraft_engine::io::BUNDLE_EXTENSIONS).map(|x| (*x).to_string()).collect(),
         ),
+        // Another session's tracks: a session file (read as session JSON), not a bundle.
+        "file.import_session_data" => ("FreeDAWm Session", own(&soundcraft_engine::model::SESSION_EXTENSIONS)),
+        // The movie reader opens ISO base media files only (MP4 and QuickTime; `soundcraft_video`).
+        "file.import_video" => ("Movie (MP4, QuickTime)", own(&["mp4", "m4v", "mov"])),
         "file.import_midi" => ("MIDI", own(&["mid", "midi", "smf"])),
         // Uncompressed MusicXML only (a compressed .mxl is not read).
         "file.import_musicxml" => ("MusicXML", own(&["musicxml", "xml"])),

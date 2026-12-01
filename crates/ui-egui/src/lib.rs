@@ -266,7 +266,7 @@ pub struct UiState {
     pub show_midi_editor: bool,
     /// The Vocal Editor (AI › Tune Vocal › Open…); plan 3 draws it.
     pub show_vocal_editor: bool,
-    /// The Spectrum editor (Window › Editors › Spectrum): a tab of the lower dock beside the Vocal
+    /// The Tangle editor (Window › Editors › Tangle): a tab of the lower dock beside the Vocal
     /// and MIDI editors (`spectrum_view`). Kept with the preferences, as they are.
     #[serde(default)]
     pub show_spectrum: bool,
@@ -1243,7 +1243,7 @@ pub struct SoundApp {
     pub score: score_editor::ScoreState,
     /// The Vocal Editor's selection, scroll and panel state.
     pub vocal: vocal_editor::VocalEditorState,
-    /// The Spectrum editor's analysis and curves between frames.
+    /// The Tangle editor's analysis and curves between frames.
     pub spectrum: spectrum_view::SpectrumView,
     /// The word lanes' selection, drag and retype, and tap mode.
     pub words: word_lane::WordUi,
@@ -3461,7 +3461,7 @@ impl SoundApp {
         fullscreen::step(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
-        // The Spectrum editor's taps run only while it is drawn.
+        // The Tangle editor's taps run only while it is drawn.
         self.spectrum.tick(ctx.cumulative_pass_nr());
         browser::thumbs::ThumbCache::capture_when_open(self, ctx);
         browser::scan_job::step(self, ctx);

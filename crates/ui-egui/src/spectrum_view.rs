@@ -1,4 +1,4 @@
-//! The Spectrum editor (Window › Editors › Spectrum, a tab of the lower dock beside the Vocal and
+//! The Tangle editor (Window › Editors › Tangle, a tab of the lower dock beside the Vocal and
 //! MIDI editors): the live frequency spectrum of every shown track in one graph, each curve in its
 //! track's colour, so tracks that crowd the same range stand out.
 //!

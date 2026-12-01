@@ -1,5 +1,5 @@
 //! Spectrum taps: what each track sends into the mix, after its fader, mute and pan, for the
-//! Spectrum editor to draw (`soundcraft-ui-egui`'s `spectrum_view`).
+//! Tangle editor to draw (`soundcraft-ui-egui`'s `spectrum_view`).
 //!
 //! One [`SpectrumTaps`] is made off the audio thread and lives for the whole process (the live
 //! engines get it from `soundcraft_playback::spectrum_taps`; offline renders never have it), so

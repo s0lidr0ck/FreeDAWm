@@ -1,5 +1,5 @@
-//! The Spectrum editor: a tab of the lower dock beside the Vocal and MIDI editors (Window ›
-//! Editors › Spectrum), one curve per shown track in its colour, the list's switches, Show all /
+//! The Tangle editor: a tab of the lower dock beside the Vocal and MIDI editors (Window ›
+//! Editors › Tangle), one curve per shown track in its colour, the list's switches, Show all /
 //! Hide all / Only selected tracks, hover, and the view kept with the session.
 
 use egui::{Pos2, Rect, vec2};
@@ -105,10 +105,10 @@ fn it_opens_from_the_window_menu_as_a_tab_beside_the_midi_editor() {
     let mut h = harness(app);
     assert!(!h.state().ui.docking.layout.contains(&Panel::Spectrum));
     assert!(!h.state().spectrum.taps.is_active(), "closed: the taps do not run");
-    // The menu leaf Window › Editors › Spectrum, run as the menu bar runs it.
+    // The menu leaf Window › Editors › Tangle, run as the menu bar runs it.
     let menus = soundcraft_ui_egui::menus::tree();
     let window = menus.iter().find(|n| n.label == "Window").unwrap();
-    let leaf = window.children.iter().find(|n| n.label == "Editors").unwrap().children.iter().find(|n| n.label == "Spectrum").unwrap();
+    let leaf = window.children.iter().find(|n| n.label == "Editors").unwrap().children.iter().find(|n| n.label == "Tangle").unwrap();
     let id = soundcraft_ui_egui::menus::command_for_path(&leaf.path, &soundcraft_ui_egui::menus::ui_aliases()).unwrap();
     assert_eq!(id, "window.spectrum");
     h.state_mut().run(&id, json!({})).unwrap();
@@ -129,10 +129,10 @@ fn it_opens_from_the_window_menu_as_a_tab_beside_the_midi_editor() {
             _ => {}
         }
     }
-    assert!(tabbed, "Spectrum is a tab after the MIDI Editor: {layout:?}");
+    assert!(tabbed, "Tangle is a tab after the MIDI Editor: {layout:?}");
     assert!(h.state().spectrum.taps.is_active(), "drawn: the taps run");
     let strip = |h: &Harness<SoundApp>, label: &str| h.ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("soundcraft-dock-tab", label))));
-    assert!(strip(&h, "MIDI EDITOR").unwrap().right() < strip(&h, "SPECTRUM").unwrap().left(), "the lower dock strip has SPECTRUM after MIDI EDITOR");
+    assert!(strip(&h, "MIDI EDITOR").unwrap().right() < strip(&h, "TANGLE").unwrap().left(), "the lower dock strip has TANGLE after MIDI EDITOR");
     // The list: every track that sounds, and the master.
     for name in ["Kick", "Bass", "Keys", "Vox", "Verb", "Master"] {
         checkbox!(h, name);
