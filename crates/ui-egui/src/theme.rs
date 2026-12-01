@@ -181,6 +181,8 @@ pub struct Tokens {
     pub big_counter_bg: Color32,
     /// Edit-window track header, selected.
     pub header_selected: Color32,
+    /// Edit-window track header, not selected (with no track tint; the tint starts from it).
+    pub track_header: Color32,
     /// Mix-window strip, selected.
     pub strip_selected: Color32,
     /// Marker names on the marker ruler.
@@ -290,6 +292,7 @@ impl Tokens {
         visible_dot: Color32::from_rgb(200, 200, 200),
         big_counter_bg: Color32::from_rgb(0, 0, 0),
         header_selected: Color32::from_rgb(52, 58, 66),
+        track_header: Color32::from_rgb(44, 44, 45),
         strip_selected: Color32::from_rgb(54, 58, 64),
         marker_text: Color32::from_rgb(236, 236, 236),
         playlist_lane: Color32::from_rgb(30, 30, 31),
@@ -382,6 +385,8 @@ impl Tokens {
         visible_dot: Color32::from_rgb(86, 89, 96),
         big_counter_bg: Color32::from_rgb(224, 226, 228),
         header_selected: Color32::from_rgb(184, 200, 224),
+        // A step darker than the panels, so the names stand out (still a light header).
+        track_header: Color32::from_rgb(203, 206, 212),
         strip_selected: Color32::from_rgb(184, 200, 224),
         marker_text: Color32::from_rgb(24, 25, 28),
         playlist_lane: Color32::from_rgb(200, 202, 206),
@@ -439,10 +444,10 @@ pub fn track_backgrounds(color: [u8; 3], selected: bool, tint: f32) -> (Color32,
 pub fn track_backgrounds_with(t: &Tokens, color: [u8; 3], selected: bool, tint: f32) -> (Color32, Color32) {
     let k = if tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.0 };
     if k <= 0.0 {
-        return if selected { (t.header_selected, t.playlist_alt) } else { (t.panel_bg2, t.playlist_bg) };
+        return if selected { (t.header_selected, t.playlist_alt) } else { (t.track_header, t.playlist_bg) };
     }
     let c = rgb(color);
-    let header = t.panel_bg2.lerp_to_gamma(c, k * 0.55);
+    let header = t.track_header.lerp_to_gamma(c, k * 0.55);
     let header = if selected { crate::widgets::shade(header, 0.1) } else { header };
     let header = crate::strip_tint::readable(t, header, &[t.text, t.text_dim], 0.0);
     let lane = if selected { t.playlist_alt } else { t.playlist_bg }.lerp_to_gamma(c, k * 0.2);
