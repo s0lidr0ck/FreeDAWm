@@ -31,7 +31,7 @@ The curves keep CleanQ's analyser's pace, dB range and fall-off (CleanQ itself i
   curves over each other and read as busier.)
 - **Tilt** in the toolbar (off at first, kept with the session) raises the drawn curves 4.5 dB an
   octave about 1 kHz (-9 dB at 250 Hz, +9 dB at 4 kHz), so a mix reads level instead of sloping
-  down to the highs. Only the drawing moves: the reading under the pointer stays the true level
+  down to the highs. Only the drawing moves: which tracks overlap is worked out untilted, and the reading under the pointer stays the true level
   and says "(untilted)" while Tilt is on.
 - It works whenever the mixer runs: playing, and stopped while a track monitors its input. With
   the transport stopped and nothing monitored the curves fall away.
@@ -43,7 +43,7 @@ overlaps Keys, Pad", or "Vox: nothing in its way"); every other track fades to a
 readout at the right of the buttons (on the plot, when the dock is narrow) gives the frequency and
 level under the pointer, unweighted ("Bass   80 Hz   -42.0 dBFS").
 
-**What counts as overlapping** comes from the curves as drawn, only for the track pointed at: of
+**What counts as overlapping** comes from the curves as drawn without Tilt (Tilt changes the picture, never the verdict), only for the track pointed at: of
 the part of its curve within 30 dB of its own peak, the share another track's curve also reaches
 (where the other is as loud or louder it covers that part fully; where it is quieter, only up to
 its own height). A track that covers at least **40%** is named, most first. The master is never

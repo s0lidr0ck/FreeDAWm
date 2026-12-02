@@ -11,7 +11,7 @@
 //! curve is then the power average of a third of an octave around it ([`HALF_BAND`]), integrated
 //! over the spectrum drawn as straight lines between bins, so the curves are clean shapes with no
 //! steps in the lows. The Tilt switch adds 4.5 dB an octave about 1 kHz to the drawn curves only;
-//! readings stay untilted. At most [`FFTS_PER_FRAME`] curves are analysed in a frame, the rest wait their turn,
+//! readings and the overlap verdict ([`overlap_share`]) stay untilted. At most [`FFTS_PER_FRAME`] curves are analysed in a frame, the rest wait their turn,
 //! so 24 curves keep the 30 Hz pace at 60 frames a second. A hidden curve has no tap and no
 //! analysis.
 //!
@@ -173,6 +173,9 @@ struct CurveState {
     cum: Vec<f64>,
     /// What is drawn in each pixel column of the plot (0..1 over -96..0 dB, tilted with Tilt).
     cols: Vec<f32>,
+    /// The same columns never tilted: what [`overlap_share`] reads, so Tilt changes the picture
+    /// and not which tracks count as overlapping.
+    flat: Vec<f32>,
 }
 
 /// The editor's state between frames (not saved: the shown curves are, in the session).
@@ -318,6 +321,7 @@ impl SpectrumView {
                     pw: Vec::new(),
                     cum: Vec::new(),
                     cols: Vec::new(),
+                    flat: Vec::new(),
                 },
             );
         }
@@ -371,21 +375,24 @@ impl SpectrumView {
         }
     }
 
-    /// Reads each shown curve's hold into the plot's `w` pixel columns. Returns whether any is
-    /// above the floor (worth another frame soon).
+    /// Reads each shown curve's hold into the plot's `w` pixel columns, as drawn (`cols`, tilted
+    /// with Tilt) and untilted (`flat`, for the overlaps). Returns whether any is above the floor
+    /// (worth another frame soon).
     fn columns(&mut self, w: usize, tilt: bool) -> bool {
         let rate = self.rate;
+        let to_col = |db: f32| ((db - BOTTOM_DB) / (TOP_DB - BOTTOM_DB)).clamp(0.0, 1.0);
         let mut live = false;
         for s in self.curves.values_mut() {
             s.cols.clear();
-            s.cols.extend((0..w).map(|px| {
+            s.flat.clear();
+            for px in 0..w {
                 let hz = hz_at((px as f32 + 0.5) / w as f32);
                 let (f0, f1) = band(hz);
                 let db = band_db(&s.pw, &s.cum, f0, f1, rate);
+                s.flat.push(to_col(db));
                 // Tilt moves what is there; the silent floor stays the floor.
-                let db = if tilt && db > BOTTOM_DB { db + tilt_db(hz) } else { db };
-                ((db - BOTTOM_DB) / (TOP_DB - BOTTOM_DB)).clamp(0.0, 1.0)
-            }));
+                s.cols.push(to_col(if tilt && db > BOTTOM_DB { db + tilt_db(hz) } else { db }));
+            }
             live |= s.cols.iter().any(|v| *v > 0.0);
         }
         live
@@ -717,8 +724,8 @@ pub const OVERLAP_RANGE_DB: f32 = 30.0;
 /// A track is named as overlapping the pointed-at one when it covers at least this share of it.
 pub const OVERLAP_SHARE: f32 = 0.4;
 
-/// How much of curve `a` curve `b` covers, 0..1, from the drawn curves (columns of 0..1 over the
-/// graph's -96..0 dB, so equal room per octave): each one's height above a floor
+/// How much of curve `a` curve `b` covers, 0..1, from the curves' columns, never tilted (0..1 over
+/// the graph's -96..0 dB, so equal room per octave; Tilt changes only the drawing): each one's height above a floor
 /// [`OVERLAP_RANGE_DB`] under `a`'s own peak, and of `a`'s, the part `b` reaches as well
 /// (`Σ min(a, b) / Σ a`). A track as loud as `a` across `a`'s band covers it wholly; one a few dB
 /// lower covers most of it; one elsewhere, or far below, little or none.
@@ -736,10 +743,11 @@ pub fn overlap_share(a: &[f32], b: &[f32]) -> f32 {
 }
 
 impl SpectrumView {
-    /// How much of `a` `b` covers ([`overlap_share`]), as last drawn (0 when either is not shown).
+    /// How much of `a` `b` covers ([`overlap_share`]), as last drawn but untilted (0 when either
+    /// is not shown).
     pub fn share_of(&self, a: Curve, b: Curve) -> f32 {
         match (self.curves.get(&a), self.curves.get(&b)) {
-            (Some(x), Some(y)) => overlap_share(&x.cols, &y.cols),
+            (Some(x), Some(y)) => overlap_share(&x.flat, &y.flat),
             _ => 0.0,
         }
     }
@@ -752,7 +760,7 @@ impl SpectrumView {
             .drawn
             .iter()
             .filter(|o| **o != c && **o != Curve::Master)
-            .filter_map(|o| self.curves.get(o).map(|s| (*o, overlap_share(&a.cols, &s.cols))))
+            .filter_map(|o| self.curves.get(o).map(|s| (*o, overlap_share(&a.flat, &s.flat))))
             .filter(|(_, k)| *k >= OVERLAP_SHARE)
             .collect();
         v.sort_by(|x, y| y.1.total_cmp(&x.1));
@@ -1474,6 +1482,47 @@ mod tests {
         assert!((tilted[px_1k] - plain[px_1k]).abs() < 0.01, "no change at the pivot");
         assert!((tilt_db(2000.0) - 4.5).abs() < 1e-4 && (tilt_db(250.0) + 9.0).abs() < 1e-4);
         assert!((view.level(c, 5000.0).unwrap() - at_5k).abs() < 1e-6, "readings stay untilted");
+    }
+
+    /// Tilt changes the picture, not the verdict: the same two curves overlap (or not) by the
+    /// same shares with Tilt off and on. Here A is flat from 100 Hz to 10 kHz and B flat at the
+    /// same level from 100 Hz to 1 kHz: untilted B covers about half of A; tilted, A's highs
+    /// would rise 15 dB and B would cover almost none of what is left of A's top 30 dB.
+    #[test]
+    fn tilt_does_not_change_which_tracks_overlap() {
+        let taps: &'static SpectrumTaps = Box::leak(Box::new(SpectrumTaps::new()));
+        let mut view = SpectrumView { taps, ..SpectrumView::default() };
+        let (a, b) = (Curve::Track(soundcraft_model::TrackId(1)), Curve::Track(soundcraft_model::TrackId(2)));
+        view.sync(&[a, b], 0.0);
+        view.rate = 48_000.0;
+        view.drawn = vec![a, b];
+        let bins = SPEC_FFT / 2 + 1;
+        let bin_hz = 48_000.0 / SPEC_FFT as f32;
+        let flat = |lo: f32, hi: f32| -> Vec<f32> {
+            (0..bins)
+                .map(|k| {
+                    let hz = k as f32 * bin_hz;
+                    if (lo..=hi).contains(&hz) { (-30.0 - BOTTOM_DB) / (TOP_DB - BOTTOM_DB) } else { 0.0 }
+                })
+                .collect()
+        };
+        for (c, held) in [(a, flat(100.0, 10_000.0)), (b, flat(100.0, 1_000.0))] {
+            let st = view.curves.get_mut(&c).unwrap();
+            integrate(&held, &mut st.pw, &mut st.cum);
+            st.held = held;
+        }
+        let read = |view: &SpectrumView| (view.overlaps(a), view.overlaps(b), view.share_of(a, b), view.share_of(b, a));
+        view.columns(800, false);
+        let plain_cols = view.curves[&a].cols.clone();
+        let off = read(&view);
+        view.columns(800, true);
+        assert_ne!(view.curves[&a].cols, plain_cols, "Tilt changes what is drawn");
+        let on = read(&view);
+        assert_eq!(off, on, "the same overlaps and shares with Tilt off and on");
+        assert_eq!(off.0, vec![b], "B covers about half of A: {}", off.2);
+        // The drawn (tilted) curves alone would have said otherwise: the case is a real one.
+        let drawn = overlap_share(&view.curves[&a].cols, &view.curves[&b].cols);
+        assert!(off.2 >= OVERLAP_SHARE && drawn < OVERLAP_SHARE, "untilted {} vs drawn {drawn}", off.2);
     }
 
     #[test]
