@@ -130,7 +130,7 @@ fn dynamic_bands_render_as_before_the_key() {
     }
     crate::plugins::golden::check(&names, &got, super::self_reference::REF, "src/plugins/fs/cleanq/self_reference.rs");
 
-    // With a key routed and every band on Self (the default), the render is the same again,
+    // With a key routed and every band's Key Off (the default), the render is the same again,
     // bit for bit with the unkeyed one.
     let key = vec![noise(96_000, 0.9, 5), noise(96_000, 0.9, 6)];
     for ((name, mut s), want) in reference_setups().into_iter().zip(&got) {
@@ -185,14 +185,14 @@ fn cleanq_takes_a_key_and_every_band_listens_to_itself_by_default() {
     for slot in 0..q::NUM_BANDS {
         assert_eq!(s.param(CLEANQ_PARAMS[listen_param(slot)].id), Some(LISTEN_SELF));
     }
-    // Factory presets say nothing about it: every band stays on Self.
+    // Factory presets say nothing about it: every band's Key stays Off.
     for (name, json) in factory_presets("fs_cleanq") {
         let p = FsPreset::parse(json, &CLEANQ_INFO).expect("parses");
         assert!(p.values.keys().all(|k| !k.ends_with("_listen")), "{name}");
     }
 }
 
-/// Bands on Self do not hear the key at all: no key, an absent key and a loud key all render
+/// Bands with Key Off do not hear the key at all: no key, an absent key and a loud key all render
 /// the same, bit for bit.
 #[test]
 fn bands_on_self_ignore_the_key() {
@@ -211,7 +211,7 @@ fn bands_on_self_ignore_the_key() {
 }
 
 /// "Dip the bass at 60 Hz only when the kick hits": the band pulls the bass's 60 Hz down while
-/// the kick plays and lets it back up between hits; on Self the same band pulls it down all
+/// the kick plays and lets it back up between hits; with Key Off the same band pulls it down all
 /// the time (the bass is always over the threshold).
 #[test]
 fn a_band_on_key_dips_only_while_the_key_plays() {
@@ -232,7 +232,7 @@ fn a_band_on_key_dips_only_while_the_key_plays() {
     let mut own = keyed_band(60.0, LISTEN_SELF, q::PLACE_STEREO);
     let mut io = vec![bass.clone(), bass.clone()];
     run_keyed(&mut own, &mut io, 512, true, Some(&key));
-    assert!(rms(&io[0], 28_000, 34_000) < steady * 0.5, "on Self the bass pulls itself down");
+    assert!(rms(&io[0], 28_000, 34_000) < steady * 0.5, "with Key Off the bass pulls itself down");
 
     // The detector filter is the band's own: a key with no energy near 60 Hz does nothing.
     let hat = bursts(len, 8_000.0, 0.9, 4_800, &[12_000, 36_000]);
@@ -242,7 +242,7 @@ fn a_band_on_key_dips_only_while_the_key_plays() {
     assert!((rms(&io[0], 14_000, 16_000) / steady - 1.0).abs() < 0.05, "a hi-hat key leaves the 60 Hz alone");
 }
 
-/// No key routed: a band on Key does nothing dynamic. It renders exactly as the same band with
+/// No key routed: a band with Key On does nothing dynamic. It renders exactly as the same band with
 /// its dynamics off (its static setting), shows no movement, and never falls back to the track.
 #[test]
 fn a_band_on_key_without_a_key_stays_static() {

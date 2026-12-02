@@ -39,16 +39,20 @@
 //!   editor are UI-only.
 //!
 //! FreeDAWm additions (not in the C++), after the C++ parameters so its order is kept:
-//! - **Key input** ([`Plugin::process_with_sidechain`]): each band has a `Listen` switch
-//!   (`b01_listen` .. `b24_listen`, Self / Key, Self by default). A dynamic band on Key runs its
+//! - **Key input** ([`Plugin::process_with_sidechain`]): each band has a `Key` switch shown as
+//!   "B1 Key" .. "B24 Key" (Off / On, Off by default; the ids stay `b01_listen` .. `b24_listen`,
+//!   the name they were saved under first, so earlier sessions load). A dynamic band with Key On
+//!   runs its
 //!   own detector band-pass (centred on the band's frequency, its Q) over the key instead of the
 //!   track, so a kick keying a 60 Hz bass band reacts to the kick's energy around 60 Hz. The
 //!   key is read in the band's place, as Comp reads it in its channel mode: Stereo takes the
 //!   louder side of the key, Left / Right that side, Mid / Side the key's mid or side. The host
 //!   gives one key buffer per channel (a mono source keys both sides alike, so its side is
 //!   silent: a Side band on Key needs a stereo source with a difference between its sides).
-//!   With no key routed a band on Key does nothing dynamic (it stays at its static gain); it
-//!   never falls back to the track. Bands on Self are untouched, sample for sample.
+//!   With no key routed a band with Key On does nothing dynamic (it stays at its static gain); it
+//!   never falls back to the track. Bands with Key Off are untouched, sample for sample. (The
+//!   switch was called Listen: Self / Key for a day; "Listen" means hearing the detector in Comp,
+//!   so it shows as Key: Off / On. Stored values are the same: 0 = Off, 1 = On.)
 //! - The key lines up with the audio it controls in every setting: the EQ itself has no
 //!   latency, and the dynamic ceiling's frame delay comes after it, on the already-keyed audio.
 
@@ -127,13 +131,13 @@ pub const C_RELEASE: usize = FIRST_CEIL_PARAM + 5;
 pub const C_DELTA: usize = FIRST_CEIL_PARAM + 6;
 /// The C++ layout ends here (254 values); FreeDAWm's own parameters follow.
 pub const NUM_CPP_PARAMS: usize = FIRST_CEIL_PARAM + 7; // 254
-/// Each band's `Listen` switch (Self / Key), band 1 first: FreeDAWm's, after the C++ layout.
+/// Each band's `Key` switch (Off / On; ids `bNN_listen`), band 1 first: FreeDAWm's, after the C++ layout.
 pub const FIRST_LISTEN_PARAM: usize = NUM_CPP_PARAMS;
 pub const NUM_HOST_PARAMS: usize = FIRST_LISTEN_PARAM + q::NUM_BANDS; // 278
 
-/// `Listen` choice: the band's detector hears the track itself.
+/// `Key` switch Off: the band's detector hears the track itself.
 pub const LISTEN_SELF: f32 = 0.0;
-/// `Listen` choice: the band's detector hears the sidechain key.
+/// `Key` switch On: the band's detector hears the sidechain key.
 pub const LISTEN_KEY: f32 = 1.0;
 
 /// Host parameter index for one band field.
@@ -141,7 +145,7 @@ pub const fn band_param(slot: usize, field: usize) -> usize {
     NUM_GLOBAL_PARAMS + slot * NUM_BAND_FIELDS + field
 }
 
-/// Host parameter index of one band's `Listen` switch.
+/// Host parameter index of one band's `Key` switch.
 pub const fn listen_param(slot: usize) -> usize {
     FIRST_LISTEN_PARAM + slot
 }
@@ -216,7 +220,7 @@ const fn ranged(id: &'static str, name: &'static str, min: f32, max: f32, defaul
 const ON_CHOICES: [&str; 3] = ["Off", "Bypassed", "Active"];
 const TYPE_CHOICES: [&str; 7] = ["Bell", "Low Shelf", "High Shelf", "Low Cut", "High Cut", "Notch", "Band Pass"];
 const PLACE_CHOICES: [&str; 5] = ["Stereo", "Left", "Right", "Mid", "Side"];
-const LISTEN_CHOICES: [&str; 2] = ["Self", "Key"];
+const LISTEN_CHOICES: [&str; 2] = ["Off", "On"];
 const SLOPE_CHOICES: [&str; 8] = ["6 dB/oct", "12 dB/oct", "18 dB/oct", "24 dB/oct", "36 dB/oct", "48 dB/oct", "72 dB/oct", "96 dB/oct"];
 const SOLO_CHOICES: [&str; 25] = [
     "None", "Band 1", "Band 2", "Band 3", "Band 4", "Band 5", "Band 6", "Band 7", "Band 8", "Band 9", "Band 10", "Band 11", "Band 12", "Band 13",
@@ -224,7 +228,7 @@ const SOLO_CHOICES: [&str; 25] = [
 ];
 
 /// The table, built in declaration order like `getParamDefs()`: the seven globals, band 1..24 x ten
-/// fields, then the dynamic ceiling's seven; then FreeDAWm's: each band's `Listen` switch.
+/// fields, then the dynamic ceiling's seven; then FreeDAWm's: each band's `Key` switch.
 macro_rules! cleanq_params {
     ($( ($tag:literal, $num:literal) ),* $(,)?) => {
         [
@@ -257,14 +261,14 @@ macro_rules! cleanq_params {
             ranged("ceilRelease", "Ceiling Release", 20.0, 1000.0, 120.0, Unit::Ms, "Ceiling"),
             fs_toggle("ceilDelta", "Ceiling Delta", 0.0, "Ceiling"),
             $(
-                fs_choice(concat!("b", $tag, "_listen"), concat!("B", $num, " Listen"), LISTEN_SELF, concat!("Band ", $num), &LISTEN_CHOICES),
+                fs_choice(concat!("b", $tag, "_listen"), concat!("B", $num, " Key"), LISTEN_SELF, concat!("Band ", $num), &LISTEN_CHOICES),
             )*
         ]
     };
 }
 
 /// Parameters in the C++ order (`Parameters.h`), ids, ranges and defaults verbatim, then
-/// FreeDAWm's own (each band's `Listen`).
+/// FreeDAWm's own (each band's `Key` switch).
 pub static CLEANQ_PARAMS: [ParamInfo; NUM_HOST_PARAMS] = cleanq_params!(
     ("01", 1),
     ("02", 2),
@@ -756,11 +760,12 @@ mod tests {
         assert_eq!(ids[7..17], ["b01_on", "b01_type", "b01_place", "b01_slope", "b01_dyn", "b01_freq", "b01_gain", "b01_q", "b01_thr", "b01_range"]);
         assert_eq!(ids[band_param(23, F_RANGE)], "b24_range");
         assert_eq!(ids[247..254], ["ceilOn", "ceilThr", "ceilAmount", "ceilMaxCut", "ceilAttack", "ceilRelease", "ceilDelta"]);
-        // FreeDAWm's after the C++ layout: each band's Listen, Self by default.
+        // FreeDAWm's after the C++ layout: each band's Key switch, Off by default; the ids keep
+        // the first name (`_listen`) so sessions saved with it load.
         assert_eq!((ids[listen_param(0)], ids[listen_param(23)]), ("b01_listen", "b24_listen"));
         assert_eq!(CLEANQ_PARAMS[listen_param(4)].default, LISTEN_SELF);
-        assert_eq!(CLEANQ_PARAMS[listen_param(4)].choices, ["Self", "Key"]);
-        assert_eq!((CLEANQ_PARAMS[listen_param(4)].name, CLEANQ_PARAMS[listen_param(4)].group), ("B5 Listen", "Band 5"));
+        assert_eq!(CLEANQ_PARAMS[listen_param(4)].choices, ["Off", "On"]);
+        assert_eq!((CLEANQ_PARAMS[listen_param(4)].name, CLEANQ_PARAMS[listen_param(4)].group), ("B5 Key", "Band 5"));
         let mut unique = ids.clone();
         unique.sort_unstable();
         unique.dedup();

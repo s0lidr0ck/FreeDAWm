@@ -746,7 +746,7 @@ pub fn cq_param_id(slot: usize, field: usize) -> &'static str {
     CLEANQ_PARAMS.get(cq::band_param(slot, field)).map_or("", |p| p.id)
 }
 
-/// The id of CleanQ band `slot`'s Listen switch (Self / Key).
+/// The id of CleanQ band `slot`'s Key switch (Off / On; the id says `listen`, its first name).
 pub fn cq_listen_id(slot: usize) -> &'static str {
     CLEANQ_PARAMS.get(cq::listen_param(slot)).map_or("", |p| p.id)
 }

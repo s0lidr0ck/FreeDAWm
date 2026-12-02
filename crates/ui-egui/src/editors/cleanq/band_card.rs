@@ -344,27 +344,28 @@ pub(super) fn card_body(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Edito
     }
 }
 
-/// What the band's detector listens to (FreeDAWm): the track itself or the sidechain key, in
-/// the dynamics' free space beside Release. On Key with no key routed it says so: the band then
-/// stays at its static gain.
+/// Whether the band's detector hears the sidechain key (FreeDAWm) instead of the track, in the
+/// dynamics' free space beside Release. Shown as Key: Off / On (the parameter ids keep their
+/// first name, `bNN_listen`). With Key On and no key routed it says so: the band then stays at
+/// its static gain.
 fn listen_switch(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, slot: usize, r: Rect) {
     let key = pv(cx.ins(), cq_listen_id(slot)) > 0.5;
     let missing = key && cx.ins().sidechain.is_none();
     let label_h = 12.0;
-    let label = if missing { "LISTEN \u{00B7} NO KEY ROUTED" } else { "LISTEN" };
+    let label = if missing { "KEY \u{00B7} NO SOURCE ROUTED" } else { "KEY" };
     let label_r = Rect::from_min_size(r.min, vec2(r.width(), label_h));
     ui.painter().text(pos2(r.left() + 2.0, label_r.center().y), Align2::LEFT_CENTER, label, regular(9.0), if missing { WARN } else { TEXT_FAINT });
     let btns = Rect::from_min_max(pos2(r.left(), r.top() + label_h + 2.0), r.max);
     let half = btns.width() / 2.0;
     for (k, name, tip) in [
-        (false, "Self", "The band's detector listens to this track"),
+        (false, "Off", "The band's detector hears this track"),
         (
             true,
-            "Key",
+            "On",
             if missing {
-                "The band's detector listens to the sidechain key, but no key is routed: it stays at its static gain. Pick a source in the insert's Sidechain row."
+                "The band's detector hears the sidechain key, but no source is routed: the band stays at its static gain. Pick a source in the insert's Sidechain row."
             } else {
-                "The band's detector listens to the sidechain key, around the band's own frequency"
+                "The band's detector hears the sidechain key, around the band's own frequency"
             },
         ),
     ] {

@@ -414,8 +414,27 @@ fn proof(h: &mut Harness<SoundApp>, name: &str) {
     }
 }
 
-/// The dynamic band's Listen switch: Self by default, Key one undo step; on Key with no key
-/// routed the band says so, and the warning goes once a source is picked.
+/// Clicks the Key switch's `Off` / `On`: the lowest such text on the card (the band's own On / Off
+/// button sits in its header, above the dynamics).
+fn click_key(h: &mut Harness<SoundApp>, want: &str) {
+    let at = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Text(t) if t.galley.job.text == want => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+        .max_by(|a, b| a.y.total_cmp(&b.y));
+    let Some(at) = at else { panic!("no {want:?} on screen") };
+    ev(h, at, None);
+    ev(h, at, Some(true));
+    ev(h, at, Some(false));
+    h.run_steps(2);
+}
+
+/// The dynamic band's Key switch: Off by default, On one undo step; On with no key routed the
+/// band says so, and the warning goes once a source is picked.
 fn listen_switch(slim: bool) {
     let (mut app, t, m) = app_with_cleanq();
     app.ui.slim_editors = slim;
@@ -424,16 +443,17 @@ fn listen_switch(slim: bool) {
     let mut h = plain_harness(app, t, m);
     h.run_steps(5);
     let shown = texts(&h);
-    for want in ["DYNAMICS", "LISTEN", "Self", "Key"] {
+    for want in ["DYNAMICS", "KEY", "Off", "On"] {
         assert!(shown.iter().any(|s| s == want), "{want} on the band card: {shown:?}");
     }
-    assert_eq!(listen_of(&h, t, m).unwrap_or(0.0), 0.0, "Self until changed (the default)");
+    assert!(!shown.iter().any(|s| s == "LISTEN" || s == "Self"), "the switch no longer says Listen / Self: {shown:?}");
+    assert_eq!(listen_of(&h, t, m).unwrap_or(0.0), 0.0, "Off until changed (the default)");
     let steps = h.state().engine.undo_history().len();
-    click_text(&mut h, "Key");
+    click_key(&mut h, "On");
     assert_eq!(listen_of(&h, t, m), Some(1.0));
     assert_eq!(h.state().engine.undo_history().len(), steps + 1, "one undo step");
     h.run_steps(2);
-    assert!(texts(&h).iter().any(|s| s == "LISTEN \u{00B7} NO KEY ROUTED"), "no key routed: the band says so");
+    assert!(texts(&h).iter().any(|s| s == "KEY \u{00B7} NO SOURCE ROUTED"), "no key routed: the band says so");
     proof(&mut h, if slim { "slim-key-no-source" } else { "band-key-no-source" });
 
     // Pick a source: the warning goes.
@@ -441,11 +461,11 @@ fn listen_switch(slim: bool) {
     assert!(r.is_ok(), "{r:?}");
     h.run_steps(3);
     let shown = texts(&h);
-    assert!(shown.iter().any(|s| s == "LISTEN") && !shown.iter().any(|s| s.contains("NO KEY")), "{shown:?}");
+    assert!(shown.iter().any(|s| s == "KEY") && !shown.iter().any(|s| s.contains("NO SOURCE")), "{shown:?}");
     proof(&mut h, if slim { "slim-key-routed" } else { "band-key-routed" });
 
-    // Back to Self: one more step, and undo takes it back to Key.
-    click_text(&mut h, "Self");
+    // Back to Off: one more step, and undo takes it back to On.
+    click_key(&mut h, "Off");
     assert_eq!(listen_of(&h, t, m), Some(0.0));
     h.state_mut().engine.undo();
     h.run_steps(2);
