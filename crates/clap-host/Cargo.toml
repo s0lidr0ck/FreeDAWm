@@ -11,6 +11,7 @@ repository.workspace = true
 soundcraft-dsp.workspace = true
 serde.workspace = true
 soundcraft-plugin-scan.workspace = true
+soundcraft-sysmem.workspace = true
 thiserror.workspace = true
 log.workspace = true
 clap-sys = "0.5"

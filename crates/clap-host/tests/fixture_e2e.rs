@@ -365,3 +365,25 @@ fn a_second_input_port_is_a_sidechain_fed_from_the_key() {
     p.process(&mut io, 64);
     assert!(io.iter().flatten().all(|&x| (x - 0.5).abs() < 1e-6), "{:?}", &io[0][..4]);
 }
+
+/// Breadcrumbs: the thread that drives a CLAP plug-in is last busy with it, by id, name and
+/// label, and a processing thread's last activity is `process` (what a native crash there would
+/// report; see `soundcraft_sysmem::crash`).
+#[test]
+fn the_threads_driving_a_plugin_note_it_as_their_last_activity() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    let mine = soundcraft_sysmem::crash::activities().into_iter().find(|(m, _)| *m).expect("a note on this thread");
+    let [id, name, label, _] = soundcraft_sysmem::crash::activity_fields(&mine.1);
+    assert_eq!((id, name), (GAIN, "Fixture Gain"), "{mine:?}");
+    assert!(label.starts_with("Fixture Gain (") && label.ends_with(", CLAP)"), "{label}");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            p.prepare(48_000.0, 64, 2);
+            let mut io = vec![vec![0.5f32; 64]; 2];
+            p.process(&mut io, 64);
+            let mine = soundcraft_sysmem::crash::activities().into_iter().find(|(m, _)| *m).expect("a note on the audio thread");
+            assert_eq!(soundcraft_sysmem::crash::activity_fields(&mine.1)[3], "process", "{mine:?}");
+        });
+    });
+}
