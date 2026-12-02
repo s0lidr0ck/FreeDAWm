@@ -19,6 +19,7 @@ pub mod chord_pads;
 pub mod cleanq_ceiling;
 pub mod control;
 pub mod control_room;
+pub mod crash_notice;
 pub mod credits;
 pub mod curve_worker;
 pub mod dawproject_report;
@@ -833,6 +834,11 @@ pub struct Services {
     pub profiles_dir: Option<std::path::PathBuf>,
     /// Setup › Network's settings file (`<config dir>/network.json`); `None` keeps them in memory.
     pub network_file: Option<std::path::PathBuf>,
+    /// The folder of the app's log file (Help › Open Log Folder); `None` when this run keeps none.
+    pub log_dir: Option<std::path::PathBuf>,
+    /// What the previous run's crash marker says (it closed unexpectedly): shown once at launch
+    /// (`crash_notice`), and its plug-in marked in the plug-in browser.
+    pub crash: Option<soundcraft_sysmem::crash::CrashMarker>,
 }
 
 /// File-system-safe folder name for a plugin id (`clap:com.x.y` → `clap_com.x.y`).
@@ -1213,6 +1219,11 @@ pub struct SoundApp {
     autosaved_rev: u64,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
+    /// The crash notice is showing (see `crash_notice`).
+    pub crash_notice_open: bool,
+    /// Plug-ins (id, name) whose tracks are made inactive in sessions opened or recovered in this
+    /// run, as the user asked in the crash notice.
+    pub quarantine: Vec<(String, String)>,
     /// The document revision last autosaved after a caught panic.
     panic_rev: u64,
     /// Folder for user plugin presets (native apps set it).
@@ -1397,6 +1408,7 @@ pub struct SoundApp {
 impl SoundApp {
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
         let thumb_dir = services.thumb_dir.clone();
+        let crashed = services.crash.is_some();
         SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
@@ -1460,6 +1472,8 @@ impl SoundApp {
             autosaver: None,
             autosaved_rev: 0,
             leftovers: Vec::new(),
+            crash_notice_open: crashed,
+            quarantine: Vec::new(),
             panic_rev: 0,
             preset_dir: None,
             library_default: None,
@@ -2706,6 +2720,8 @@ impl SoundApp {
         self.close_autosave();
         match soundcraft_engine::autosave::recover(&mut self.engine, left) {
             Ok(missing) => {
+                // Before the player makes its plug-ins (this frame's sync).
+                let quarantined = crash_notice::quarantine(self.engine.session_mut(), &self.quarantine);
                 if self.write_autosave() {
                     soundcraft_engine::autosave::discard(left);
                 }
@@ -2713,6 +2729,9 @@ impl SoundApp {
                     0 => format!("Recovered “{}”. Save it to keep the changes.", left.name),
                     n => format!("Recovered “{}”, but {n} audio file(s) are missing. Save it to keep the changes.", left.name),
                 };
+                if let Some(q) = crash_notice::quarantine_status(self, &quarantined) {
+                    self.ui.status = format!("{} {q}", self.ui.status);
+                }
                 // Silent sidechains in the recovered session (also in the engine's messages).
                 let notes = self.engine.take_sidechain_notes();
                 if !notes.is_empty() {
@@ -3682,6 +3701,7 @@ impl SoundApp {
         step_input::show(self, &ctx);
         extra_windows::show(self, &ctx);
         recovery::show(self, &ctx);
+        crash_notice::show(self, &ctx);
         score_editor::show(self, &ctx);
         wavetable_import::show(self, &ctx);
         scout::panel::show(self, &ctx);

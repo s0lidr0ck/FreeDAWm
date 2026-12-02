@@ -651,11 +651,50 @@ fn services() -> Services {
         profiles_dir: config_dir().map(|d| d.join("profiles")),
         // Setup › Network (the LAN remote): its own settings file, never in a session.
         network_file: config_dir().map(|d| d.join("network.json")),
+        // Help › Open Log Folder (runs without preferences keep no log file).
+        log_dir: prefs_enabled().then(config_dir).flatten().map(|d| d.join(logging::LOG_DIR)),
+        // The previous run's crash, shown once and its plug-in marked in the browser.
+        crash: PREVIOUS_CRASH.get().cloned(),
         ..Services::default()
     };
     // Scout asks Claude with the owner's key, kept in its own settings file (never the session).
     claude::install(&mut services, claude::key_path());
     services
+}
+
+/// The crash marker's file name, in the log folder.
+const CRASH_MARKER: &str = "crash-marker.txt";
+
+/// What the previous run's crash marker said, when it ended in a native crash.
+static PREVIOUS_CRASH: std::sync::OnceLock<soundcraft_sysmem::crash::CrashMarker> = std::sync::OnceLock::new();
+
+/// Reads (and logs) the previous run's crash marker, empties it, and installs this run's crash
+/// handler (Windows), which appends to the log file in `log_dir` and writes the marker.
+fn crash_handling(log_dir: &std::path::Path) {
+    use soundcraft_sysmem::crash;
+    let marker = log_dir.join(CRASH_MARKER);
+    if let Some(m) = crash::read_marker(&marker) {
+        log::warn!(
+            "{} [{} {} at {} in {} +{} on thread {}; last plug-in activity: {} — {}; its report is at the end of freedawm.1.log]",
+            m.summary(),
+            m.kind,
+            m.code,
+            m.address,
+            if m.module.is_empty() { "no known module" } else { m.module.as_str() },
+            m.offset,
+            m.thread,
+            if m.label.is_empty() { "none" } else { m.label.as_str() },
+            m.what
+        );
+        let _ = PREVIOUS_CRASH.set(m);
+    }
+    // Emptied now (also where no handler is installed), so the notice shows once.
+    let _ = std::fs::write(&marker, "");
+    match crash::install(&log_dir.join(logging::LOG_FILE), &marker) {
+        Ok(true) => log::info!("crash handler installed (a native crash is reported in this log and on the next launch)"),
+        Ok(false) => {}
+        Err(e) => log::warn!("no crash handler: {e}"),
+    }
 }
 
 /// The window, Dock, taskbar and Alt-Tab icon. macOS gets Apple's icon grid (transparent margin);
@@ -702,6 +741,14 @@ fn main() -> eframe::Result {
                 log::warn!("no log file: no settings directory (profile override is empty or platform configuration is unavailable)");
             }
         }
+    }
+
+    // A native crash (a plug-in's access violation, say) leaves no panic and no log line: the
+    // crash handler writes what it can to the log and to a marker, which the next launch reads.
+    if prefs_enabled()
+        && let Some(dir) = config_dir()
+    {
+        crash_handling(&dir.join(logging::LOG_DIR));
     }
 
     // The plugin scan cache (the plugin lists and where each plugin lives; scans run out of

@@ -6092,6 +6092,7 @@ dependencies = [
  "serde_json",
  "soundcraft-engine",
  "soundcraft-playback",
+ "soundcraft-sysmem",
  "soundcraft-ui-egui",
  "ureq 2.12.1",
  "winresource",

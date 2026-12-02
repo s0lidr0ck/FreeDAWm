@@ -54,6 +54,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.ara", "ARA Plug-ins...", "", None),
     ("window.about", "About FreeDAWm", "", None),
+    // Help › Open Log Folder: where `freedawm.log` (and the log of the run before) is, to send
+    // with a report; a crash is written there too (`crash_notice`).
+    ("ui.open_log_folder", "Open Log Folder", "", None),
     ("window.close", "Close Window", "Window > Close Window", Some("Cmd+W")),
     ("window.hide_floating", "Hide All Floating Windows", "Window > Hide All Floating Windows", Some("Cmd+Ctrl+W")),
     // Every plug-in and effect editor window at once (`plugin_close`); Cmd+Alt+W is the macOS
@@ -932,6 +935,8 @@ pub fn availability(app: &SoundApp, id: &str) -> Result<(), String> {
         {
             Ok(())
         }
+        // Help › Open Log Folder: greyed out when this run keeps no log file.
+        "ui.open_log_folder" => crate::crash_notice::log_folder_available(app),
         // File › Import › MIDI Chords… asks for a file.
         "ui.band.import_chords" => when(app.services.pick_open.is_some(), "No file dialog in this build"),
         // FireStation's own folder, where this platform keeps it; greyed out with where it looked.
@@ -1721,6 +1726,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     }
     if id == "ui.audio_device" {
         return Some(crate::windows::audio_device_command(app, p));
+    }
+    if id == "ui.open_log_folder" {
+        return Some(crate::crash_notice::open_log_folder(app));
     }
     if id == "setup.record_offset" {
         return Some(crate::record_offset::record_offset_command(app, p));

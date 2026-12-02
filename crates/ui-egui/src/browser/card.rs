@@ -64,6 +64,21 @@ pub fn set_on_selected_track(ctx: &egui::Context, plugins: Vec<String>) {
     ctx.data_mut(|d| d.insert_temp(on_selected_id(), Arc::new(plugins)));
 }
 
+/// The plug-in the previous run's crash is attributed to (its id and name), marked on its card;
+/// see `crash_notice`.
+pub fn set_crashed_last_time(ctx: &egui::Context, plugin: Option<(String, String)>) {
+    ctx.data_mut(|d| d.insert_temp(crashed_id(), Arc::new(plugin)));
+}
+
+fn crashed_id() -> Id {
+    Id::new("browser-crashed-last-time")
+}
+
+fn crashed_last_time(ctx: &egui::Context, plugin: &str) -> Option<String> {
+    let c = ctx.data(|d| d.get_temp::<Arc<Option<(String, String)>>>(crashed_id()))?;
+    c.as_ref().as_ref().filter(|(id, _)| id == plugin).map(|(_, name)| name.clone())
+}
+
 fn on_selected_track(ctx: &egui::Context, plugin: &str) -> bool {
     ctx.data(|d| d.get_temp::<Arc<Vec<String>>>(on_selected_id())).is_some_and(|p| p.iter().any(|p| p == plugin))
 }
@@ -155,6 +170,13 @@ pub fn card(ui: &mut Ui, item: &BrowserItem, thumb: Option<&TextureHandle>, star
         let y = thumb_rect.max.y + 3.0;
         ui.painter().galley(pos2(rect.min.x, y), name.clone(), t.text);
         ui.painter().galley(pos2(rect.min.x, y + name.size().y + 1.0), vendor, t.text_dim);
+        // "Crashed last time", top left of the picture (not disabled: a mark only).
+        if crashed_last_time(ui.ctx(), &item.id).is_some() {
+            let mark = ui.painter().layout_no_wrap("⚠ crashed last time".to_string(), bold(9.0), t.text);
+            let mr = Rect::from_min_size(pos2(thumb_rect.min.x + 5.0, thumb_rect.min.y + 5.0), mark.size() + vec2(8.0, 4.0));
+            ui.painter().rect_filled(mr, CornerRadius::same(3), t.window_bg.gamma_multiply(0.9));
+            ui.painter().galley(mr.min + vec2(4.0, 2.0), mark, t.text);
+        }
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &item.name));
 
@@ -179,7 +201,11 @@ pub fn card(ui: &mut Ui, item: &BrowserItem, thumb: Option<&TextureHandle>, star
 
     let mut menu = None;
     let on_track = on_selected_track(ui.ctx(), &item.id);
-    let resp = resp.on_hover_text(format!("{} · {} · {} · {}", item.name, item.vendor, item.format.label(), item.category.label()));
+    let hover = format!("{} · {} · {} · {}", item.name, item.vendor, item.format.label(), item.category.label());
+    let resp = match crashed_last_time(ui.ctx(), &item.id) {
+        Some(name) => resp.on_hover_text(format!("{hover}\n{}", crate::crash_notice::crashed_hover(&name))),
+        None => resp.on_hover_text(hover),
+    };
     resp.context_menu(|ui| {
         if ui.button("Insert on selected track").clicked() {
             menu = Some(CardAction::InsertOnSelected);

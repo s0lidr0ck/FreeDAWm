@@ -75,6 +75,8 @@ pub struct OpenJob {
     started: f64,
     /// Plugins that could not be made (named in the post-open report).
     failed: Vec<String>,
+    /// Tracks made inactive because their plug-in crashed the last run (`crash_notice`).
+    quarantined: Vec<String>,
 }
 
 impl OpenJob {
@@ -124,8 +126,15 @@ pub fn start(app: &mut SoundApp, id: &str, params: &Value) -> Result<Value, Stri
         // worker, so the swap lands within two frames of the command.
         return match load_session(req, &mut |_| {}) {
             Ok(loaded) => {
-                let mut job =
-                    OpenJob { id: id.to_string(), name, stage: Stage::Done, progress: OpenProgress::default(), started, failed: Vec::new() };
+                let mut job = OpenJob {
+                    id: id.to_string(),
+                    name,
+                    stage: Stage::Done,
+                    progress: OpenProgress::default(),
+                    started,
+                    failed: Vec::new(),
+                    quarantined: Vec::new(),
+                };
                 job.stage = begin_plugins(app, &mut job, loaded);
                 app.open = Some(job);
                 Ok(json!({"opening": true}))
@@ -156,6 +165,7 @@ pub fn start(app: &mut SoundApp, id: &str, params: &Value) -> Result<Value, Stri
         progress: OpenProgress::new(OpenPhase::Reading, 0, 0, ""),
         started,
         failed: Vec::new(),
+        quarantined: Vec::new(),
     });
     Ok(json!({"opening": true}))
 }
@@ -169,7 +179,15 @@ pub fn start_loaded(app: &mut SoundApp, id: &str, name: String, loaded: LoadedSe
         return;
     }
     let started = app.last_frame.unwrap_or_default();
-    let mut job = OpenJob { id: id.to_string(), name, stage: Stage::Done, progress: OpenProgress::default(), started, failed: Vec::new() };
+    let mut job = OpenJob {
+        id: id.to_string(),
+        name,
+        stage: Stage::Done,
+        progress: OpenProgress::default(),
+        started,
+        failed: Vec::new(),
+        quarantined: Vec::new(),
+    };
     job.stage = begin_plugins(app, &mut job, loaded);
     app.open = Some(job);
 }
@@ -237,7 +255,9 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// The session is loaded: the player starts making its hosted instances (Plugins), or, without
 /// a player or without hosted plugins, the install is next.
-fn begin_plugins(app: &mut SoundApp, job: &mut OpenJob, loaded: LoadedSession) -> Stage {
+fn begin_plugins(app: &mut SoundApp, job: &mut OpenJob, mut loaded: LoadedSession) -> Stage {
+    // Before any of its plug-ins is made: the user asked to leave out one that crashed the last run.
+    job.quarantined = crate::crash_notice::quarantine(&mut loaded.session, &app.quarantine);
     let total = app.player.as_ref().map_or(0, |p| p.preload_begin(&loaded.session));
     if total == 0 {
         job.progress = OpenProgress::new(OpenPhase::Finishing, 0, 0, "");
@@ -279,6 +299,9 @@ fn finish(app: &mut SoundApp, job: &OpenJob, loaded: LoadedSession) {
         }
     } else {
         app.ui.status.clear();
+    }
+    if let Some(q) = crate::crash_notice::quarantine_status(app, &job.quarantined) {
+        app.ui.status = if app.ui.status.is_empty() { q } else { format!("{} {q}", app.ui.status) };
     }
 }
 

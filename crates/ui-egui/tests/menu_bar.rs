@@ -21,7 +21,8 @@ use std::collections::HashMap;
 /// Time Words to Vocal and Tap Words to Time… (2026-11-24, `docs/lyrics.md`), and AI › Gild Words (2026-11-25,
 /// `docs/gild.md`), and Track › Spread Track Colors (2026-11-27, `docs/control-protocol.md` › Track colours). File ›
 /// Import › Pro Tools Session… (2026-11-28, `docs/pro-tools-import.md`) is a leaf of Import: no new row.
-const ROWS: [(&str, usize); 12] = [
+/// Help, last, holds Open Log Folder (2026-12-02: where the log and a crash's report are).
+const ROWS: [(&str, usize); 13] = [
     ("File", 15),
     ("Edit", 29),
     ("View", 11),
@@ -34,6 +35,7 @@ const ROWS: [(&str, usize); 12] = [
     ("Options", 14),
     ("Setup", 12),
     ("Window", 13),
+    ("Help", 1),
 ];
 
 /// The only greyed-out items: shown so they are not forgotten (label, hover text).
@@ -808,4 +810,39 @@ fn elastic_properties_asks_for_the_stretch_and_ok_applies_it() {
     menus::invoke_menu(app, &id, PATH);
     let Some(soundcraft_ui_egui::dialogs::Dialog::Number { value, .. }) = &app.dialogs.open else { panic!("no dialog") };
     assert_eq!(*value, 2.0);
+}
+
+/// Help › Open Log Folder runs `ui.open_log_folder`; it is greyed out, with the reason, in a run
+/// that keeps no log file.
+#[test]
+fn help_opens_the_log_folder_or_says_why_not() {
+    let extra = menus::ui_aliases();
+    let (_, n) = all_leaves().into_iter().find(|(p, n)| p == "Help" && n.label == "Open Log Folder").expect("Help › Open Log Folder");
+    assert_eq!(menus::command_for_path(&n.path, &extra).as_deref(), Some("ui.open_log_folder"));
+    let app = demo_app();
+    assert!(menus::availability(&app, "ui.open_log_folder").is_err_and(|why| why.contains("no log file")));
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services { log_dir: Some(std::env::temp_dir()), ..Services::default() });
+    assert_eq!(menus::availability(&app, "ui.open_log_folder"), Ok(()));
+}
+
+/// The launch after a native crash says what happened, and offers to open sessions without the
+/// plug-in that was busy (not done on its own: the user picks it).
+#[test]
+fn the_launch_after_a_crash_says_so_and_offers_to_leave_the_plugin_out() {
+    use egui_kittest::kittest::Queryable;
+    let marker = soundcraft_sysmem::crash::CrashMarker::parse(
+        "freedawm-crash 1\ncode=0xC0000005\nkind=access violation\nmodule=C:\\x\\Scaler 3.vst3\nplugin=vst3:AB\nname=Scaler 3\nlabel=Scaler 3 (Scaler Music 3.2.1, VST3)\nwhat=editor mouse click\nsame_thread=1\n",
+    )
+    .unwrap();
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services { crash: Some(marker), ..Services::default() });
+    assert!(app.crash_notice_open && app.quarantine.is_empty(), "nothing is left out on its own");
+    let mut h = harness(app);
+    h.run_steps(3);
+    let _ = h.get_by_label_contains("while Scaler 3's window was handling a click");
+    h.get_by_label("Open Sessions Without Scaler 3").click();
+    h.run_steps(3);
+    assert_eq!(h.state().quarantine, vec![("vst3:AB".to_string(), "Scaler 3".to_string())]);
+    h.get_by_label("Dismiss").click();
+    h.run_steps(3);
+    assert!(!h.state().crash_notice_open);
 }
