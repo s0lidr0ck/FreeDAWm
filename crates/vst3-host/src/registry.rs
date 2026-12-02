@@ -70,6 +70,7 @@ fn scanning() -> std::sync::MutexGuard<'static, ()> {
 /// Descriptors of every audio module class in one `.vst3` (loaded in this process).
 pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
     let b = Bundle::load(path)?;
+    soundcraft_plugin_scan::crumbs::Tag::module("VST3", path).step("reading its classes");
     let classes = b.classes();
     let mains: Vec<&RawClass> = classes.iter().filter(|c| c.category == ara::kARAMainFactoryClass).collect();
     let modules = classes.iter().filter(|c| c.category == AUDIO_MODULE_CLASS).count();
@@ -80,7 +81,7 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
             // ARAVST3.h: an ARA main factory and its audio module share a class name; a binary
             // with one of each pairs them whatever their names.
             let main = mains.iter().find(|m| m.name == c.name).or_else(|| if mains.len() == 1 && modules == 1 { mains.first() } else { None });
-            let ara = main.map(|m| describe_ara(&b, m, c));
+            let ara = main.map(|m| describe_ara(&b, m, c, path));
             // Why it offers no ARA, for the ARA log (a plug-in the owner expected to see).
             let ara_note = match (&ara, mains.len()) {
                 (Some(_), _) => String::new(),
@@ -115,13 +116,17 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
 /// What the ARA main factory class `main` offers for the audio module `module`: its factory's
 /// description (read without initialising ARA) and the module's ARA entry interfaces. A plug-in
 /// that gives no factory, a malformed one or an ARA 1 one is listed with the problem.
-fn describe_ara(b: &std::sync::Arc<Bundle>, main: &RawClass, module: &RawClass) -> Vst3Ara {
+fn describe_ara(b: &std::sync::Arc<Bundle>, main: &RawClass, module: &RawClass, path: &Path) -> Vst3Ara {
     let mut out = Vst3Ara { main_class_id: crate::ffi::hex(&main.cid), ..Vst3Ara::default() };
+    let tag = soundcraft_plugin_scan::crumbs::Tag::new("VST3", "", &module.name, &module.vendor, &module.version, path);
+    tag.step("ARA: creating its main factory object (IMainFactory)");
     // Read while the main factory object `m` lives (the factory is only valid that long).
     let info = b.ara_main_factory(&main.cid).and_then(|m| {
+        tag.step("ARA: reading its ARA factory");
         let f = m.factory().ok_or_else(|| "no ARA factory".to_string())?;
         soundcraft_ara_host::read_factory(f).map_err(|e| e.to_string())
     });
+    tag.step("ARA: asking its audio module for its ARA entry points (created, initialised, terminated)");
     let (entry1, entry2) = b.ara_entry_points(&module.cid);
     out.ara1_binding = entry1;
     if entry2 {
@@ -569,7 +574,8 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     }
     // Only this plugin's own bundle is loaded, found through the scan cache.
     let desc = find(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
-    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
+    let tag = soundcraft_plugin_scan::crumbs::Tag::new("VST3", id, &desc.name, &desc.vendor, &desc.version, &desc.path);
+    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid, tag));
     let mut r = lock();
     match made {
         Ok(inst) => {

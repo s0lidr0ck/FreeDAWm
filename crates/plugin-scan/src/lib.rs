@@ -25,9 +25,11 @@
 mod cache;
 pub mod crumbs;
 mod helper;
+mod load_error;
 
 pub use cache::{CacheLock, Entry, FailKind, Outcome, ScanCache, Stamp, file_stamp};
 pub use helper::{HelperArgs, HelperRunner, ResultWriter, helper_exe, parse_helper_args};
+pub use load_error::{load_error_text, windows_load_hint};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;

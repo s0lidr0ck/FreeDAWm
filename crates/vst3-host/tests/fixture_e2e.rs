@@ -16,7 +16,7 @@ fn id_of(name: &str) -> String {
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found.len(), 3, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -468,4 +468,46 @@ fn state_handle_loads_into_the_running_instance() {
     assert!(!handle.load_state(b"abc") && !handle.load_state(b"SCV3"));
     drop(q);
     assert!(!handle.load_state(&blob), "the instance is gone");
+}
+
+/// What a chord tool (Scaler, say) does on a click, from inside the host's own call into its
+/// controller (the host's editor handle setting a value, under the host's editor lock): it
+/// re-enters the host with begin/perform/endEdit, a host message with every kind of attribute
+/// for its processor, an attribute list, the optional handler interfaces, interfaces the host
+/// does not offer (asked with garbage in the out variable: the host must write null, else the
+/// fixture ends the process), and `restartComponent` with every flag. The host survives it,
+/// reports the plug-in's own edit, delivers the message, and the processor's notes come out on
+/// its event output (the host gives it output event and parameter lists) on the next block.
+/// Every click is the calling thread's last plug-in activity for the crash handler.
+#[test]
+fn a_click_in_a_chord_tool_reenters_the_host_with_everything_and_is_survived() {
+    use soundcraft_dsp::Plugin;
+    let id = id_of("Fixture Chords");
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id).unwrap();
+    assert!(p.info().is_instrument);
+    let ids: Vec<&str> = p.info().params.iter().map(|q| q.id).collect();
+    assert_eq!(ids, vec!["1", "2"]);
+    p.prepare(48_000.0, 64, 2);
+    let mut ed = p.editor().expect("editor handle");
+    let _ = ed.idle();
+    for click in 1..=3u8 {
+        // The click (the chord tool's GUI changing its own Chord, which reaches the controller
+        // the same way).
+        ed.set_param("1", f32::from(click));
+        let edits = ed.idle();
+        let octave = edits.iter().find(|(k, _)| k == "2").map(|(_, v)| *v);
+        assert_eq!(octave, Some((1.0 + f32::from(click) / 6.0).round()), "the plug-in's own edit is reported: {edits:?}");
+        let mut io = vec![vec![0.0f32; 64]; 2];
+        p.process(&mut io, 64);
+        assert_eq!(io[0][10], 3.0 * f32::from(click), "the chord's three notes went out on the event output");
+    }
+    // The thread that drove the clicks was last busy with this plug-in (what a crash right
+    // now would report).
+    let last = soundcraft_sysmem::crash::activities().into_iter().find(|(mine, _)| *mine).expect("a note on this thread");
+    let [nid, name, label, _what] = soundcraft_sysmem::crash::activity_fields(&last.1);
+    assert_eq!((nid, name), (id.as_str(), "Fixture Chords"), "{last:?}");
+    assert_eq!(label, "Fixture Chords (SoundCraft tests 1.2.3, VST3)");
+    // Torn down cleanly after all that.
+    drop(ed);
+    drop(p);
 }

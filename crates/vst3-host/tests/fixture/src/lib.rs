@@ -24,6 +24,10 @@
 //!   it to its normalized value. A SysEx data event sets it to the message's second byte (-1
 //!   for anything not `F0` … `F7`).
 //!
+//! - "Fixture Chords" (`Instrument|Generator`): a chord tool (event input and output, two stereo
+//!   outputs, a separate controller) whose controller does, when its "Chord" parameter is set
+//!   (the click), everything a chord tool's GUI does on a click; see "chords" below.
+//!
 //! The module checks the host's module lifecycle the way real plugins depend on it (see "module
 //! lifecycle" below) and aborts the process when it is broken.
 //!
@@ -32,10 +36,10 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use std::ffi::{c_char, c_int, c_void};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
-use std::sync::Mutex;
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface, uid};
 
 const GAIN_CID: TUID = uid(0x5C0A1D00, 0x11112222, 0x33334444, 0x55556666);
@@ -732,7 +736,10 @@ impl IAudioProcessorTrait for Synth {
                     // A SysEx: its second byte (the maker's id), or -1 when not F0 … F7.
                     let d = unsafe { e.__field0.data };
                     let bytes = if d.bytes.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(d.bytes, d.size as usize) } };
-                    let whole = d.r#type == DataEvent_::DataTypes_::kMidiSysEx as u32 && bytes.len() >= 3 && bytes[0] == 0xF0 && bytes[bytes.len() - 1] == 0xF7;
+                    let whole = d.r#type == DataEvent_::DataTypes_::kMidiSysEx as u32
+                        && bytes.len() >= 3
+                        && bytes[0] == 0xF0
+                        && bytes[bytes.len() - 1] == 0xF7;
                     level = if whole { f32::from(bytes[1]) } else { -1.0 };
                 }
             }
@@ -812,6 +819,398 @@ impl IEditControllerTrait for Synth {
     }
 }
 
+// ---- chords --------------------------------------------------------------------------------
+//
+// "Fixture Chords" does what a chord tool's GUI (Scaler, say) does when the user clicks in it:
+// its controller, inside the host's own call (`setParamNormalized` from the host's editor handle,
+// under the host's editor lock, the way a click reaches it through the GUI), re-enters the host
+// with everything a click makes such a plug-in call: begin/perform/endEdit, a host `IMessage`
+// with every kind of attribute notified to the processor, an attribute list of its own, the
+// optional handler interfaces (setDirty, group edits, unit notices, interface support), the
+// interfaces a host may not offer (asking with garbage in its out variable and checking the
+// host wrote null, as FUnknown requires), and `restartComponent` with every flag, one call each.
+// The processor plays the chord: on the next `process` it sends the notes out on its event
+// output and an output parameter change, and the host must hand it both lists (an output event
+// list and output parameter changes, never null, for a plug-in with an event output).
+
+const CHORDS_CID: TUID = uid(0x5C0A1D03, 0x11112222, 0x33334444, 0x55556666);
+const CHORDS_CTRL_CID: TUID = uid(0x5C0A1D04, 0x11112222, 0x33334444, 0x55556666);
+/// "Chord": setting it is the click (7 chords).
+const CHORD_PARAM: ParamID = 1;
+/// "Octave": edited by the plug-in itself when a chord is clicked.
+const OCTAVE_PARAM: ParamID = 2;
+/// The notes of a chord (the root is added).
+const CHORD_SHAPE: [u8; 3] = [0, 4, 7];
+
+struct ChordsProcessor {
+    host: Mutex<Option<ComPtr<IHostApplication>>>,
+    peer: Mutex<Option<ComPtr<IConnectionPoint>>>,
+    /// Notes asked for by the controller, sent out on the next `process`.
+    pending: Mutex<Vec<u8>>,
+    /// Notes sent out so far (the audio output carries it).
+    sent: AtomicU32,
+    _live: Live,
+}
+
+impl Class for ChordsProcessor {
+    type Interfaces = (IComponent, IAudioProcessor, IConnectionPoint);
+}
+
+impl IPluginBaseTrait for ChordsProcessor {
+    unsafe fn initialize(&self, context: *mut FUnknown) -> tresult {
+        *self.host.lock().unwrap() = unsafe { ComRef::from_raw(context) }.and_then(|c| c.cast::<IHostApplication>());
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        *self.host.lock().unwrap() = None;
+        *self.peer.lock().unwrap() = None;
+        kResultOk
+    }
+}
+
+impl IConnectionPointTrait for ChordsProcessor {
+    unsafe fn connect(&self, other: *mut IConnectionPoint) -> tresult {
+        *self.peer.lock().unwrap() = unsafe { ComRef::from_raw(other) }.map(|o| o.to_com_ptr());
+        kResultOk
+    }
+    unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
+        *self.peer.lock().unwrap() = None;
+        kResultOk
+    }
+    unsafe fn notify(&self, message: *mut IMessage) -> tresult {
+        let Some(m) = (unsafe { ComRef::from_raw(message) }) else { return kInvalidArgument };
+        if unsafe { std::ffi::CStr::from_ptr(m.getMessageID()) } != c"play" {
+            return kResultOk;
+        }
+        let a = unsafe { ComRef::from_raw(m.getAttributes()) }.expect("attributes");
+        let (mut root, mut velocity) = (0i64, 0f64);
+        assert_eq!(unsafe { a.getInt(c"root".as_ptr(), &mut root) }, kResultOk);
+        assert_eq!(unsafe { a.getFloat(c"velocity".as_ptr(), &mut velocity) }, kResultOk);
+        let mut name = [0u16; 32];
+        assert_eq!(unsafe { a.getString(c"name".as_ptr(), name.as_mut_ptr(), 64) }, kResultOk);
+        let name = String::from_utf16_lossy(&name[..name.iter().position(|&u| u == 0).unwrap_or(0)]);
+        assert_eq!(name, "C major");
+        let (mut data, mut size): (*const c_void, u32) = (std::ptr::null(), 0);
+        assert_eq!(unsafe { a.getBinary(c"shape".as_ptr(), &mut data, &mut size) }, kResultOk);
+        let shape = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
+        assert_eq!(shape, CHORD_SHAPE);
+        self.pending.lock().unwrap().extend(shape.iter().map(|n| n + root as u8));
+        kResultOk
+    }
+}
+
+impl IComponentTrait for ChordsProcessor {
+    unsafe fn getControllerClassId(&self, class_id: *mut TUID) -> tresult {
+        unsafe { *class_id = CHORDS_CTRL_CID };
+        kResultOk
+    }
+    unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+        kResultOk
+    }
+    /// Two stereo outputs (the main one and "Monitor"), one event input, one event output.
+    unsafe fn getBusCount(&self, media: MediaType, dir: BusDirection) -> i32 {
+        let out = dir == BusDirections_::kOutput as BusDirection;
+        match (media == MediaTypes_::kAudio as MediaType, out) {
+            (true, true) => 2,
+            (true, false) => 0,
+            (false, _) => 1,
+        }
+    }
+    unsafe fn getBusInfo(&self, media: MediaType, dir: BusDirection, index: i32, bus: *mut BusInfo) -> tresult {
+        let out = dir == BusDirections_::kOutput as BusDirection;
+        if media == MediaTypes_::kAudio as MediaType && out && (0..2).contains(&index) {
+            audio_bus(bus, dir, if index == 0 { "Out" } else { "Monitor" });
+            if index == 1 {
+                let b = unsafe { &mut *bus };
+                b.busType = BusTypes_::kAux as BusType;
+                b.flags = 0;
+            }
+            return kResultOk;
+        }
+        if media == MediaTypes_::kEvent as MediaType && index == 0 {
+            let b = unsafe { &mut *bus };
+            b.mediaType = media;
+            b.direction = dir;
+            b.channelCount = 16;
+            copy_c16(if out { "MIDI Out" } else { "MIDI In" }, &mut b.name);
+            b.busType = BusTypes_::kMain as BusType;
+            b.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+            return kResultOk;
+        }
+        kInvalidArgument
+    }
+    unsafe fn getRoutingInfo(&self, _i: *mut RoutingInfo, _o: *mut RoutingInfo) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn activateBus(&self, _m: MediaType, _d: BusDirection, _i: i32, _s: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setActive(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+}
+
+impl IAudioProcessorTrait for ChordsProcessor {
+    unsafe fn setBusArrangements(&self, _i: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
+        if n_in == 0 && n_out == 2 && unsafe { *outputs } == SpeakerArr::kStereo { kResultTrue } else { kResultFalse }
+    }
+    unsafe fn getBusArrangement(&self, dir: BusDirection, index: i32, arr: *mut SpeakerArrangement) -> tresult {
+        if dir != BusDirections_::kOutput as BusDirection || !(0..2).contains(&index) {
+            return kInvalidArgument;
+        }
+        unsafe { *arr = SpeakerArr::kStereo };
+        kResultOk
+    }
+    unsafe fn canProcessSampleSize(&self, size: i32) -> tresult {
+        if size == SymbolicSampleSizes_::kSample32 as i32 { kResultOk } else { kNotImplemented }
+    }
+    unsafe fn getLatencySamples(&self) -> u32 {
+        0
+    }
+    unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        kResultOk
+    }
+    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        let d = unsafe { &*data };
+        // A plug-in with an event output writes to these without checking, as many do.
+        if d.outputEvents.is_null() || d.outputParameterChanges.is_null() {
+            violation("process without an output event list or output parameter changes for a plug-in with an event output");
+        }
+        let notes: Vec<u8> = std::mem::take(&mut *self.pending.lock().unwrap());
+        let events = unsafe { ComRef::from_raw(d.outputEvents) }.expect("output events");
+        for (i, &pitch) in notes.iter().enumerate() {
+            let mut e: Event = unsafe { std::mem::zeroed() };
+            e.r#type = Event_::EventTypes_::kNoteOnEvent as u16;
+            e.sampleOffset = i as i32;
+            e.__field0.noteOn = NoteOnEvent { channel: 0, pitch: i16::from(pitch), tuning: 0.0, velocity: 0.8, length: 0, noteId: -1 };
+            assert_eq!(unsafe { events.addEvent(&mut e) }, kResultOk, "the host takes output events");
+        }
+        if !notes.is_empty() {
+            let changes = unsafe { ComRef::from_raw(d.outputParameterChanges) }.expect("output parameter changes");
+            let mut index = 0;
+            let q = unsafe { ComRef::from_raw(changes.addParameterData(&OCTAVE_PARAM, &mut index)) }.expect("an output queue");
+            assert_eq!(unsafe { q.addPoint(0, 0.75, &mut index) }, kResultOk);
+            self.sent.fetch_add(notes.len() as u32, Ordering::Relaxed);
+        }
+        let frames = d.numSamples.max(0) as usize;
+        let level = self.sent.load(Ordering::Relaxed) as f32;
+        for b in 0..d.numOutputs.max(0) as usize {
+            for ch in unsafe { channels(&*d.outputs.add(b), frames) } {
+                ch.fill(level);
+            }
+        }
+        kResultOk
+    }
+    unsafe fn getTailSamples(&self) -> u32 {
+        0
+    }
+}
+
+struct ChordsController {
+    host: Mutex<Option<ComPtr<IHostApplication>>>,
+    peer: Mutex<Option<ComPtr<IConnectionPoint>>>,
+    handler: Mutex<Option<ComPtr<IComponentHandler>>>,
+    chord: AtomicU64,
+    octave: AtomicU64,
+    /// Clicks handled (each re-entered the host with everything above).
+    clicks: AtomicU32,
+    _live: Live,
+}
+
+impl Class for ChordsController {
+    type Interfaces = (IEditController, IConnectionPoint);
+}
+
+impl IPluginBaseTrait for ChordsController {
+    unsafe fn initialize(&self, context: *mut FUnknown) -> tresult {
+        *self.host.lock().unwrap() = unsafe { ComRef::from_raw(context) }.and_then(|c| c.cast::<IHostApplication>());
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        *self.host.lock().unwrap() = None;
+        *self.peer.lock().unwrap() = None;
+        *self.handler.lock().unwrap() = None;
+        kResultOk
+    }
+}
+
+impl IConnectionPointTrait for ChordsController {
+    unsafe fn connect(&self, other: *mut IConnectionPoint) -> tresult {
+        *self.peer.lock().unwrap() = unsafe { ComRef::from_raw(other) }.map(|o| o.to_com_ptr());
+        kResultOk
+    }
+    unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
+        *self.peer.lock().unwrap() = None;
+        kResultOk
+    }
+    unsafe fn notify(&self, _message: *mut IMessage) -> tresult {
+        kResultOk
+    }
+}
+
+/// Asks `obj` (through its FUnknown) for `iid` with garbage in the out variable, as careless
+/// plug-ins do: on failure the host must have written null there.
+fn ask(obj: *mut FUnknown, iid: [u8; 16]) -> Option<ComPtr<FUnknown>> {
+    let iid: TUID = iid.map(|b| b as c_char);
+    let mut out = 0xBAD0_BAD0_usize as *mut c_void;
+    let r = unsafe { ((*(*obj).vtbl).queryInterface)(obj, &iid, &mut out) };
+    if r == kResultOk {
+        if out.is_null() {
+            violation("queryInterface succeeded with a null object");
+        }
+        unsafe { ComPtr::from_raw(out.cast::<FUnknown>()) }
+    } else {
+        if !out.is_null() {
+            violation("queryInterface failed but left the plug-in's out-pointer non-null (FUnknown requires null)");
+        }
+        None
+    }
+}
+
+impl ChordsController {
+    /// Everything a click in a chord tool's GUI makes it call on the host, from inside the
+    /// host's own call into the controller.
+    fn click(&self, chord: f64) {
+        self.clicks.fetch_add(1, Ordering::Relaxed);
+        let h = self.handler.lock().unwrap().clone().expect("a component handler");
+        // The plug-in moves its own Octave parameter.
+        let octave = 0.25 + chord / 4.0;
+        self.octave.store(octave.to_bits(), Ordering::Relaxed);
+        assert_eq!(unsafe { h.beginEdit(OCTAVE_PARAM) }, kResultOk);
+        assert_eq!(unsafe { h.performEdit(OCTAVE_PARAM, octave) }, kResultOk);
+        assert_eq!(unsafe { h.endEdit(OCTAVE_PARAM) }, kResultOk);
+        // Tells the processor to play the chord: a host message with every kind of attribute.
+        let m = allocate_message(&self.host.lock().unwrap(), c"play");
+        let a = unsafe { ComRef::from_raw(m.getAttributes()) }.expect("attributes");
+        let name: Vec<u16> = "C major".encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            assert_eq!(a.setInt(c"root".as_ptr(), 60), kResultOk);
+            assert_eq!(a.setFloat(c"velocity".as_ptr(), 0.8), kResultOk);
+            assert_eq!(a.setString(c"name".as_ptr(), name.as_ptr()), kResultOk);
+            assert_eq!(a.setBinary(c"shape".as_ptr(), CHORD_SHAPE.as_ptr().cast(), CHORD_SHAPE.len() as u32), kResultOk);
+        }
+        if let Some(p) = self.peer.lock().unwrap().clone() {
+            assert_eq!(unsafe { p.notify(m.as_ptr()) }, kResultOk);
+        }
+        // An attribute list of its own (some keep GUI state in one).
+        let host = self.host.lock().unwrap().clone().expect("the host");
+        let mut obj: *mut c_void = std::ptr::null_mut();
+        let (mut cid, mut iid) = (IAttributeList::IID, IAttributeList::IID);
+        assert_eq!(unsafe { host.createInstance(cid.as_mut_ptr().cast(), iid.as_mut_ptr().cast(), &mut obj) }, kResultOk);
+        drop(unsafe { ComPtr::from_raw(obj.cast::<IAttributeList>()) });
+        // A class the host does not make: refused, the out-pointer null.
+        let (mut cid, mut iid): (TUID, [u8; 16]) = ([9; 16], FUnknown::IID);
+        let mut obj = 0xBAD_usize as *mut c_void;
+        assert_ne!(unsafe { host.createInstance(&mut cid, iid.as_mut_ptr().cast(), &mut obj) }, kResultOk);
+        assert!(obj.is_null(), "createInstance wrote null for a class it does not make");
+        // The optional handler interfaces, asked the careless way.
+        let unknown = h.as_ptr().cast::<FUnknown>();
+        if let Some(h2) = ask(unknown, IComponentHandler2::IID).and_then(|u| u.cast::<IComponentHandler2>()) {
+            unsafe {
+                assert_eq!(h2.setDirty(1), kResultOk);
+                assert_eq!(h2.startGroupEdit(), kResultOk);
+                assert_eq!(h2.finishGroupEdit(), kResultOk);
+            }
+        }
+        if let Some(u) = ask(unknown, IUnitHandler::IID).and_then(|u| u.cast::<IUnitHandler>()) {
+            unsafe {
+                assert_eq!(u.notifyUnitSelection(0), kResultOk);
+                assert_eq!(u.notifyProgramListChange(0, 0), kResultOk);
+            }
+        }
+        let host_unknown = host.as_ptr().cast::<FUnknown>();
+        if let Some(s) = ask(host_unknown, IPlugInterfaceSupport::IID).and_then(|u| u.cast::<IPlugInterfaceSupport>()) {
+            let iid: TUID = IEditController::IID.map(|b| b as c_char);
+            assert_eq!(unsafe { s.isPlugInterfaceSupported(&iid) }, kResultTrue);
+        }
+        // Interfaces a host need not offer: a context menu, bus activation, something unknown.
+        for iid in [IComponentHandler3::IID, IComponentHandlerBusActivation::IID, [0x42; 16]] {
+            let _ = ask(unknown, iid);
+            let _ = ask(host_unknown, iid);
+        }
+        // Every restart flag, one call each, from inside the host's call.
+        for bit in 0..12 {
+            assert_eq!(unsafe { h.restartComponent(1 << bit) }, kResultOk);
+        }
+    }
+}
+
+const CHORDS_PARAMS: [(u32, &str, i32); 2] = [(CHORD_PARAM, "Chord", 6), (OCTAVE_PARAM, "Octave", 4)];
+
+impl IEditControllerTrait for ChordsController {
+    unsafe fn setComponentState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getState(&self, state: *mut IBStream) -> tresult {
+        // How many clicks were handled, so a test can tell from outside.
+        let Some(s) = (unsafe { ComRef::from_raw(state) }) else { return kInvalidArgument };
+        let mut bytes = self.clicks.load(Ordering::Relaxed).to_le_bytes();
+        let mut n = 0;
+        unsafe { s.write(bytes.as_mut_ptr().cast(), 4, &mut n) }
+    }
+    unsafe fn getParameterCount(&self) -> i32 {
+        CHORDS_PARAMS.len() as i32
+    }
+    unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
+        let Some(&(id, title, steps)) = CHORDS_PARAMS.get(index as usize) else { return kInvalidArgument };
+        let i = unsafe { &mut *info };
+        i.id = id;
+        copy_c16(title, &mut i.title);
+        copy_c16(title, &mut i.shortTitle);
+        i.stepCount = steps;
+        i.defaultNormalizedValue = 0.0;
+        i.unitId = 0;
+        i.flags = ParameterInfo_::ParameterFlags_::kCanAutomate;
+        kResultOk
+    }
+    unsafe fn getParamStringByValue(&self, _id: u32, _n: f64, _s: *mut String128) -> tresult {
+        kResultFalse
+    }
+    unsafe fn getParamValueByString(&self, _id: u32, _s: *mut TChar, _v: *mut f64) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn normalizedParamToPlain(&self, _id: u32, n: f64) -> f64 {
+        n
+    }
+    unsafe fn plainParamToNormalized(&self, _id: u32, v: f64) -> f64 {
+        v
+    }
+    unsafe fn getParamNormalized(&self, id: u32) -> f64 {
+        match id {
+            CHORD_PARAM => f64::from_bits(self.chord.load(Ordering::Relaxed)),
+            OCTAVE_PARAM => f64::from_bits(self.octave.load(Ordering::Relaxed)),
+            _ => 0.0,
+        }
+    }
+    unsafe fn setParamNormalized(&self, id: u32, v: f64) -> tresult {
+        if id == CHORD_PARAM && self.chord.swap(v.to_bits(), Ordering::Relaxed) != v.to_bits() {
+            self.click(v);
+        } else if id == OCTAVE_PARAM {
+            self.octave.store(v.to_bits(), Ordering::Relaxed);
+        }
+        kResultOk
+    }
+    unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
+        *self.handler.lock().unwrap() = unsafe { ComRef::from_raw(handler) }.map(|h| h.to_com_ptr());
+        kResultOk
+    }
+    unsafe fn createView(&self, _name: FIDString) -> *mut IPlugView {
+        std::ptr::null_mut()
+    }
+}
+
 // ---- factory -------------------------------------------------------------------------------
 
 struct Factory {
@@ -822,10 +1221,12 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 3] = [
+const CLASSES: [(TUID, &str, &str, &str); 5] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
+    (CHORDS_CID, "Audio Module Class", "Fixture Chords", "Instrument|Generator"),
+    (CHORDS_CTRL_CID, "Component Controller Class", "Fixture Chords", ""),
 ];
 
 impl IPluginFactoryTrait for Factory {
@@ -870,6 +1271,26 @@ impl IPluginFactoryTrait for Factory {
                 host: Mutex::new(None),
                 peer: Mutex::new(None),
                 handler: Mutex::new(None),
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
+        } else if cid == CHORDS_CID {
+            ComWrapper::new(ChordsProcessor {
+                host: Mutex::new(None),
+                peer: Mutex::new(None),
+                pending: Mutex::new(Vec::new()),
+                sent: AtomicU32::new(0),
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
+        } else if cid == CHORDS_CTRL_CID {
+            ComWrapper::new(ChordsController {
+                host: Mutex::new(None),
+                peer: Mutex::new(None),
+                handler: Mutex::new(None),
+                chord: AtomicU64::new(0),
+                octave: AtomicU64::new(0),
+                clicks: AtomicU32::new(0),
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()

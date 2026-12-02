@@ -6529,6 +6529,7 @@ dependencies = [
  "soundcraft-ara-host",
  "soundcraft-dsp",
  "soundcraft-plugin-scan",
+ "soundcraft-sysmem",
  "thiserror 2.0.21",
  "vst3",
  "windows-sys 0.61.2",

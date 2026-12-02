@@ -455,6 +455,13 @@ pub fn quiet_crash_dialogs() {
     ffi::quiet_crash_dialogs();
 }
 
+/// Gives the calling thread what the app's main thread has when it loads plug-ins (Windows: COM
+/// and OLE in a single-threaded apartment): for the scanner helper, so a plug-in that uses COM
+/// while it loads behaves there as it does in the app.
+pub fn init_com_like_the_app() {
+    ffi::init_com_like_the_app();
+}
+
 /// Dispatches this thread's window messages for `time`, as an app's event loop would: for tests
 /// and tools that open plugin editors (on the process's main thread) without one.
 #[doc(hidden)]
