@@ -870,6 +870,8 @@ pub(crate) mod kind {
     /// sees it, so a crash while it handles the click is attributed to it).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub const EDITOR_CLICK: Kind = Kind::new(21, "editor mouse click");
+    /// The view asked for another size while the host was telling it its size.
+    pub const RESIZE_NESTED: Kind = Kind::new(22, "editor resize asked from inside onSize (stopped there)");
     /// `restartComponent`, one kind per flag bit (`RestartFlags`, bit 0 up).
     pub const RESTART: [Kind; 12] = [
         Kind::new(32, "restartComponent(kReloadComponent)"),
@@ -2748,6 +2750,16 @@ pub(crate) struct PlugFrame {
     window: std::sync::atomic::AtomicPtr<c_void>,
     /// The plug-in (breadcrumbs).
     tag: Option<Arc<Tag>>,
+    /// Set while `resizeView` is telling the view its new size: a view that answers `onSize`
+    /// with another `resizeView` (some do, each time with a size a pixel off on scaled
+    /// displays) would otherwise recurse until the stack overflows.
+    resizing: AtomicBool,
+}
+
+impl PlugFrame {
+    pub(crate) fn new(window: *mut c_void, tag: Option<Arc<Tag>>) -> PlugFrame {
+        PlugFrame { window: std::sync::atomic::AtomicPtr::new(window), tag, resizing: AtomicBool::new(false) }
+    }
 }
 
 impl Class for PlugFrame {
@@ -2763,11 +2775,20 @@ impl IPlugFrameTrait for PlugFrame {
         }
         let (w, h) = rect_size(r);
         window::resize(self.window.load(Ordering::Relaxed), w, h);
+        // A request made from inside our own `onSize` call below resizes the window and stops
+        // there: the outer call is already telling the view.
+        if self.resizing.swap(true, Ordering::AcqRel) {
+            if let Some(t) = &self.tag {
+                t.first(kind::RESIZE_NESTED);
+            }
+            return sb::kResultOk;
+        }
         // SAFETY: the plugin passes its own live view (or null, handled).
         if let Some(v) = unsafe { vst3::ComRef::from_raw(view) } {
             // SAFETY: valid view; `r` is the plugin's own writable rect.
             unsafe { v.onSize(r) };
         }
+        self.resizing.store(false, Ordering::Release);
         sb::kResultOk
     }
 }
@@ -2877,7 +2898,7 @@ impl EditorLink {
         unsafe { view.getSize(&mut r) };
         let (w, h) = rect_size(&r);
         let win = window::HostWindow::new(title, w, h, tag.clone())?;
-        let frame = ComWrapper::new(PlugFrame { window: std::sync::atomic::AtomicPtr::new(win.raw()), tag: tag.clone() });
+        let frame = ComWrapper::new(PlugFrame::new(win.raw(), tag.clone()));
         if let Some(f) = frame.as_com_ref::<sb::IPlugFrame>() {
             // SAFETY: valid view; the frame outlives the view's attachment (kept in `g.frame`
             // and detached in `teardown`).
@@ -4354,7 +4375,7 @@ mod tests {
     #[test]
     fn resize_view_tells_the_view_its_new_size() {
         let tag = Tag::new("VST3", "vst3:00", "Sized", "Tests", "1", std::path::Path::new("sized.vst3"));
-        let frame = ComWrapper::new(PlugFrame { window: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()), tag: Some(tag) });
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), Some(tag)));
         let frame = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
         let view = ComWrapper::new(SizedView { sizes: Mutex::new(Vec::new()) });
         let v = view.to_com_ptr::<sb::IPlugView>().unwrap();
@@ -4367,5 +4388,84 @@ mod tests {
             assert_eq!(frame.resizeView(std::ptr::null_mut(), &mut huge), sb::kResultOk, "no view: the window alone");
         }
         assert_eq!(*view.sizes.lock().unwrap(), vec![(640, 480)]);
+    }
+
+    /// A view that answers every `onSize` by asking the frame for a size one pixel bigger (what
+    /// a scaled editor rounding its size back and forth does).
+    struct RestlessView {
+        frame: Mutex<Option<ComPtr<sb::IPlugFrame>>>,
+        told: AtomicU32,
+    }
+
+    impl Class for RestlessView {
+        type Interfaces = (sb::IPlugView,);
+    }
+
+    impl IPlugViewTrait for RestlessView {
+        unsafe fn isPlatformTypeSupported(&self, _t: sb::FIDString) -> sb::tresult {
+            sb::kResultTrue
+        }
+        unsafe fn attached(&self, _parent: *mut c_void, _t: sb::FIDString) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn removed(&self) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn onWheel(&self, _d: f32) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn onKeyDown(&self, _k: sb::char16, _c: i16, _m: i16) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn onKeyUp(&self, _k: sb::char16, _c: i16, _m: i16) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn getSize(&self, _size: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn onSize(&self, size: *mut sb::ViewRect) -> sb::tresult {
+            self.told.fetch_add(1, Ordering::Relaxed);
+            let frame = self.frame.lock().unwrap().clone();
+            // SAFETY: the host's rect for the call.
+            if let (Some(frame), Some(r)) = (frame, unsafe { size.as_ref() }) {
+                let mut bigger = sb::ViewRect { left: r.left, top: r.top, right: r.right + 1, bottom: r.bottom + 1 };
+                // SAFETY: our own frame; no view pointer is needed for the nested request.
+                unsafe { frame.resizeView(std::ptr::null_mut(), &mut bigger) };
+            }
+            sb::kResultOk
+        }
+        unsafe fn onFocus(&self, _s: sb::TBool) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn setFrame(&self, _f: *mut sb::IPlugFrame) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn canResize(&self) -> sb::tresult {
+            sb::kResultTrue
+        }
+        unsafe fn checkSizeConstraint(&self, _r: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+    }
+
+    /// A view that asks for a new size from inside `onSize`, every time, is told its size once
+    /// per outer request: the nested request stops at the window (it used to recurse until the
+    /// main thread's stack overflowed, taking the app down on a click).
+    #[test]
+    fn a_view_that_resizes_from_inside_on_size_does_not_recurse() {
+        let tag = Tag::new("VST3", "vst3:00", "Restless", "Tests", "1", std::path::Path::new("restless.vst3"));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), Some(tag)));
+        let frame = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+        let view = ComWrapper::new(RestlessView { frame: Mutex::new(Some(frame.clone())), told: AtomicU32::new(0) });
+        let v = view.to_com_ptr::<sb::IPlugView>().unwrap();
+        let mut r = sb::ViewRect { left: 0, top: 0, right: 640, bottom: 480 };
+        // SAFETY: our own frame and view, valid rects.
+        unsafe {
+            assert_eq!(frame.resizeView(v.as_ptr(), &mut r), sb::kResultOk);
+            assert_eq!(view.told.load(Ordering::Relaxed), 1);
+            assert_eq!(frame.resizeView(v.as_ptr(), &mut r), sb::kResultOk, "and the guard is released afterwards");
+        }
+        assert_eq!(view.told.load(Ordering::Relaxed), 2);
+        *view.frame.lock().unwrap() = None;
     }
 }

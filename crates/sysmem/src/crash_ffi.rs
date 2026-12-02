@@ -26,11 +26,13 @@ mod win {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use windows_sys::Win32::Foundation::{HMODULE, LocalFree};
-    use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, RtlCaptureStackBackTrace, SetUnhandledExceptionFilter,
+    };
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadDescription};
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadStackLimits, GetThreadDescription};
 
     /// The log file, opened for appending at install (the report must not open files).
     static LOG: OnceLock<File> = OnceLock::new();
@@ -99,6 +101,81 @@ mod win {
             let _ = std::fmt::Write::write_char(&mut w, c.unwrap_or('\u{FFFD}'));
         }
         w.bytes().len()
+    }
+
+    /// How many return addresses the report lists (a runaway recursion shows its cycle well
+    /// within these).
+    const FRAMES: usize = 48;
+
+    /// Appends how much of its stack the faulting thread had used and the calls that led to the
+    /// fault, innermost first, each as module+offset (no symbols: the build's map resolves ours,
+    /// and a plug-in's own frames name the plug-in). Allocates nothing.
+    ///
+    /// SAFETY contract: `info` is the pointer Windows gave our filter, or null.
+    unsafe fn write_stack(mut log: &File, info: *const EXCEPTION_POINTERS) {
+        let mut line = [0u8; 600];
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: both are writable; the call only fills them in for the current thread.
+        unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+        // SAFETY: as the contract says; the context record is valid for the call when present.
+        let sp = unsafe { info.as_ref() }.and_then(|i| unsafe { i.ContextRecord.as_ref() }).map(stack_pointer).unwrap_or(0);
+        if high > low && sp >= low && sp <= high {
+            let mut w = Fixed::new(&mut line);
+            let _ = std::fmt::Write::write_fmt(
+                &mut w,
+                format_args!("  stack: {} KB used of {} KB\n", high.saturating_sub(sp) / 1024, high.saturating_sub(low) / 1024),
+            );
+            let _ = log.write_all(w.bytes());
+        }
+        let mut frames = [std::ptr::null_mut::<core::ffi::c_void>(); FRAMES];
+        // SAFETY: `frames` is writable for FRAMES entries; no hash is asked for.
+        let n = usize::from(unsafe { RtlCaptureStackBackTrace(0, FRAMES as u32, frames.as_mut_ptr(), std::ptr::null_mut()) });
+        let _ = log.write_all(b"  calls leading here, innermost first (the first few are the crash report itself):\n");
+        let mut wide = [0u16; 520];
+        let mut path = [0u8; 1040];
+        for (i, f) in frames.iter().take(n).enumerate() {
+            let addr = *f as usize;
+            let mut module: HMODULE = std::ptr::null_mut();
+            // SAFETY: as in `filter`: an address looked up without taking a reference.
+            let found = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    addr as *const u16,
+                    &mut module,
+                )
+            } != 0;
+            let mut len = 0;
+            if found && !module.is_null() {
+                // SAFETY: a module handle from the call above; `wide` is writable for its length.
+                let got = unsafe { GetModuleFileNameW(module, wide.as_mut_ptr(), wide.len() as u32) } as usize;
+                len = utf16_to(wide.get(..got.min(wide.len())).unwrap_or(&[]), &mut path);
+            }
+            let full = std::str::from_utf8(path.get(..len).unwrap_or(&[])).unwrap_or("");
+            let name = full.rsplit(['\\', '/']).next().unwrap_or(full);
+            let mut w = Fixed::new(&mut line);
+            let _ = if name.is_empty() {
+                std::fmt::Write::write_fmt(&mut w, format_args!("    {i:>2}  {addr:#018X}\n"))
+            } else {
+                std::fmt::Write::write_fmt(&mut w, format_args!("    {i:>2}  {name}+{:#X}\n", addr.wrapping_sub(module as usize)))
+            };
+            let _ = log.write_all(w.bytes());
+        }
+        let _ = log.sync_data();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn stack_pointer(c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> usize {
+        c.Rsp as usize
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn stack_pointer(c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> usize {
+        c.Sp as usize
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn stack_pointer(_c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> usize {
+        0
     }
 
     /// The unhandled-exception filter: writes the report and the marker, then lets the
@@ -196,6 +273,12 @@ mod win {
             let _ = write_marker(&mut w, &Report { code, address, access, module: module_info, thread, activity });
             let _ = m.write_all(w.bytes());
             let _ = m.sync_data();
+        }
+        // Last, after the report and the marker are safely written: on a stack overflow there
+        // is little stack left for this.
+        if let Some(log) = LOG.get() {
+            // SAFETY: Windows's pointer (null handled inside); only read.
+            unsafe { write_stack(log, info) };
         }
         // SAFETY: Windows's pointer, handed on.
         unsafe { pass_on(info) }
