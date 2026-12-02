@@ -156,9 +156,9 @@ Varispeed is the only whole-project speed control among the four.
 | Choice of stretch algorithm | ● | ● | ● | ● | **Works**: polyphonic, rhythmic, monophonic and X-Form each splice differently in the background render, which replaces the one real-time grain stretcher heard while it is made |
 | Warp markers you can drag | ● | ● | ● | ● | **Works** (offline render on release): the Warp track view; section 4, I |
 | Quantize audio to the grid | ● | ● | ● | ● | **Works**: Clip › Quantize Audio… moves clips by their sync points with a strength and swing; Straighten conforms whole tracks (section 4, I) |
-| Tempo detection | ● | ● | ● | ● | **Works**: at import a loop's own tempo is read (its `acid` chunk or name), and a file of 30 s or less that says none has its tempo detected (70–180 bpm) and recorded on the clip for Conform to Tempo, never stretched on a guess (with Imported Loops Follow Tempo and Key on); longer audio is detected by command (Detect Tempo: constant, follow and smooth) |
+| Tempo detection | ● | ● | ● | ● | **Works**: at import a loop's own tempo is read (its `acid` chunk or name), and a file of 30 s or less that says none has its tempo detected (70–180 bpm) and recorded on the clip for Conform to Tempo and the loop tempo bar, never stretched on a guess (whatever Imported Loops Follow Tempo and Key says, since 2026-12-01; before, only with it on); longer audio is detected by command (Detect Tempo: constant, follow and smooth) |
 | Conform a clip to the session tempo | ● | ● | ● | ● | **Works**: varispeed on a Varispeed or plain track, a pitch-preserving stretch on an Elastic one (section 4, bug 12) |
-| Loops that match tempo when dropped in | ● | ● | ● | ● | **Works**: a file that says its tempo (a WAV `acid` chunk, or "120bpm" in its name; `audio-io/src/loop_info.rs`) is stretched to the session tempo with its pitch kept as it is imported (Setup › Preferences… › Editing › Imported Loops Follow Tempo and Key, on in new sessions; sessions saved before keep importing as they did). Its tempo is recorded on the clip either way, so Conform to Tempo uses it later. Nothing is guessed from audio that says no tempo |
+| Loops that match tempo when dropped in | ● | ● | ● | ● | **Works**: a file that says its tempo (a WAV `acid` chunk, or "120bpm" in its name; `audio-io/src/loop_info.rs`) is stretched to the session tempo with its pitch kept as it is imported (Setup › Preferences… › Editing › Imported Loops Follow Tempo and Key, on in new sessions; sessions saved before keep importing as they did). Its tempo is recorded on the clip either way, so Conform to Tempo uses it later. Nothing is stretched on a guess from audio that says no tempo: a short file's detected tempo, or a stated one left unapplied, is offered in the loop tempo bar and the clip's Tempo menu (below) |
 | Loops that match key | ○ | ◐ | ● | ◐ | **Works**: with the same option, a loop that says its key (the `acid` chunk's root note, or a key word such as "Am" beside a tempo in its name) is transposed in real time (Clip › Real-Time › Transpose) to the session's key at that point, by at most a tritone; a minor loop goes to the relative minor of a major key and the other way. Only when the session sets a key |
 
 ## H. Auditioning
@@ -345,10 +345,38 @@ Versions were checked on 2026-11-15:
 Feature entries for the four come from their manuals as known, not from a side-by-side run; treat a
 ◐ as "check before relying on it".
 
+### Loop tempo bar (2026-12-01)
+
+After an audio import or drop that recorded a tempo on its clip and did not stretch it (a file of
+30 s or less whose tempo was detected, or a file that says its tempo while Imported Loops Follow
+Tempo and Key is off), a small bar along the bottom of the edit window says "Loop: 92.0 BPM
+(detected)" or "(from file)" and offers:
+
+- **Follow session tempo**: Conform to Tempo with the pitch kept (`clip.conform_to_tempo`,
+  `keep_pitch`), from the clip's tempo.
+- **Set session to 92.0**: the session tempo at bar 1 (`event.tempo` at the start). When the
+  session has other clips or more than one tempo, its tooltip says that it changes the tempo from
+  bar 1, later tempo changes stay, and audio clips already there are not stretched unless they
+  follow tempo.
+- **½** and **×2**: the detected tempo was an octave off; they correct the tempo recorded on the
+  clip (`clip.tempo_scale`), which the bar then shows and Follow uses. Nothing is stretched.
+- **Dismiss**.
+
+Each is one undo step. The bar goes after Follow, Set session or Dismiss, when its clips are
+deleted (or the import undone), when a later import replaces it and when another session opens;
+its buttons never take keyboard focus. Several files dropped at once share one bar; when their
+tempos differ it says "Loops: mixed tempos" and offers only Follow (each clip from its own tempo)
+and Dismiss. No bar for a file over 30 s, one with no tempo, one stretched on import, or one
+already at the session tempo. The same four choices are in an audio clip's right-click menu under
+**Tempo (92.0 BPM)**; a clip with no recorded tempo shows Tempo greyed, with the reason. Short
+files are detected at import whatever the preference says (only the stretch follows it); a
+detection reads at most 30 s of audio on the import's own thread, never the audio thread.
+
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-01 | minor | The loop tempo bar and the clip's Tempo menu; short imports are detected whatever the loops preference says |
 | 2026-11-21 | minor | Stream audio from disk: imports, first opens of decoded files, saves, exports, sample edits and rate conversion stream; small-source threshold; disk underruns in the status bar |
 | 2026-11-19 | minor | ARA editors: playback through the plug-in, offline renders, saving and the editor view built (section 4, J) |
 | 2026-11-18 | minor | ARA editors: stage one built (section 4, J) |

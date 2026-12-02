@@ -53,6 +53,7 @@ pub mod levelup_ui;
 mod lift;
 pub mod link_picker;
 pub mod live_midi;
+pub mod loop_tempo;
 pub mod lyric_ruler;
 pub mod lyrics_lane;
 pub mod lyrics_panel;
@@ -1245,6 +1246,8 @@ pub struct SoundApp {
     pub vocal: vocal_editor::VocalEditorState,
     /// The Tangle editor's analysis and curves between frames.
     pub spectrum: spectrum_view::SpectrumView,
+    /// The loop tempo bar after an import that recorded a tempo it did not apply.
+    pub loop_bar: Option<loop_tempo::LoopBar>,
     /// The word lanes' selection, drag and retype, and tap mode.
     pub words: word_lane::WordUi,
     /// While a Vocal Editor preview plays: the track the player hears soloed (it is handed a
@@ -1477,6 +1480,7 @@ impl SoundApp {
             score: score_editor::ScoreState::default(),
             vocal: vocal_editor::VocalEditorState::default(),
             spectrum: spectrum_view::SpectrumView::default(),
+            loop_bar: None,
             words: word_lane::WordUi::default(),
             preview_solo: None,
             audition_session: None,
@@ -1691,6 +1695,10 @@ impl SoundApp {
                 }
                 if replacing {
                     self.after_session_replaced();
+                    self.loop_bar = None;
+                }
+                if id == "file.import_audio" {
+                    loop_tempo::offer(self, &v);
                 }
                 if id == "file.import_dawproject" {
                     dawproject_report::offer(self, &v);
@@ -3463,6 +3471,7 @@ impl SoundApp {
         self.apply_editor_edits();
         // The Tangle editor's taps run only while it is drawn.
         self.spectrum.tick(ctx.cumulative_pass_nr());
+        loop_tempo::tick(self);
         browser::thumbs::ThumbCache::capture_when_open(self, ctx);
         browser::scan_job::step(self, ctx);
         open_progress::step(self, ctx);

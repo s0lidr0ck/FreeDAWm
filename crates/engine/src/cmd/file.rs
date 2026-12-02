@@ -1306,6 +1306,36 @@ mod tests {
         assert_eq!(e.session().find_clip(soundcraft_model::ClipId(cid)).unwrap().1.length, len);
     }
 
+    /// With Imported Loops Follow Tempo and Key off a short file's tempo is still detected and
+    /// recorded (only the stretch follows the preference); a file over 30 s is not looked at.
+    #[test]
+    fn a_short_import_is_detected_with_loops_follow_off() {
+        let sr = 48_000usize;
+        let beat = sr * 60 / 100;
+        let clip_of = |beats: usize| {
+            let positions: Vec<usize> = (0..beats).map(|k| k * beat + 2_000).collect();
+            let clicks = soundcraft_dsp::beat::click_track((beats + 1) * beat, &positions, sr as f32, 4);
+            let len = clicks.len() as i64;
+            let buf = AudioBuffer { sample_rate: 48_000, channels: vec![clicks] };
+            (soundcraft_audio_io::encode(&buf, &EncodeOptions::default()).unwrap(), len)
+        };
+        let mut e = Engine::default();
+        e.execute("options.loops_follow", &json!({"value": false})).unwrap();
+        let (bytes, len) = clip_of(16);
+        let v = crate::io::import_audio_bytes(&mut e, "Take 3.wav", &bytes, None, None, 0).unwrap();
+        let bpm = v["loop"]["detected_bpm"].as_f64().unwrap_or(0.0);
+        assert!((bpm - 100.0).abs() < 1.5, "{v}");
+        let cid = v["clip"].as_u64().unwrap();
+        assert_eq!(e.session().edit.value(&format!("clip.bpm.{cid}"), 0.0), bpm);
+        assert_eq!(e.session().find_clip(soundcraft_model::ClipId(cid)).unwrap().1.length, len, "not stretched");
+        // 52 beats at 100 bpm: over 30 s, a song rather than a loop.
+        let (bytes, _) = clip_of(52);
+        let v = crate::io::import_audio_bytes(&mut e, "Take 4.wav", &bytes, None, None, 0).unwrap();
+        assert!(v["loop"].is_null(), "{v}");
+        let cid = v["clip"].as_u64().unwrap();
+        assert!(!e.session().edit.values.contains_key(&format!("clip.bpm.{cid}")));
+    }
+
     #[test]
     fn repeated_consolidate_keeps_distinct_audio_files() {
         let (mut e, track) = tone_engine();

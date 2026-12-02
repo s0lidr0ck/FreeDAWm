@@ -303,8 +303,8 @@ pub fn import_audio_file(e: &mut Engine, path: &str, target: Option<TrackId>, at
     let short = f.frames() as f64 <= DETECT_MAX_SECS * f64::from(rate);
     let (channels, stamp) = (f.channels(), f.time_reference());
     let audio = streamed_audio(f, None, Path::new(path), rate);
-    let mono =
-        (said.bpm.is_none() && short && e.session().edit.flag(LOOPS_FOLLOW)).then(|| soundcraft_dsp::beat::downmix(&audio.window(0, audio.frames())));
+    // Detected whatever Imported Loops Follow Tempo and Key says (only the stretch follows it).
+    let mono = (said.bpm.is_none() && short).then(|| soundcraft_dsp::beat::downmix(&audio.window(0, audio.frames())));
     let copy = e.copy_imported_audio;
     let s = e.session_mut();
     let src = insert_source(s, &name, audio, Some(path), FileFormat::Wav);
@@ -343,9 +343,10 @@ pub fn import_audio_bytes(e: &mut Engine, name: &str, bytes: &[u8], path: Option
     let channels = buf.num_channels();
     let said = soundcraft_audio_io::loop_info::loop_info(bytes, name);
     // A short file that does not say its tempo has it detected (recorded on the clip for Conform
-    // to Tempo, never stretched on a guess).
+    // to Tempo and the edit window's loop bar, never stretched on a guess), whatever Imported
+    // Loops Follow Tempo and Key says: only a stretch follows that preference.
     let short = buf.frames() as f64 <= DETECT_MAX_SECS * f64::from(e.session().sample_rate.hz());
-    let mono = (said.bpm.is_none() && short && e.session().edit.flag(LOOPS_FOLLOW)).then(|| soundcraft_dsp::beat::downmix(&buf.channels));
+    let mono = (said.bpm.is_none() && short).then(|| soundcraft_dsp::beat::downmix(&buf.channels));
     let file_rate = info.sample_rate;
     let copy = e.copy_imported_audio;
     let s = e.session_mut();
@@ -374,7 +375,8 @@ pub fn import_audio_bytes(e: &mut Engine, name: &str, bytes: &[u8], path: Option
 
 /// Places imported source `src` as a clip at `at` on `target` (else a new track of its width
 /// named after the file), follows the tempo and key the file says ([`LOOPS_FOLLOW`]) or detects
-/// its tempo from `mono` (a short file's downmix).
+/// its tempo from `mono` (a short file's downmix). The result's `loop` is null, the file's
+/// `{bpm, stretch?, semitones?}` (`stretch` when it was stretched), or `{detected_bpm}`.
 #[allow(clippy::too_many_arguments)]
 fn place_import(
     e: &mut Engine,
@@ -420,6 +422,11 @@ pub const DETECT_MAX_SECS: f64 = 30.0;
 /// tritone) to the session's key when the session sets one. The tempo is recorded on the clip
 /// either way, so Conform to Tempo knows it later.
 pub const LOOPS_FOLLOW: &str = "import.loops_follow";
+
+/// The tempo recorded on clip `c` (an imported loop's, or the first Conform to Tempo's), if any.
+pub fn recorded_tempo(s: &soundcraft_model::Session, c: soundcraft_model::ClipId) -> Option<f64> {
+    s.edit.values.get(&format!("clip.bpm.{}", c.0)).copied().filter(|b| b.is_finite() && *b > 0.0)
+}
 
 /// What [`LOOPS_FOLLOW`] did to imported clip `cid`: `{bpm?, stretch?, semitones?}`, or null
 /// when the file said nothing.
