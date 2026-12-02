@@ -2,14 +2,16 @@
 //! to the machine: generous on a big PC, never pushing a small one into paging; the free space on
 //! a disk, so recording can show how long it can go on; and the time zone's offset, so FreeDAWm
 //! Recorder names its takes in the computer's local time.
-//! It also keeps the computer awake while FreeDAWm is serving remotes ([`KeepAwake`]), and turns
+//! It also keeps the computer awake while FreeDAWm is serving remotes ([`KeepAwake`]), turns
 //! the CPU's slow handling of subnormal numbers off while a thread renders audio
-//! ([`FlushDenormals`]).
+//! ([`FlushDenormals`]), and keeps what hosted plug-ins were last doing so that a native crash
+//! can say so ([`crash`]: the Windows crash handler and the next launch's crash marker).
 //!
 //! This is an isolated `unsafe` helper crate (craftrules never-crash): `unsafe` is denied
 //! crate-wide and allowed only in the private `ffi` module (a few OS calls per platform, each with
 //! a `// SAFETY:` comment) and the private `fpu` module (reading and writing the floating-point
-//! control register). The public API is safe and never panics.
+//! control register) and the private `crash_ffi` module (the Windows unhandled-exception filter).
+//! The public API is safe and never panics.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -17,6 +19,10 @@
 mod ffi;
 #[allow(unsafe_code)]
 mod fpu;
+
+pub mod crash;
+#[allow(unsafe_code)]
+mod crash_ffi;
 
 /// Flush-to-zero for as long as it is held: on this thread, floating-point results and operands
 /// in the subnormal range (below about 1.2e-38 in `f32`, 2.2e-308 in `f64`) count as 0, and the

@@ -30,6 +30,10 @@ struct Line<D> {
     error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     done: bool,
+    /// What the helper is doing now with the bundle after the last reported one (see
+    /// `crumbs::set_stage_sink`): a crash is reported with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
 }
 
 /// The helper's command line.
@@ -76,12 +80,21 @@ impl ResultWriter {
             Ok(p) => (Some(p), None),
             Err(e) => (None, Some(e)),
         };
-        self.line(&Line { path: Some(path.to_path_buf()), plugins, error, done: false })
+        self.line(&Line { path: Some(path.to_path_buf()), plugins, error, done: false, stage: None })
+    }
+
+    /// Reports what the helper is doing now with the next bundle (a crash is reported with it).
+    /// Not synced to disk: a crashed process's writes survive it, and steps come often.
+    pub fn stage(&mut self, what: &str) -> std::io::Result<()> {
+        let line = Line::<()> { path: None, plugins: None, error: None, done: false, stage: Some(what.to_string()) };
+        let mut text = serde_json::to_string(&line).map_err(std::io::Error::other)?;
+        text.push('\n');
+        self.file.write_all(text.as_bytes())
     }
 
     /// Reports that every bundle was reported.
     pub fn done(&mut self) -> std::io::Result<()> {
-        self.line(&Line::<()> { path: None, plugins: None, error: None, done: true })
+        self.line(&Line::<()> { path: None, plugins: None, error: None, done: true, stage: None })
     }
 
     fn line<D: Serialize>(&mut self, line: &Line<D>) -> std::io::Result<()> {
@@ -237,20 +250,30 @@ impl<D: DeserializeOwned> BatchRunner<D> for HelperRunner {
         let mut tail = Tail { path: out.clone(), offset: 0, partial: Vec::new() };
         let mut last = Instant::now();
         let mut done_at: Option<Instant> = None;
+        // The step the helper last reported for the bundle it is loading now.
+        let mut stage: Option<String> = None;
         let end = loop {
             let exited = child.try_wait().ok().flatten();
             // Read after checking for exit, so that nothing written before it is missed.
             for line in tail.lines::<D>() {
                 if line.done {
                     done_at.get_or_insert_with(Instant::now);
+                } else if let Some(s) = line.stage {
+                    stage = Some(s);
                 } else if let Some(path) = line.path {
+                    stage = None;
                     last = Instant::now();
                     results.push((path, line.plugins.ok_or_else(|| line.error.unwrap_or_else(|| "no result".into()))));
                 }
             }
             match (exited, done_at) {
                 (Some(_), Some(_)) => break BatchEnd::Finished,
-                (Some(status), None) => break BatchEnd::Crashed(describe(status)),
+                (Some(status), None) => {
+                    break BatchEnd::Crashed(match &stage {
+                        Some(s) => format!("{} while: {s}", describe(status)),
+                        None => describe(status),
+                    });
+                }
                 (None, Some(at)) if at.elapsed() > EXIT_GRACE => {
                     // Everything is reported; a plugin's module exit is holding the process up.
                     stop(&mut child);
@@ -263,6 +286,9 @@ impl<D: DeserializeOwned> BatchRunner<D> for HelperRunner {
                 break BatchEnd::Cancelled;
             }
             if done_at.is_none() && last.elapsed() > per_bundle {
+                if let Some(s) = &stage {
+                    log::info!("plugin scan: the scanner stopped answering while: {s}");
+                }
                 stop(&mut child);
                 break BatchEnd::TimedOut;
             }

@@ -23,6 +23,7 @@
 //! No `unsafe`, no plugin code: this crate only spawns processes and reads and writes JSON.
 
 mod cache;
+pub mod crumbs;
 mod helper;
 
 pub use cache::{CacheLock, Entry, FailKind, Outcome, ScanCache, Stamp, file_stamp};
