@@ -1636,6 +1636,9 @@ impl AudioState {
     /// rendered at the session rate and resampled to the device. Both read `pending` from `read`,
     /// so switching paths plays out what the other rendered rather than dropping it.
     fn fill(&mut self, out: &mut [f32], channels: usize) {
+        // The whole callback (the mix, previews, hosted plug-ins) flushes subnormals to zero, and
+        // the device's thread gets its own mode back after: see `soundcraft_sysmem::FlushDenormals`.
+        let _fpu = soundcraft_sysmem::FlushDenormals::new();
         self.fill_mix(out, channels);
         if !self.add_synced_preview(out, channels) {
             self.add_preview(out, channels);
@@ -6509,6 +6512,51 @@ mod tests {
             st.fill(&mut out, 2);
         }
         assert!(!st.playing);
+    }
+
+    /// The audio callback runs every plug-in under flush-to-zero (no slow subnormal arithmetic
+    /// in a decaying tail; see `soundcraft_sysmem::FlushDenormals`), and gives the device's
+    /// thread its own mode back after each callback.
+    #[test]
+    fn the_audio_callback_runs_plugins_under_flush_to_zero() {
+        use soundcraft_dsp::plugins::test_ftz::take_record;
+        use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+        let mut s = Session::default();
+        s.edit.click = false;
+        s.pool.insert(
+            SourceId(5),
+            Arc::new(SourceAudio::new(soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] })),
+        );
+        // One track and eight: the strips render on the audio thread itself, then on workers.
+        for tracks in [1usize, 8] {
+            let mut s = s.clone();
+            for _ in 0..tracks {
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let id = s.new_clip_id();
+                let tr = s.track_mut(t).unwrap();
+                tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(5), 0, 0, 48_000));
+                tr.mixer.add_module(Insert::new("test_ftz"), None).unwrap();
+            }
+            let (player, mut st) = Player::offline(Arc::new(s), 48_000, 256, 2);
+            player.play(0, None, None);
+            let after = std::thread::spawn(move || {
+                mark_audio_thread();
+                let mut out = vec![0.0f32; 2 * 256];
+                for _ in 0..20 {
+                    st.fill(&mut out, 2);
+                }
+                soundcraft_sysmem::denormals_flushed()
+            })
+            .join()
+            .unwrap();
+            assert!(!after, "the device's thread has its own mode back");
+            let (blocks, unflushed, _) = take_record();
+            assert!(blocks >= tracks * 10, "{tracks} track(s): the probes ran ({blocks} blocks)");
+            if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+                assert_eq!(unflushed, 0, "{tracks} track(s): {unflushed} of {blocks} blocks without flush-to-zero");
+            }
+            drop(player);
+        }
     }
 
     /// Playback jumps over a skip range: what is played of it is at most the declick ramp, and

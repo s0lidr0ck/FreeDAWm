@@ -955,6 +955,8 @@ fn render_clip_offline(make: &InstanceSource, id: &str, d: &Doc, s: &Session, c:
     let cell = bound.cell();
     let ok = cell
         .with(|p| {
+            // Flush-to-zero, as the mix renders the plug-in.
+            let _fpu = soundcraft_sysmem::FlushDenormals::new();
             let latency = p.latency() as i64;
             let mut done = 0usize;
             while done < len {

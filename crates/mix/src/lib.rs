@@ -2476,6 +2476,9 @@ impl MixEngine {
 
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
+        // Flush-to-zero for the block, on whatever thread renders it (the audio callback, an
+        // offline render, a freeze): see [`soundcraft_sysmem::FlushDenormals`].
+        let _fpu = soundcraft_sysmem::FlushDenormals::new();
         let frames = frames.min(self.max_block);
         // One atomic load a block: closed, the Tangle editor costs nothing more.
         self.spectrum_on = self.spectrum.is_some_and(spectrum_tap::SpectrumTaps::is_active);
@@ -5002,7 +5005,13 @@ fn run_strips<T: Send>(work: &mut [T], f: impl Fn(&mut T) + Sync + Send) {
     if work.len() >= 4 {
         // The workers render on behalf of this thread: on the audio thread, they are it too.
         let audio = on_audio_thread();
-        let mut run = move || work.par_iter_mut().for_each(|w| as_audio_thread(audio, || f(w)));
+        // Each worker flushes subnormals to zero while it renders, as the thread it works for does.
+        let mut run = move || {
+            work.par_iter_mut().for_each(|w| {
+                let _fpu = soundcraft_sysmem::FlushDenormals::new();
+                as_audio_thread(audio, || f(w));
+            });
+        };
         // For the audio thread, on the realtime workers when there are any; offline renders
         // keep the ordinary pool (at ordinary priority).
         match rt::pool().filter(|_| audio) {
@@ -7839,6 +7848,8 @@ pub fn render_clips_as_heard(s: &Session, track: TrackId, range: Range) -> Vec<V
 }
 
 fn render_clips_with(s: &Session, track: TrackId, range: Range, heard: bool) -> Vec<Vec<f32>> {
+    // The clips' Clip Effects run here, outside the mix: flush-to-zero as in the mix.
+    let _fpu = soundcraft_sysmem::FlushDenormals::new();
     let Some(t) = s.track(track) else { return Vec::new() };
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / t.channels().max(1));
     let mut out = vec![vec![0.0f32; len]; t.channels().max(1)];
@@ -12155,6 +12166,75 @@ mod tests {
         .join()
         .unwrap();
         assert!(offline == live, "the realtime workers change nothing in the mix");
+    }
+
+    /// Every thread that runs plug-ins for the mix runs them under flush-to-zero (no slow
+    /// subnormal arithmetic in a decaying tail): the rendering thread, the ordinary pool's
+    /// workers (offline renders) and the realtime workers (the audio thread's strips), and each
+    /// thread has its own mode back after. Clip Effects rendered for Consolidate too.
+    /// (`plugins::fs::*::silence_tail_is_cheap` measure the plug-ins under the same guard.)
+    #[test]
+    fn plugins_run_under_flush_to_zero_on_every_mix_thread() {
+        use soundcraft_dsp::plugins::test_ftz::take_record;
+        let flushes = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+        let mut s = Session::default();
+        s.edit.values.insert("playback.auto_fade_ms".into(), 0.0);
+        s.edit.click = false;
+        // Eight tracks playing through the probe: enough that their strips render in parallel.
+        let mut tracks = Vec::new();
+        for _ in 0..8 {
+            let t = add_dc_track(&mut s, 0.25, 48_000);
+            s.track_mut(t).unwrap().mixer.add_module(Insert::new("test_ftz"), None).unwrap();
+            tracks.push(t);
+        }
+        let render = |s: &Session| {
+            let mut eng = MixEngine::new(48_000.0, 512);
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            for k in 0..20i64 {
+                eng.render(s, k * 512, 512, &mut out);
+            }
+            soundcraft_sysmem::denormals_flushed()
+        };
+        let check = |what: &str| {
+            let (blocks, unflushed, threads) = take_record();
+            assert!(blocks >= 8 * 20, "{what}: the probes ran ({blocks} blocks)");
+            if flushes {
+                assert_eq!(unflushed, 0, "{what}: {unflushed} of {blocks} blocks ran without flush-to-zero");
+            }
+            threads
+        };
+        // Offline, on a thread of its own: the ordinary pool's workers render the strips.
+        let s2 = s.clone();
+        let after = std::thread::spawn(move || render(&s2)).join().unwrap();
+        assert!(!after, "the rendering thread's own mode is back after the block");
+        let threads = check("offline");
+        assert!(threads > 1 || rayon::current_num_threads() < 2, "the strips ran on {threads} thread(s)");
+        // The audio thread, its strips on the realtime workers.
+        rt::start_test_workers();
+        let s2 = s.clone();
+        let after = std::thread::spawn(move || {
+            mark_audio_thread();
+            render(&s2)
+        })
+        .join()
+        .unwrap();
+        assert!(!after);
+        let threads = check("realtime");
+        assert!(threads > 1 || rayon::current_num_threads() < 2, "the strips ran on {threads} thread(s)");
+        // The public offline renders (bounce, freeze) and a clip's Clip Effects (Consolidate).
+        let _ = render_range(&s, Range::new(0, 20 * 512), 512);
+        check("render_range");
+        let t = tracks[0];
+        let clip = s.track(t).unwrap().clips()[0].id;
+        let c = s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clip_mut(clip).unwrap();
+        c.modules.push(soundcraft_model::ClipModule { id: 1, plugin: "test_ftz".into(), params: Default::default(), bypass: false, state: None });
+        let _ = render_clips(&s, t, Range::new(0, 20 * 512));
+        let (blocks, unflushed, _) = take_record();
+        assert!(blocks > 0, "the clip's effect ran");
+        if flushes {
+            assert_eq!(unflushed, 0, "Clip Effects");
+        }
+        assert!(!soundcraft_sysmem::denormals_flushed(), "this thread is untouched");
     }
 
     /// Renders `blocks` blocks of 512 backwards from `end` (play order: the first block is the

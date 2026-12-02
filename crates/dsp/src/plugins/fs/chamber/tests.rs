@@ -371,6 +371,9 @@ fn mono_and_wide_buffers() {
 
 #[test]
 fn silence_tail_is_cheap() {
+    // Under flush-to-zero, as every host thread runs plug-ins (the mix, the audio callback, offline
+    // renders: `soundcraft_mix` and `soundcraft_playback` test that they do).
+    let _fpu = soundcraft_sysmem::FlushDenormals::new();
     let time = |signal_s: usize, silence_s: usize| {
         let mut s = prepared();
         busy(&mut s);

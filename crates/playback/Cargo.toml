@@ -15,6 +15,7 @@ soundcraft-mix.workspace = true
 soundcraft-midi.workspace = true
 soundcraft-band.workspace = true
 soundcraft-dsp.workspace = true
+soundcraft-sysmem.workspace = true
 log.workspace = true
 serde.workspace = true
 cpal.workspace = true
@@ -46,6 +47,8 @@ asio = ["cpal/asio", "dep:soundcraft-asio-latency"]
 
 [dev-dependencies]
 serde_json.workspace = true
+# The flush-to-zero probe plug-in (`plugins::test_ftz`).
+soundcraft-dsp = { workspace = true, features = ["test-plugins"] }
 
 [lints]
 workspace = true
