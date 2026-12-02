@@ -34,7 +34,7 @@ fn fx(f: Rect, hz: f32) -> f32 {
 
 #[test]
 fn cleanq_editor_keeps_its_vst_size() {
-    let (h, t, m) = open("fs_cleanq", vec2(1800.0, 1000.0), "dark");
+    let (mut h, t, m) = open("fs_cleanq", vec2(1800.0, 1000.0), "dark");
     let f = frame(&h, t, m);
     assert_eq!(f.size(), vec2(1010.0, 560.0), "kDefaultWidth x kDefaultHeight");
     // The strips' top: the highest shape painted in Pad's column under the bars above the strips
@@ -54,7 +54,23 @@ fn cleanq_editor_keeps_its_vst_size() {
         .filter(|r| r.is_positive() && r.min.x >= pad.left() - 2.0 && r.max.x <= pad.right() + 2.0 && r.min.y > bars_bottom)
         .map(|r| r.min.y)
         .fold(f32::INFINITY, f32::min);
-    assert!((f.top() - strip_top).abs() < 5.0, "the editor starts at the strips' top ({} vs {strip_top})", f.top());
+    // CleanQ takes a key, so the DAW's routing strip (its one Sidechain row, as Comp, Lull,
+    // Shale and Rez have) starts at the strips' top and the editor starts right under it:
+    // 8 points of padding, the row, 8 points.
+    let row = h.get_by_label("None (own input)").rect();
+    let routing_top = row.top() - 8.0;
+    let routing_h = soundcraft_ui_egui::sidechain_picker::ROW_H + 16.0;
+    assert!((routing_top - strip_top).abs() < 5.0, "the Sidechain row starts at the strips' top ({routing_top} vs {strip_top})");
+    assert!(
+        (f.top() - (routing_top + routing_h)).abs() < 0.5,
+        "the editor starts under the Sidechain row ({} vs {})",
+        f.top(),
+        routing_top + routing_h
+    );
+    assert!(
+        row.bottom() <= f.top() && row.left() >= f.left() && row.right() <= f.right(),
+        "the row sits above the editor, in its column: {row:?} vs {f:?}"
+    );
     let bass = h.get_by_label("Bass strip").rect();
     assert!((bass.left() - (f.right() + 1.0)).abs() < 5.0, "the next strip follows the editor: {} vs {}", bass.left(), f.right());
     // Nothing painted below the editor in its column: the space is blank.
@@ -62,6 +78,13 @@ fn cleanq_editor_keeps_its_vst_size() {
         let r = c.shape.visual_bounding_rect().intersect(c.clip_rect);
         if r.is_positive() && r.min.x >= f.left() + 1.0 && r.max.x <= f.right() - 1.0 {
             assert!(r.min.y <= f.bottom() + 0.5, "a shape below the editor: {r:?}");
+        }
+    }
+    // A picture for a reviewer, when asked for.
+    if let Some(dir) = std::env::var_os("SOUNDCRAFT_CLEANQ_PROOF_DIR").map(std::path::PathBuf::from) {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(img) = h.render() {
+            let _ = img.save(dir.join("mix-with-row.png"));
         }
     }
 }

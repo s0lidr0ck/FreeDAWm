@@ -38,8 +38,19 @@ fn levelup_in_a_wide_editor_shows_link_and_reference_rows() {
 
 #[test]
 fn an_editor_without_routing_rows_starts_at_the_top() {
-    let (h, t, m) = open("fs_cleanq", vec2(1800.0, 1000.0), "dark");
+    // Sat takes no key, links nothing and has no reference slots (CleanQ takes a key now).
+    let (h, t, m) = open("fs_sat", vec2(1800.0, 1000.0), "dark");
     assert!(h.query_by_label("Off (not linked)").is_none());
+    assert!(h.query_by_label("None (own input)").is_none());
     let pad = h.get_by_label("Pad strip").rect();
     assert!(frame(&h, t, m).min.y <= pad.min.y + 1.0, "no strip above a plain editor");
+}
+
+#[test]
+fn cleanq_in_a_wide_editor_offers_its_sidechain() {
+    let (h, t, m) = open("fs_cleanq", vec2(1800.0, 1000.0), "dark");
+    let f = frame(&h, t, m);
+    let side = h.get_by_label("None (own input)").rect();
+    assert!(side.max.y <= f.min.y + 0.5, "the Sidechain row sits above the editor: {side:?} vs {f:?}");
+    assert!(h.query_by_label("Off (not linked)").is_none(), "CleanQ links nothing");
 }
