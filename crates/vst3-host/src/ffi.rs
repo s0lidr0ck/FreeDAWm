@@ -2912,6 +2912,7 @@ impl EditorLink {
             win.close();
             return Err("the editor could not attach to its window".into());
         }
+        win.guard_children();
         win.raise();
         g.view = Some(view);
         g.frame = Some(frame);
@@ -3214,6 +3215,9 @@ mod window {
             self.get().and_then(|w| w.contentView()).map_or(std::ptr::null_mut(), |v| Retained::as_ptr(&v).cast_mut().cast())
         }
 
+        /// Nothing to guard on macOS (no window-procedure loops of this kind).
+        pub fn guard_children(&self) {}
+
         pub fn raise(&self) {
             if let Some(w) = self.get() {
                 w.makeKeyAndOrderFront(None);
@@ -3280,15 +3284,16 @@ mod window {
     };
     use windows_sys::Win32::Storage::Xps::{PW_CLIENTONLY, PrintWindow};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HC_ACTION, IDC_ARROW, IsIconic,
-        IsWindow, IsWindowVisible, LoadCursorW, MOUSEHOOKSTRUCT, MSG, PM_REMOVE, PW_RENDERFULLCONTENT, PeekMessageW, RegisterClassExW, SW_HIDE,
-        SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
-        TranslateMessage, WH_MOUSE, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_TIMER,
-        WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
+        EnumChildWindows, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HC_ACTION,
+        IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MOUSEHOOKSTRUCT, MSG, PM_REMOVE, PW_RENDERFULLCONTENT, PeekMessageW,
+        RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+        SetWindowsHookExW, ShowWindow, TranslateMessage, WH_MOUSE, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCDESTROY,
+        WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
     };
 
     /// Editors are serviced at most this often (60 Hz), whatever the UI's frame rate.
@@ -3560,6 +3565,14 @@ mod window {
             self.live().unwrap_or(std::ptr::null_mut())
         }
 
+        /// Guards the plug-in's windows inside this one against runaway message loops (see
+        /// `guard_proc`).
+        pub fn guard_children(&self) {
+            if let Some(h) = self.live() {
+                guard_children(h);
+            }
+        }
+
         /// Shows the window on top, restored first when it is minimised (a minimised window has
         /// no client area to capture).
         pub fn raise(&self) {
@@ -3630,6 +3643,9 @@ mod window {
                     && let Some((_, t)) = list.iter().find(|(h, _)| *h == root)
                 {
                     t.first(super::kind::EDITOR_CLICK);
+                    // Windows the plug-in made since its editor opened are guarded before they
+                    // see the click.
+                    guard_children(root as HWND);
                 }
             });
         }
@@ -3725,6 +3741,93 @@ mod window {
         }
     }
 
+    // ---- re-entrancy guard on the plug-in's own windows ---------------------------------------
+
+    /// The subclass id of [`guard_proc`] (any constant unique to it).
+    const GUARD_ID: usize = 0x5343_4733;
+    /// A window handed the same message while already handling it this many times over is in a
+    /// loop: no plug-in nests one message that deep on purpose.
+    const NEST_LIMIT: usize = 24;
+    /// Below this much free stack, nothing more is handed to a plug-in window: the thread is about
+    /// to overflow, which ends the whole app.
+    const STACK_RESERVE: usize = 512 * 1024;
+
+    thread_local! {
+        /// The (window, message) pairs the guard is inside of on this thread, outermost first.
+        static IN_FLIGHT: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Bytes of stack left below the current frame on this thread (`usize::MAX` if unknown).
+    fn stack_left() -> usize {
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: both are writable; the call only fills them in for the current thread.
+        unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+        let here = std::ptr::addr_of!(low) as usize;
+        if here > low && here <= high { here - low } else { usize::MAX }
+    }
+
+    /// Logs, once per message kind, that the guard stopped a loop.
+    fn note_stopped(msg: u32, nested: usize) {
+        static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if !seen.contains(&msg) {
+            seen.push(msg);
+            log::warn!(
+                "vst3 editor: window message {msg:#06X} re-entered a plug-in window {nested} deep (stack left {} KB); not handed on again, \
+                 so the loop ends instead of the app",
+                stack_left() / 1024
+            );
+        }
+    }
+
+    /// Sits in front of every window inside an editor host window (the plug-in's own windows):
+    /// passes each message on, except one that would continue a runaway loop of the same message
+    /// into the same window, or that arrives with the stack nearly spent. Seen with Scaler 3: a
+    /// click made its window procedure call the input-method layer, which sent its window a
+    /// message, whose handling called the input-method layer again, until the stack overflowed.
+    unsafe extern "system" fn guard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        if msg == WM_NCDESTROY {
+            // SAFETY: our own subclass on this window, removed before the window goes (as
+            // SetWindowSubclass requires).
+            unsafe { RemoveWindowSubclass(hwnd, Some(guard_proc), GUARD_ID) };
+            // SAFETY: the message handed on to the window's own procedure.
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+        let key = (hwnd as usize, msg);
+        let nested = IN_FLIGHT.try_with(|v| v.try_borrow().map(|v| v.iter().filter(|k| **k == key).count()).unwrap_or(0)).unwrap_or(0);
+        if nested >= NEST_LIMIT || stack_left() < STACK_RESERVE {
+            note_stopped(msg, nested);
+            return 0;
+        }
+        let pushed = IN_FLIGHT.try_with(|v| v.try_borrow_mut().map(|mut v| v.push(key)).is_ok()).unwrap_or(false);
+        // SAFETY: the message handed on unchanged to the window's own procedure.
+        let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        if pushed {
+            let _ = IN_FLIGHT.try_with(|v| {
+                if let Ok(mut v) = v.try_borrow_mut()
+                    && let Some(i) = v.iter().rposition(|k| *k == key)
+                {
+                    v.remove(i);
+                }
+            });
+        }
+        r
+    }
+
+    unsafe extern "system" fn guard_each(hwnd: HWND, _l: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: a window handle from EnumChildWindows; a window of another thread is refused by
+        // SetWindowSubclass (FALSE), not harmed; installing it again only updates it.
+        unsafe { SetWindowSubclass(hwnd, Some(guard_proc), GUARD_ID, 0) };
+        1
+    }
+
+    /// Puts [`guard_proc`] in front of every window inside `root` (main thread; again whenever the
+    /// plug-in may have made new ones).
+    fn guard_children(root: HWND) {
+        // SAFETY: `root` is one of our host windows; the callback only installs the guard.
+        unsafe { EnumChildWindows(root, Some(guard_each), 0) };
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -3734,6 +3837,90 @@ mod window {
             KillTimer, LWA_ALPHA, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetTimer, WM_PAINT, WS_EX_LAYERED, WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
         };
+
+        /// A stand-in for a plug-in window that answers a message by sending itself the same
+        /// message again (Scaler 3's input-method loop, reduced): unguarded it would overflow.
+        static LOOPS: AtomicUsize = AtomicUsize::new(0);
+        const LOOP_MSG: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 7;
+
+        unsafe extern "system" fn looping_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if msg == LOOP_MSG {
+                LOOPS.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the window this procedure runs for.
+                return unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(hwnd, LOOP_MSG, wparam, lparam) };
+            }
+            // SAFETY: default handling for the window it was sent to.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        #[test]
+        fn a_plugin_window_that_sends_itself_its_message_forever_is_stopped() {
+            let host_class = class_name().expect("host window class");
+            let title = wide("guard test");
+            // SAFETY: a registered class and NUL-terminated strings that outlive the call (a
+            // hidden top-level window standing in for the editor host window).
+            let host = unsafe {
+                CreateWindowExW(
+                    0,
+                    host_class.as_ptr(),
+                    title.as_ptr(),
+                    STYLE,
+                    0,
+                    0,
+                    200,
+                    100,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!host.is_null());
+            let class = wide("SoundCraftLoopingChild");
+            // SAFETY: a class description whose strings outlive the call.
+            unsafe {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(looping_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: GetModuleHandleW(std::ptr::null()),
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class.as_ptr(),
+                    hIconSm: std::ptr::null_mut(),
+                };
+                RegisterClassExW(&wc);
+            }
+            // SAFETY: registered class; the parent is our live host window.
+            let child = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    class.as_ptr(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD,
+                    0,
+                    0,
+                    50,
+                    50,
+                    host,
+                    std::ptr::null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!child.is_null());
+            guard_children(host);
+            // SAFETY: our own child window.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(child, LOOP_MSG, 0, 0) };
+            let n = LOOPS.load(Ordering::Relaxed);
+            assert_eq!(n, NEST_LIMIT, "the loop ran to the limit and stopped");
+            // SAFETY: our own window (its child goes with it, the guard removing itself).
+            unsafe { DestroyWindow(host) };
+        }
 
         /// A stand-in for a plugin editor: its timer invalidates it, its paint counts.
         static TIMERS: AtomicUsize = AtomicUsize::new(0);
@@ -3862,6 +4049,7 @@ mod window {
             std::ptr::null_mut()
         }
         pub fn raise(&self) {}
+        pub fn guard_children(&self) {}
         pub fn is_visible(&self) -> bool {
             false
         }
