@@ -142,6 +142,11 @@ pub fn song_params(o: &mut serde_json::Map<String, Value>, d: &SongDialog) {
     }
 }
 
+/// Generate Song's text boxes: their width, and the most height each takes before it scrolls.
+const SONG_BOX_WIDTH: f32 = 420.0;
+const SONG_STYLE_HEIGHT: f32 = 90.0;
+const SONG_LYRICS_HEIGHT: f32 = 260.0;
+
 pub fn song_options(ui: &mut egui::Ui, d: &mut SongDialog, cursor: &str) {
     let tk = Tokens::current();
     ui.horizontal(|ui| {
@@ -168,21 +173,27 @@ pub fn song_options(ui: &mut egui::Ui, d: &mut SongDialog, cursor: &str) {
         );
     });
     ui.label(if d.yue2 { "Style tags" } else { "Caption" });
-    ui.add(
-        egui::TextEdit::multiline(&mut d.style)
-            .hint_text("e.g. English, warm piano pop, expressive female voice, acoustic piano, light drums, 88 BPM")
-            .desired_rows(2)
-            .desired_width(340.0),
-    );
+    // Each box scrolls inside a fixed height, so a long caption or song's worth of lyrics never
+    // pushes the dialog (and its Run button) off the screen.
+    egui::ScrollArea::vertical().id_salt("song_style").max_height(SONG_STYLE_HEIGHT).show(ui, |ui| {
+        ui.add(
+            egui::TextEdit::multiline(&mut d.style)
+                .hint_text("e.g. English, warm piano pop, expressive female voice, acoustic piano, light drums, 88 BPM")
+                .desired_rows(3)
+                .desired_width(SONG_BOX_WIDTH),
+        );
+    });
     ui.checkbox(&mut d.instrumental, "Instrumental (no vocals)");
     if !d.instrumental {
         ui.label("Lyrics");
-        ui.add(
-            egui::TextEdit::multiline(&mut d.lyrics)
-                .hint_text(if d.yue2 { "[Verse]\n…\n\n[Chorus]\n…" } else { "[Verse]\n… (empty: ACE-Step writes them)" })
-                .desired_rows(6)
-                .desired_width(340.0),
-        );
+        egui::ScrollArea::vertical().id_salt("song_lyrics").max_height(SONG_LYRICS_HEIGHT).show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut d.lyrics)
+                    .hint_text(if d.yue2 { "[Verse]\n…\n\n[Chorus]\n…" } else { "[Verse]\n… (empty: ACE-Step writes them)" })
+                    .desired_rows(12)
+                    .desired_width(SONG_BOX_WIDTH),
+            );
+        });
     }
     ui.horizontal(|ui| {
         ui.label("Length");
@@ -485,6 +496,32 @@ pub fn summary(title: &str, v: &Value, secs: f64) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{Services, SoundApp};
+
+    #[test]
+    fn long_lyrics_scroll_inside_the_song_dialog_instead_of_growing_it() {
+        let lyrics = (0..200).map(|i| format!("line {i} of a long song")).collect::<Vec<_>>().join("\n");
+        let style = (0..30).map(|i| format!("tag {i}")).collect::<Vec<_>>().join("\n");
+        let height = |d: &mut SongDialog| {
+            let ctx = egui::Context::default();
+            let mut h = 0.0;
+            for _ in 0..2 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let top = ui.cursor().top();
+                        song_options(ui, d, "1:1");
+                        h = ui.cursor().top() - top;
+                    });
+                });
+            }
+            h
+        };
+        let short = height(&mut SongDialog::default());
+        let long = height(&mut SongDialog { style, lyrics, ..SongDialog::default() });
+        // Both boxes are already at their full height when empty (12 and 3 rows tall), so a whole
+        // song's worth of text adds at most what the scroll areas cap them at, not 200 lines.
+        assert!(long <= short + 40.0, "the dialog grew from {short:.0} to {long:.0} points with long lyrics");
+        assert!(long < 900.0, "the dialog is {long:.0} points tall");
+    }
 
     #[test]
     fn generate_song_reports_its_length_score_and_seed() {
