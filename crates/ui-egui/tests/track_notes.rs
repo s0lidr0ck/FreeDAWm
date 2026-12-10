@@ -146,7 +146,10 @@ fn a_clip_shown_as_blocks_is_not_note_edited() {
     for _ in 0..3 {
         r.frame(vec![]);
     }
-    let from = pos2(note.min.x + 6.0, note.center().y);
+    // The note starts where the clip does: press its middle, clear of the clip's trim zone
+    // (`edit_window::TRIM_ZONE`, 10 points), so the press is a plain drag on the clip.
+    let from = note.center();
+    assert!(from.x - note.min.x > 10.0, "{note:?}");
     r.drag(from, from + vec2(beat, -row), Modifiers::NONE);
     assert_eq!(r.notes()[0], (60, 0, 960), "the notes stay; the clip may move");
 }
