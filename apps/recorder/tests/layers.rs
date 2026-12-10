@@ -308,12 +308,28 @@ fn a_crash_mid_layer_leaves_readable_files_finished_next_time() {
     let raw = read_wav(&after.join("Idea (layer 2).wav"));
     assert!(raw[0].len() >= RATE as usize, "the take so far plays: {} frames", raw[0].len());
     assert_eq!(std::fs::read(after.join("Idea.wav")).unwrap(), before, "the earlier layer untouched");
+    // What the copied file holds decides the layers: the header is rewritten about once a second,
+    // so the file plays up to its last rewrite, and how far past two rounds that is depends on how
+    // the device kept up. Every time round with something audible in it (the take's frames from
+    // `p·N`, silence past its end) becomes a layer, numbered from 2 without a gap; a round with
+    // nothing audible is not kept. (The ramp restarts at every 4000 frames, so a file that ends
+    // just past a round's start can hold only near-silence for that round.)
+    let rounds: Vec<Vec<f32>> = raw[0].chunks(N).map(|r| [r, &vec![0.0; N - r.len()]].concat()).collect();
+    let audible: Vec<&Vec<f32>> = rounds.iter().filter(|r| r.iter().any(|x| x.abs() >= layers::SILENT)).collect();
+    // One second of the ramp: two whole rounds, both audible.
+    assert!(audible.len() >= 2, "{} rounds, {} audible", rounds.len(), audible.len());
     // Opened again: it is cut into its layers.
     let done = layers::recover(&after, None);
     assert_eq!(done.len(), 1);
-    assert!(done[0].1.made.len() >= 3, "{:?}", done[0].1);
-    for n in &done[0].1.made {
-        assert_eq!(read_wav(&after.join(format!("Idea (layer {n}).wav")))[0].len(), N);
+    let res = &done[0].1;
+    let want: Vec<u32> = (2..).take(audible.len()).collect();
+    assert_eq!(res.made, want, "a layer for every audible time round of {} frames: {res:?}", raw[0].len());
+    assert_eq!(res.empty, rounds.len() - audible.len(), "{res:?}");
+    assert_eq!(res.problem, None);
+    for (n, round) in res.made.iter().zip(&audible) {
+        let got = read_wav(&after.join(format!("Idea (layer {n}).wav")));
+        assert_eq!(got[0].len(), N);
+        assert!(got[0].iter().zip(round.iter()).all(|(a, b)| (a - b).abs() < 1e-4), "layer {n} is its time round");
     }
     assert_eq!(Sidecar::load(&after.join("Idea.fdidea")).pending, None, "done: not again");
     assert!(layers::recover(&after, None).is_empty());
