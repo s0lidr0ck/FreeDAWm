@@ -17,6 +17,7 @@
 use crate::{Vst3Error, scan};
 use soundcraft_ara_host::{FactoryPtr, sys as ara};
 use soundcraft_dsp::Transport;
+use soundcraft_plugin_scan::crumbs::Tag;
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
@@ -25,9 +26,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError, mpsc};
 use std::time::Duration;
 use vst3::Steinberg::Vst::{self as sv};
 use vst3::Steinberg::Vst::{
-    IAttributeListTrait, IAudioProcessorTrait, IComponentHandlerTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IEventListTrait,
-    IHostApplicationTrait, IMessageTrait, IMidiMappingTrait, INoteExpressionControllerTrait, IParamValueQueueTrait, IParameterChangesTrait,
-    IUnitInfoTrait,
+    IAttributeListTrait, IAudioProcessorTrait, IComponentHandler2Trait, IComponentHandlerTrait, IComponentTrait, IConnectionPointTrait,
+    IEditControllerTrait, IEventListTrait, IHostApplicationTrait, IMessageTrait, IMidiMappingTrait, INoteExpressionControllerTrait,
+    IParamValueQueueTrait, IParameterChangesTrait, IPlugInterfaceSupportTrait, IUnitHandlerTrait, IUnitInfoTrait,
 };
 use vst3::Steinberg::{self as sb};
 use vst3::Steinberg::{FUnknown, IBStreamTrait, IPlugFrameTrait, IPlugViewTrait, IPluginBaseTrait, IPluginFactory2Trait, IPluginFactoryTrait};
@@ -258,9 +259,12 @@ fn open_library(bundle: &Path, exe: &Path) -> Result<(libloading::Library, Optio
     }
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     {
+        #[cfg(windows)]
+        let lib = load_dll(exe)?;
         // SAFETY: loading a shared library runs its static initialisers. That is inherent to
         // hosting plugins; we only load files found in VST3 plugin folders or named explicitly.
-        let lib = unsafe { libloading::Library::new(exe) }.map_err(|e| e.to_string())?;
+        #[cfg(not(windows))]
+        let lib = unsafe { libloading::Library::new(exe) }.map_err(|e| soundcraft_plugin_scan::load_error_text(&e))?;
         let mut exit: Option<ModuleExit> = None;
         #[cfg(windows)]
         {
@@ -328,6 +332,28 @@ fn open_library(bundle: &Path, exe: &Path) -> Result<(libloading::Library, Optio
     }
 }
 
+/// Loads a plug-in DLL on Windows so that the DLLs it depends on are found beside it.
+///
+/// `LoadLibraryExW` with no flags (what `libloading::Library::new` does) looks for a DLL's
+/// dependencies next to the *application* (`freedawm.exe`), not next to the DLL, so a plug-in
+/// shipping its own helper DLLs beside its `.vst3` fails with error 126. With
+/// `LOAD_WITH_ALTERED_SEARCH_PATH` and an absolute path, the search starts in the DLL's own
+/// folder and then goes on as usual (system folders, the current folder, `PATH`): what hosts
+/// have long used and what plug-ins are tested against. The newer
+/// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` would also find them,
+/// but drops `PATH`, which some plug-ins' runtimes (installed by their vendors' installers into
+/// folders added to `PATH`) still rely on.
+#[cfg(windows)]
+pub(crate) fn load_dll(exe: &Path) -> Result<libloading::Library, String> {
+    use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library as WinLibrary};
+    // The flag needs an absolute path (a relative one gives an undefined search order).
+    let abs = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf());
+    // SAFETY: loading a shared library runs its static initialisers. That is inherent to hosting
+    // plugins; we only load files found in plugin folders or named explicitly.
+    let lib = unsafe { WinLibrary::load_with_flags(&abs, LOAD_WITH_ALTERED_SEARCH_PATH) }.map_err(|e| soundcraft_plugin_scan::load_error_text(&e))?;
+    Ok(lib.into())
+}
+
 /// Dispatches this thread's window messages for `time` (see `window::pump`).
 pub(crate) fn pump_messages(time: std::time::Duration) {
     window::pump(time);
@@ -347,6 +373,24 @@ pub(crate) fn quiet_crash_dialogs() {
         use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
         // SAFETY: plain flag setter with no pointers; affects only this process's error mode.
         unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    }
+}
+
+/// Gives this thread what the app's main thread has when it loads plug-ins: COM in a
+/// single-threaded apartment with OLE (the windowing library initialises OLE there for drag and
+/// drop). Plug-ins use COM while they load (Direct2D and DirectWrite factories, WIC, Media
+/// Foundation, OLE drag and drop); code that does not check `CoInitialize`'s result goes on with a
+/// null interface and crashes, so the scanner helper, which has no window, calls this first.
+/// Windows only; never undone (the process ends with its scan).
+pub(crate) fn init_com_like_the_app() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Ole::OleInitialize;
+        // SAFETY: the reserved argument must be null; initialises COM and OLE for this thread.
+        let hr = unsafe { OleInitialize(std::ptr::null()) };
+        if hr < 0 {
+            log::warn!("plugin scan: OleInitialize failed ({hr:#010X})");
+        }
     }
 }
 
@@ -435,7 +479,11 @@ impl Bundle {
     fn open(path: &Path, entered_on: EntryThread) -> Result<Bundle, Vst3Error> {
         let err = |m: String| Vst3Error::Load(path.display().to_string(), m);
         let exe = scan::bundle_binary(path).ok_or_else(|| err("no loadable binary".into()))?;
+        let tag = Tag::module("VST3", path);
+        tag.step("module load and entry");
         let (lib, exit) = open_library(path, &exe).map_err(err)?;
+        // A plug-in may put its own crash handler in front of ours while it loads.
+        soundcraft_sysmem::crash::reassert();
         // The module entry ran: balance it before giving up on the module.
         let fail = |m: String| {
             if let Some(f) = exit {
@@ -449,6 +497,7 @@ impl Bundle {
             Ok(sym) => *sym,
             Err(e) => return Err(fail(format!("not a VST3 plugin: {e}"))),
         };
+        tag.step("plug-in factory (GetPluginFactory)");
         // SAFETY: the module is loaded and its entry function (if any) has run.
         let raw = unsafe { get() };
         // SAFETY: a non-null result is a factory pointer with one reference owned by the caller
@@ -557,9 +606,16 @@ impl Bundle {
 
     /// Which ARA entry interfaces the audio module class `cid` offers: `IPlugInEntryPoint`
     /// (ARA 1 binding) and `IPlugInEntryPoint2` (ARA 2 binding with roles). The component is
-    /// created, asked, and released without being initialised (VST3 allows that).
+    /// created and initialised with a host context, as every host does before it asks an audio
+    /// module anything, then asked, terminated and released. (VST3 allows asking before
+    /// `initialize`, and this used to: but a plug-in destroyed without ever being initialised is
+    /// a path few hosts take and few plug-ins are tested on; ARA plug-ins crashed the scanner on
+    /// Windows around here, see the scan's step report.)
     pub fn ara_entry_points(&self, cid: &[u8; 16]) -> (bool, bool) {
         let Some(component) = self.create::<sv::IComponent>(cid) else { return (false, false) };
+        let host = HostRef::new(HostContext::default());
+        // SAFETY: a fresh component; the host context outlives it (dropped after it, below).
+        let initialized = ok(unsafe { component.initialize(host.unknown()) });
         let unknown = component.as_ptr().cast::<c_void>();
         let has = |words: [u32; 4]| {
             let iid = ara::vst3_tuid(words);
@@ -574,7 +630,14 @@ impl Bundle {
             unsafe { ((*out.cast::<*const ara::FUnknownVtbl>().read()).release)(out) };
             true
         };
-        (has(ara::IPlugInEntryPoint_iid), has(ara::IPlugInEntryPoint2_iid))
+        let found = (has(ara::IPlugInEntryPoint_iid), has(ara::IPlugInEntryPoint2_iid));
+        if initialized {
+            // SAFETY: initialised above, terminated once, before it is released.
+            unsafe { component.terminate() };
+        }
+        drop(component);
+        drop(host);
+        found
     }
 
     /// Creates an object of class `cid` and queries interface `I` on it.
@@ -592,14 +655,18 @@ impl Bundle {
     }
 
     /// Creates, initialises and wires up one plugin instance.
-    pub fn instantiate(self: &Arc<Self>, cid: &[u8; 16]) -> Result<Instance, Vst3Error> {
+    pub fn instantiate(self: &Arc<Self>, cid: &[u8; 16], tag: Arc<Tag>) -> Result<Instance, Vst3Error> {
         let name = hex(cid);
         let err = |m: &str| Vst3Error::Instantiate(name.clone(), m.to_string());
-        let host = ComWrapper::new(HostContext::default());
-        let host_unknown = host.as_com_ref::<sv::IHostApplication>().ok_or_else(|| err("host context"))?.upcast::<FUnknown>().as_ptr();
+        let host = HostRef::new(HostContext::default());
+        let _ = host.tag.set(Arc::clone(&tag));
+        let host_unknown = host.unknown();
+        tag.step("instance create");
         let component = self.create::<sv::IComponent>(cid).ok_or_else(|| err("factory cannot create the component"))?;
+        tag.step("initialize");
         // SAFETY: fresh component; the host context outlives it (owned by the returned Instance).
         if !ok(unsafe { component.initialize(host_unknown) }) {
+            tag.step("initialize failed; releasing the component");
             return Err(err("component initialize failed"));
         }
         let mut inst = Instance {
@@ -623,6 +690,7 @@ impl Bundle {
             event_in: false,
             mode: sv::ProcessModes_::kRealtime as i32,
             editor: Arc::new(EditorLink::default()),
+            tag: Arc::clone(&tag),
             component,
             host,
             bundle: self.clone(),
@@ -637,8 +705,12 @@ impl Bundle {
             let mut ccid: sb::TUID = [0; 16];
             // SAFETY: valid component; `ccid` is a writable 16-byte TUID.
             if ok(unsafe { inst.component.getControllerClassId(&mut ccid) })
-                && let Some(c) = self.create::<sv::IEditController>(&tuid_bytes(&ccid))
+                && let Some(c) = {
+                    tag.step("edit controller create");
+                    self.create::<sv::IEditController>(&tuid_bytes(&ccid))
+                }
             {
+                tag.step("edit controller initialize");
                 // SAFETY: fresh controller; the host context outlives it.
                 if ok(unsafe { c.initialize(host_unknown) }) {
                     inst.controller = Some(c);
@@ -655,8 +727,9 @@ impl Bundle {
                 // Each side is connected to a host proxy whose target is the other side (as the
                 // SDK asks), so a message the processor sends from the audio thread reaches the
                 // controller on the UI thread (see `ConnectionProxy`).
-                let to_controller = ComWrapper::new(ConnectionProxy::new("processor", b.clone()));
-                let to_component = ComWrapper::new(ConnectionProxy::new("controller", a.clone()));
+                let to_controller = ComWrapper::new(ConnectionProxy::new("processor", b.clone(), Some(Arc::clone(&tag))));
+                let to_component = ComWrapper::new(ConnectionProxy::new("controller", a.clone(), Some(Arc::clone(&tag))));
+                tag.step("connect the component and the edit controller");
                 if let (Some(pc), Some(pk)) = (to_controller.as_com_ref::<sv::IConnectionPoint>(), to_component.as_com_ref::<sv::IConnectionPoint>())
                 {
                     // SAFETY: both connection points are valid for as long as `inst` lives, and
@@ -670,11 +743,11 @@ impl Bundle {
                 inst.connections = Some((a, b));
                 inst.proxies = Some((to_controller, to_component));
             }
+            tag.step("hand the component state to the edit controller");
             inst.sync_controller_state();
-            if let Some(h) = inst.host.as_com_ref::<sv::IComponentHandler>() {
-                // SAFETY: valid controller; the handler (host context) outlives it.
-                unsafe { c.setComponentHandler(h.as_ptr()) };
-            }
+            tag.step("set the component handler");
+            // SAFETY: valid controller; the handler (host context) outlives it.
+            unsafe { c.setComponentHandler(inst.host.handler()) };
         }
         inst.editor = Arc::new(EditorLink {
             inner: Mutex::new(EditorInner {
@@ -682,9 +755,12 @@ impl Bundle {
                 controller: inst.controller.clone(),
                 messages: inst.proxies.as_ref().map(|(to_controller, _)| to_controller.clone()),
                 to_component: inst.proxies.as_ref().map(|(_, to_component)| to_component.clone()),
+                tag: Some(Arc::clone(&tag)),
                 ..EditorInner::default()
             }),
         });
+        // A plug-in may have put its own crash handler in front of ours while it started.
+        soundcraft_sysmem::crash::reassert();
         Ok(inst)
     }
 }
@@ -734,19 +810,83 @@ pub(crate) fn hex(cid: &[u8; 16]) -> String {
 
 /// The host context handed to `initialize` (`IHostApplication`) and to the controller
 /// (`IComponentHandler`: parameter edits made in the plugin's editor are queued for the UI, which
-/// writes them into the session, from where they reach the processor).
+/// writes them into the session, from where they reach the processor). It also answers
+/// `IComponentHandler2` (dirty state, group edits), `IUnitHandler` (unit and program-list
+/// notices) and `IPlugInterfaceSupport` (which plug-in interfaces this host uses). Handed to the
+/// plug-in as a [`HostObject`].
+///
+/// None of its callbacks acts on the plug-in synchronously: `restartComponent` only records its
+/// flags (the editor handle's `idle` acts on them on the next UI frame), so a plug-in calling it
+/// from inside a click, from inside `process` or from inside another host call is never
+/// re-entered, deactivated or re-read while it is mid-call.
 pub(crate) struct HostContext {
     pub latency_changed: AtomicBool,
     /// `restartComponent` flags raised since the UI last took them (`RestartFlags`, ORed).
     pub restart_flags: AtomicU32,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
+    /// The plug-in said its state changed (`IComponentHandler2::setDirty`).
+    pub dirty: AtomicBool,
+    /// The plug-in this context belongs to (for the breadcrumbs; set once it is known).
+    pub tag: OnceLock<Arc<Tag>>,
 }
 
 impl Default for HostContext {
     fn default() -> Self {
-        HostContext { latency_changed: AtomicBool::new(false), restart_flags: AtomicU32::new(0), edits: Mutex::new(Vec::with_capacity(EDIT_CAP)) }
+        HostContext {
+            latency_changed: AtomicBool::new(false),
+            restart_flags: AtomicU32::new(0),
+            edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+            dirty: AtomicBool::new(false),
+            tag: OnceLock::new(),
+        }
     }
+}
+
+/// Breadcrumb kinds of the host callbacks (see `soundcraft_plugin_scan::crumbs`).
+pub(crate) mod kind {
+    use soundcraft_plugin_scan::crumbs::Kind;
+    pub const BEGIN_EDIT: Kind = Kind::new(0, "beginEdit");
+    pub const PERFORM_EDIT: Kind = Kind::new(1, "performEdit");
+    pub const END_EDIT: Kind = Kind::new(2, "endEdit");
+    pub const CREATE_MESSAGE: Kind = Kind::new(4, "createInstance(IMessage)");
+    pub const CREATE_ATTRIBUTES: Kind = Kind::new(5, "createInstance(IAttributeList)");
+    pub const CREATE_OTHER: Kind = Kind::new(6, "createInstance of a class the host does not make");
+    pub const SET_DIRTY: Kind = Kind::new(7, "setDirty");
+    pub const OPEN_EDITOR: Kind = Kind::new(8, "requestOpenEditor");
+    pub const GROUP_EDIT: Kind = Kind::new(9, "startGroupEdit/finishGroupEdit");
+    pub const UNIT_SELECTION: Kind = Kind::new(10, "notifyUnitSelection");
+    pub const PROGRAM_LIST: Kind = Kind::new(11, "notifyProgramListChange");
+    pub const INTERFACE_SUPPORT: Kind = Kind::new(12, "isPlugInterfaceSupported");
+    pub const TO_CONTROLLER: Kind = Kind::new(13, "message from the processor to the controller");
+    pub const TO_COMPONENT: Kind = Kind::new(14, "message from the controller to the processor");
+    pub const RESIZE_VIEW: Kind = Kind::new(15, "editor resize (resizeView)");
+    pub const OUTPUT_EVENT: Kind = Kind::new(16, "output event");
+    pub const OUTPUT_PARAM: Kind = Kind::new(17, "output parameter change");
+    pub const PROCESS: Kind = Kind::new(18, "process");
+    pub const UNKNOWN_INTERFACE: Kind = Kind::new(19, "query for a host interface the host does not offer");
+    pub const GET_NAME: Kind = Kind::new(20, "getName");
+    /// A mouse button pressed in the plug-in's editor window (Windows; noted before the plug-in
+    /// sees it, so a crash while it handles the click is attributed to it).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const EDITOR_CLICK: Kind = Kind::new(21, "editor mouse click");
+    /// The view asked for another size while the host was telling it its size.
+    pub const RESIZE_NESTED: Kind = Kind::new(22, "editor resize asked from inside onSize (stopped there)");
+    /// `restartComponent`, one kind per flag bit (`RestartFlags`, bit 0 up).
+    pub const RESTART: [Kind; 12] = [
+        Kind::new(32, "restartComponent(kReloadComponent)"),
+        Kind::new(33, "restartComponent(kIoChanged)"),
+        Kind::new(34, "restartComponent(kParamValuesChanged)"),
+        Kind::new(35, "restartComponent(kLatencyChanged)"),
+        Kind::new(36, "restartComponent(kParamTitlesChanged)"),
+        Kind::new(37, "restartComponent(kMidiCCAssignmentChanged)"),
+        Kind::new(38, "restartComponent(kNoteExpressionChanged)"),
+        Kind::new(39, "restartComponent(kIoTitlesChanged)"),
+        Kind::new(40, "restartComponent(kPrefetchableSupportChanged)"),
+        Kind::new(41, "restartComponent(kRoutingInfoChanged)"),
+        Kind::new(42, "restartComponent(kKeyswitchChanged)"),
+        Kind::new(43, "restartComponent(kParamIDMappingChanged)"),
+    ];
 }
 
 impl HostContext {
@@ -757,14 +897,18 @@ impl HostContext {
         e.clear();
         out
     }
-}
 
-impl Class for HostContext {
-    type Interfaces = (sv::IHostApplication, sv::IComponentHandler);
+    /// A host callback of `k` came in (breadcrumb; logged the first time).
+    fn crumb(&self, k: soundcraft_plugin_scan::crumbs::Kind) {
+        if let Some(t) = self.tag.get() {
+            t.first(k);
+        }
+    }
 }
 
 impl IHostApplicationTrait for HostContext {
     unsafe fn getName(&self, name: *mut sv::String128) -> sb::tresult {
+        self.crumb(kind::GET_NAME);
         // SAFETY: the plugin passes a pointer to a writable String128 (or null, handled).
         match unsafe { name.as_mut() } {
             Some(n) => {
@@ -786,10 +930,13 @@ impl IHostApplicationTrait for HostContext {
         let (cid, iid) = (tuid_bytes(cid), tuid_bytes(iid));
         let wants = |own: [u8; 16]| iid == own || iid == FUnknown::IID;
         let made: Option<*mut c_void> = if cid == sv::IMessage::IID && wants(sv::IMessage::IID) {
+            self.crumb(kind::CREATE_MESSAGE);
             ComWrapper::new(HostMessage::default()).to_com_ptr::<sv::IMessage>().map(|p| p.into_raw().cast::<c_void>())
         } else if cid == sv::IAttributeList::IID && wants(sv::IAttributeList::IID) {
+            self.crumb(kind::CREATE_ATTRIBUTES);
             ComWrapper::new(AttributeList::default()).to_com_ptr::<sv::IAttributeList>().map(|p| p.into_raw().cast::<c_void>())
         } else {
+            self.crumb(kind::CREATE_OTHER);
             None
         };
         match made {
@@ -804,9 +951,11 @@ impl IHostApplicationTrait for HostContext {
 
 impl IComponentHandlerTrait for HostContext {
     unsafe fn beginEdit(&self, _id: sv::ParamID) -> sb::tresult {
+        self.crumb(kind::BEGIN_EDIT);
         sb::kResultOk
     }
     unsafe fn performEdit(&self, id: sv::ParamID, value: sv::ParamValue) -> sb::tresult {
+        self.crumb(kind::PERFORM_EDIT);
         if value.is_finite() {
             let mut e = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
             let v = value.clamp(0.0, 1.0);
@@ -819,14 +968,316 @@ impl IComponentHandlerTrait for HostContext {
         sb::kResultOk
     }
     unsafe fn endEdit(&self, _id: sv::ParamID) -> sb::tresult {
+        self.crumb(kind::END_EDIT);
         sb::kResultOk
     }
+    /// Records the flags for the UI thread (see the type's docs): nothing is done to the
+    /// plug-in from inside this call, whatever thread it comes from.
     unsafe fn restartComponent(&self, flags: sb::int32) -> sb::tresult {
-        if flags as u32 & sv::RestartFlags_::kLatencyChanged as u32 != 0 {
+        let bits = flags as u32;
+        for (i, k) in kind::RESTART.iter().enumerate() {
+            if bits & (1 << i) != 0 {
+                self.crumb(*k);
+            }
+        }
+        if bits & sv::RestartFlags_::kLatencyChanged as u32 != 0 {
             self.latency_changed.store(true, Ordering::Relaxed);
         }
-        self.restart_flags.fetch_or(flags as u32, Ordering::Relaxed);
+        self.restart_flags.fetch_or(bits, Ordering::Relaxed);
         sb::kResultOk
+    }
+}
+
+impl IComponentHandler2Trait for HostContext {
+    unsafe fn setDirty(&self, state: sb::TBool) -> sb::tresult {
+        self.crumb(kind::SET_DIRTY);
+        self.dirty.store(state != 0, Ordering::Relaxed);
+        sb::kResultOk
+    }
+    /// The host opens editors from its own windows only.
+    unsafe fn requestOpenEditor(&self, _name: sb::FIDString) -> sb::tresult {
+        self.crumb(kind::OPEN_EDITOR);
+        sb::kResultFalse
+    }
+    unsafe fn startGroupEdit(&self) -> sb::tresult {
+        self.crumb(kind::GROUP_EDIT);
+        sb::kResultOk
+    }
+    unsafe fn finishGroupEdit(&self) -> sb::tresult {
+        self.crumb(kind::GROUP_EDIT);
+        sb::kResultOk
+    }
+}
+
+impl IUnitHandlerTrait for HostContext {
+    unsafe fn notifyUnitSelection(&self, _unit: sv::UnitID) -> sb::tresult {
+        self.crumb(kind::UNIT_SELECTION);
+        sb::kResultOk
+    }
+    unsafe fn notifyProgramListChange(&self, _list: sv::ProgramListID, _index: sb::int32) -> sb::tresult {
+        self.crumb(kind::PROGRAM_LIST);
+        sb::kResultOk
+    }
+}
+
+/// The plug-in interfaces this host calls (what `IPlugInterfaceSupport` answers yes to).
+fn host_uses(iid: &[u8; 16]) -> bool {
+    [
+        sv::IComponent::IID,
+        sv::IAudioProcessor::IID,
+        sv::IEditController::IID,
+        sv::IConnectionPoint::IID,
+        sv::IUnitInfo::IID,
+        sv::IMidiMapping::IID,
+        sv::INoteExpressionController::IID,
+        sb::IPlugView::IID,
+    ]
+    .contains(iid)
+}
+
+impl IPlugInterfaceSupportTrait for HostContext {
+    unsafe fn isPlugInterfaceSupported(&self, iid: *const sb::TUID) -> sb::tresult {
+        self.crumb(kind::INTERFACE_SUPPORT);
+        // SAFETY: a TUID from the plug-in (or null, handled).
+        match unsafe { iid.as_ref() } {
+            Some(t) if host_uses(&tuid_bytes(t)) => sb::kResultTrue,
+            Some(_) => sb::kResultFalse,
+            None => sb::kInvalidArgument,
+        }
+    }
+}
+
+/// The COM object a plug-in gets for the [`HostContext`]: `initialize`'s context and the
+/// controller's component handler. Written by hand rather than with `vst3::ComWrapper`, whose
+/// generated `queryInterface` leaves the caller's out-pointer untouched for an interface it does
+/// not offer: FUnknown requires null there, and a plug-in that tests the pointer rather than the
+/// result (`handler->queryInterface (IComponentHandler2::iid, &p); if (p) …`) would call through
+/// whatever its variable held. Every interface slot is a vtable pointer, as COM lays objects out;
+/// the slot a call comes in on gives the object back by its offset.
+#[repr(C)]
+pub(crate) struct HostObject {
+    app: sv::IHostApplication,
+    handler: sv::IComponentHandler,
+    handler2: sv::IComponentHandler2,
+    units: sv::IUnitHandler,
+    support: sv::IPlugInterfaceSupport,
+    refs: AtomicU32,
+    data: HostContext,
+}
+
+const APP_OFF: usize = std::mem::offset_of!(HostObject, app);
+const HANDLER_OFF: usize = std::mem::offset_of!(HostObject, handler);
+const HANDLER2_OFF: usize = std::mem::offset_of!(HostObject, handler2);
+const UNITS_OFF: usize = std::mem::offset_of!(HostObject, units);
+const SUPPORT_OFF: usize = std::mem::offset_of!(HostObject, support);
+
+/// The slot answering `iid`, by offset (FUnknown: the first one); `None` for an interface the
+/// host does not offer.
+fn host_slot(iid: &[u8; 16]) -> Option<usize> {
+    let slots = [
+        (FUnknown::IID, APP_OFF),
+        (sv::IHostApplication::IID, APP_OFF),
+        (sv::IComponentHandler::IID, HANDLER_OFF),
+        (sv::IComponentHandler2::IID, HANDLER2_OFF),
+        (sv::IUnitHandler::IID, UNITS_OFF),
+        (sv::IPlugInterfaceSupport::IID, SUPPORT_OFF),
+    ];
+    slots.iter().find(|(i, _)| i == iid).map(|&(_, off)| off)
+}
+
+/// The object a slot pointer belongs to (raw: the slot pointers we hand out are derived from
+/// the object's own allocation, so stepping back stays inside it).
+///
+/// SAFETY contract: `this` points to the slot at offset `OFF` of a live [`HostObject`] (the
+/// plug-in calls through a pointer we gave it while it holds a reference).
+unsafe fn host_ptr<const OFF: usize, T>(this: *mut T) -> *mut HostObject {
+    // SAFETY: per the contract, stepping back `OFF` bytes stays in the object.
+    unsafe { this.byte_sub(OFF) }.cast::<HostObject>()
+}
+
+/// [`host_ptr`] as a reference, for the duration of a call (same contract).
+unsafe fn host_of<'a, const OFF: usize, T>(this: *mut T) -> &'a HostObject {
+    // SAFETY: per the contract, a live object for the call.
+    unsafe { &*host_ptr::<OFF, T>(this) }
+}
+
+/// Runs a callback's body, turning a panic (none is expected) into an error code: a panic must
+/// never unwind into the plug-in's C++ frames (that ends the process).
+fn shielded(f: impl FnOnce() -> sb::tresult) -> sb::tresult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(sb::kInternalError)
+}
+
+unsafe extern "system" fn host_query<const OFF: usize>(this: *mut FUnknown, iid: *const sb::TUID, obj: *mut *mut c_void) -> sb::tresult {
+    shielded(|| {
+        // SAFETY: the plug-in's out-pointer (or null, handled).
+        let Some(out) = (unsafe { obj.as_mut() }) else { return sb::kInvalidArgument };
+        *out = std::ptr::null_mut();
+        // SAFETY: called through a slot we handed out (see `host_ptr`).
+        let raw = unsafe { host_ptr::<OFF, _>(this) };
+        // SAFETY: as above, a live object for the call.
+        let host = unsafe { &*raw };
+        // SAFETY: a TUID from the plug-in (or null, handled).
+        let Some(iid) = (unsafe { iid.as_ref() }) else { return sb::kInvalidArgument };
+        match host_slot(&tuid_bytes(iid)) {
+            Some(off) => {
+                host.refs.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: `off` is the offset of one of the object's slots (`host_slot`).
+                *out = unsafe { raw.byte_add(off) }.cast::<c_void>();
+                sb::kResultOk
+            }
+            None => {
+                host.data.crumb(kind::UNKNOWN_INTERFACE);
+                sb::kNoInterface
+            }
+        }
+    })
+}
+
+unsafe extern "system" fn host_add_ref<const OFF: usize>(this: *mut FUnknown) -> u32 {
+    // SAFETY: called through a slot we handed out (see `host_of`).
+    unsafe { host_of::<OFF, _>(this) }.refs.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+}
+
+unsafe extern "system" fn host_release<const OFF: usize>(this: *mut FUnknown) -> u32 {
+    // SAFETY: called through a slot we handed out (see `host_ptr`); the caller gives back a
+    // reference it holds.
+    unsafe { HostObject::release(host_ptr::<OFF, _>(this)) }
+}
+
+const fn unknown_vtbl<const OFF: usize>() -> sb::FUnknownVtbl {
+    sb::FUnknownVtbl { queryInterface: host_query::<OFF>, addRef: host_add_ref::<OFF>, release: host_release::<OFF> }
+}
+
+/// A vtable thunk: finds the object from the slot at `$off` and calls the `HostContext`
+/// method, shielded from panics.
+macro_rules! host_thunk {
+    ($name:ident, $iface:ty, $off:expr, $trait:ident :: $method:ident ( $($arg:ident : $ty:ty),* )) => {
+        unsafe extern "system" fn $name(this: *mut $iface $(, $arg: $ty)*) -> sb::tresult {
+            // SAFETY: called through a slot we handed out (see `host_of`); the arguments are the
+            // plug-in's, checked by the method.
+            shielded(|| unsafe { <HostContext as $trait>::$method(&host_of::<{ $off }, _>(this).data $(, $arg)*) })
+        }
+    };
+}
+
+host_thunk!(app_get_name, sv::IHostApplication, APP_OFF, IHostApplicationTrait::getName(name: *mut sv::String128));
+host_thunk!(app_create, sv::IHostApplication, APP_OFF, IHostApplicationTrait::createInstance(cid: *mut sb::TUID, iid: *mut sb::TUID, obj: *mut *mut c_void));
+host_thunk!(handler_begin, sv::IComponentHandler, HANDLER_OFF, IComponentHandlerTrait::beginEdit(id: sv::ParamID));
+host_thunk!(handler_perform, sv::IComponentHandler, HANDLER_OFF, IComponentHandlerTrait::performEdit(id: sv::ParamID, value: sv::ParamValue));
+host_thunk!(handler_end, sv::IComponentHandler, HANDLER_OFF, IComponentHandlerTrait::endEdit(id: sv::ParamID));
+host_thunk!(handler_restart, sv::IComponentHandler, HANDLER_OFF, IComponentHandlerTrait::restartComponent(flags: sb::int32));
+host_thunk!(handler2_dirty, sv::IComponentHandler2, HANDLER2_OFF, IComponentHandler2Trait::setDirty(state: sb::TBool));
+host_thunk!(handler2_open, sv::IComponentHandler2, HANDLER2_OFF, IComponentHandler2Trait::requestOpenEditor(name: sb::FIDString));
+host_thunk!(handler2_start, sv::IComponentHandler2, HANDLER2_OFF, IComponentHandler2Trait::startGroupEdit());
+host_thunk!(handler2_finish, sv::IComponentHandler2, HANDLER2_OFF, IComponentHandler2Trait::finishGroupEdit());
+host_thunk!(units_selection, sv::IUnitHandler, UNITS_OFF, IUnitHandlerTrait::notifyUnitSelection(unit: sv::UnitID));
+host_thunk!(units_list, sv::IUnitHandler, UNITS_OFF, IUnitHandlerTrait::notifyProgramListChange(list: sv::ProgramListID, index: sb::int32));
+host_thunk!(support_query, sv::IPlugInterfaceSupport, SUPPORT_OFF, IPlugInterfaceSupportTrait::isPlugInterfaceSupported(iid: *const sb::TUID));
+
+static APP_VTBL: sv::IHostApplicationVtbl =
+    sv::IHostApplicationVtbl { base: unknown_vtbl::<APP_OFF>(), getName: app_get_name, createInstance: app_create };
+static HANDLER_VTBL: sv::IComponentHandlerVtbl = sv::IComponentHandlerVtbl {
+    base: unknown_vtbl::<HANDLER_OFF>(),
+    beginEdit: handler_begin,
+    performEdit: handler_perform,
+    endEdit: handler_end,
+    restartComponent: handler_restart,
+};
+static HANDLER2_VTBL: sv::IComponentHandler2Vtbl = sv::IComponentHandler2Vtbl {
+    base: unknown_vtbl::<HANDLER2_OFF>(),
+    setDirty: handler2_dirty,
+    requestOpenEditor: handler2_open,
+    startGroupEdit: handler2_start,
+    finishGroupEdit: handler2_finish,
+};
+static UNITS_VTBL: sv::IUnitHandlerVtbl =
+    sv::IUnitHandlerVtbl { base: unknown_vtbl::<UNITS_OFF>(), notifyUnitSelection: units_selection, notifyProgramListChange: units_list };
+static SUPPORT_VTBL: sv::IPlugInterfaceSupportVtbl =
+    sv::IPlugInterfaceSupportVtbl { base: unknown_vtbl::<SUPPORT_OFF>(), isPlugInterfaceSupported: support_query };
+
+impl HostObject {
+    /// Gives back one reference; the last one frees the object.
+    ///
+    /// SAFETY contract: `this` is a live object and the caller owns one of its references.
+    unsafe fn release(this: *mut HostObject) -> u32 {
+        // SAFETY: live per the contract.
+        let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+        if left == 0 {
+            // SAFETY: the last reference: the object was made by `Box::into_raw` in
+            // `HostRef::new` and nothing can reach it any more.
+            drop(unsafe { Box::from_raw(this) });
+        }
+        left
+    }
+}
+
+/// An owning reference to a [`HostObject`] (one COM reference): the host's own handle on it,
+/// usable as the [`HostContext`] it carries.
+pub(crate) struct HostRef(std::ptr::NonNull<HostObject>);
+
+// SAFETY: the object is reference counted with atomics and its data (`HostContext`) is `Sync`.
+unsafe impl Send for HostRef {}
+// SAFETY: as above.
+unsafe impl Sync for HostRef {}
+
+impl HostRef {
+    pub fn new(data: HostContext) -> HostRef {
+        let obj = Box::new(HostObject {
+            app: sv::IHostApplication { vtbl: &APP_VTBL },
+            handler: sv::IComponentHandler { vtbl: &HANDLER_VTBL },
+            handler2: sv::IComponentHandler2 { vtbl: &HANDLER2_VTBL },
+            units: sv::IUnitHandler { vtbl: &UNITS_VTBL },
+            support: sv::IPlugInterfaceSupport { vtbl: &SUPPORT_VTBL },
+            refs: AtomicU32::new(1),
+            data,
+        });
+        // SAFETY: `Box::into_raw` never returns null.
+        HostRef(unsafe { std::ptr::NonNull::new_unchecked(Box::into_raw(obj)) })
+    }
+
+    fn object(&self) -> &HostObject {
+        // SAFETY: a live object (this handle holds a reference); never moved.
+        unsafe { self.0.as_ref() }
+    }
+
+    /// The context as `FUnknown` (its `IHostApplication` slot), for `initialize`. Not a counted
+    /// reference: valid while this handle lives.
+    pub fn unknown(&self) -> *mut FUnknown {
+        // SAFETY: a live object; the slot pointer is derived from the allocation's own pointer.
+        unsafe { std::ptr::addr_of_mut!((*self.0.as_ptr()).app) }.cast::<FUnknown>()
+    }
+
+    /// The `IComponentHandler` slot, for `setComponentHandler` (not a counted reference).
+    pub fn handler(&self) -> *mut sv::IComponentHandler {
+        // SAFETY: as above.
+        unsafe { std::ptr::addr_of_mut!((*self.0.as_ptr()).handler) }
+    }
+
+    /// The live references (tests).
+    #[cfg(test)]
+    fn refs(&self) -> u32 {
+        self.object().refs.load(Ordering::Relaxed)
+    }
+}
+
+impl Clone for HostRef {
+    fn clone(&self) -> HostRef {
+        self.object().refs.fetch_add(1, Ordering::Relaxed);
+        HostRef(self.0)
+    }
+}
+
+impl std::ops::Deref for HostRef {
+    type Target = HostContext;
+    fn deref(&self) -> &HostContext {
+        &self.object().data
+    }
+}
+
+impl Drop for HostRef {
+    fn drop(&mut self) {
+        // SAFETY: the reference this handle owns, given back once.
+        unsafe { HostObject::release(self.0.as_ptr()) };
     }
 }
 
@@ -1042,6 +1493,8 @@ impl IMessageTrait for HostMessage {
 pub(crate) struct ConnectionProxy {
     /// The sender, for the log line about dropped messages.
     sender: &'static str,
+    /// The plug-in (breadcrumbs).
+    tag: Option<Arc<Tag>>,
     target: Mutex<Option<ComPtr<sv::IConnectionPoint>>>,
     queue: Mutex<Vec<ComPtr<sv::IMessage>>>,
     /// Messages dropped because the queue was full or locked (reported once per idle).
@@ -1054,9 +1507,10 @@ impl Class for ConnectionProxy {
 
 impl ConnectionProxy {
     /// A proxy delivering to `target`, from the `sender` side ("processor" or "controller").
-    pub fn new(sender: &'static str, target: ComPtr<sv::IConnectionPoint>) -> ConnectionProxy {
+    pub fn new(sender: &'static str, target: ComPtr<sv::IConnectionPoint>, tag: Option<Arc<Tag>>) -> ConnectionProxy {
         ConnectionProxy {
             sender,
+            tag,
             target: Mutex::new(Some(target)),
             queue: Mutex::new(Vec::with_capacity(MESSAGE_QUEUE_CAP)),
             dropped: AtomicUsize::new(0),
@@ -1105,6 +1559,9 @@ impl IConnectionPointTrait for ConnectionProxy {
     unsafe fn notify(&self, message: *mut sv::IMessage) -> sb::tresult {
         // SAFETY: the sender's message, valid for the call (plugin contract); null handled.
         let Some(m) = (unsafe { vst3::ComRef::from_raw(message) }) else { return sb::kInvalidArgument };
+        if let Some(t) = &self.tag {
+            t.first(if self.sender == "processor" { kind::TO_CONTROLLER } else { kind::TO_COMPONENT });
+        }
         if on_main_thread() {
             let target = self.target.lock().unwrap_or_else(PoisonError::into_inner).clone();
             return match target {
@@ -1647,10 +2104,12 @@ pub(crate) struct Instance {
     /// every `ProcessData`).
     mode: i32,
     editor: Arc<EditorLink>,
+    /// The plug-in, as the breadcrumbs name it.
+    tag: Arc<Tag>,
     // Field order matters for drop: `Drop::drop` shuts the plugin down first; then the component
     // and host objects are released, and the bundle (which keeps the code mapped) goes last.
     component: ComPtr<sv::IComponent>,
-    host: ComWrapper<HostContext>,
+    host: HostRef,
     bundle: Arc<Bundle>,
 }
 
@@ -1670,7 +2129,7 @@ impl Instance {
     }
 
     /// A counted reference to the host context (editor handles read its edit queue).
-    pub fn host_ref(&self) -> ComWrapper<HostContext> {
+    pub fn host_ref(&self) -> HostRef {
         self.host.clone()
     }
 
@@ -1696,6 +2155,7 @@ impl Instance {
     /// blob is malformed or the component refuses it.
     pub fn load_state(&self, data: &[u8]) -> bool {
         let Some((comp, ctrl)) = split_state(data) else { return false };
+        self.tag.step("state load");
         let stream = MemoryStream::new(comp.to_vec());
         let Some(s) = stream.as_com_ref::<sb::IBStream>() else { return false };
         // SAFETY: valid component; the stream lives on this frame for the call.
@@ -2006,6 +2466,7 @@ impl Instance {
     /// activates the component.
     pub fn configure(&mut self, sample_rate: f64, max_frames: usize, mono: bool, offline: bool) -> Result<Layout, Vst3Error> {
         self.shutdown();
+        self.tag.step(&format!("bus setup ({} Hz, {max_frames} frames, {})", sample_rate.round(), if offline { "offline" } else { "realtime" }));
         self.mode = if offline { sv::ProcessModes_::kOffline as i32 } else { sv::ProcessModes_::kRealtime as i32 };
         let audio = sv::MediaTypes_::kAudio;
         let event = sv::MediaTypes_::kEvent;
@@ -2088,6 +2549,7 @@ impl Instance {
                 return Err(Vst3Error::Process("setupProcessing failed".into()));
             }
         }
+        self.tag.step("activate");
         // SAFETY: valid component, configured above.
         if !ok(unsafe { self.component.setActive(1) }) {
             return Err(Vst3Error::Process("setActive failed".into()));
@@ -2116,6 +2578,7 @@ impl Instance {
             self.processing = false;
         }
         if self.active {
+            self.tag.step("deactivate");
             // SAFETY: valid, active component.
             unsafe { self.component.setActive(0) };
             self.active = false;
@@ -2199,17 +2662,30 @@ impl Instance {
             outputEvents: self.out_events.as_com_ref::<sv::IEventList>().map_or(std::ptr::null_mut(), |r| r.as_ptr()),
             processContext: &mut self.context,
         };
+        // The audio thread's last plug-in activity (never blocks or allocates; logged the first
+        // time only, through the logger's deferred audio-thread path).
+        self.tag.first(kind::PROCESS);
         // SAFETY: valid, active processor. Every channel pointer refers to `frames` (or more) valid
         // f32s owned by `inputs`/`outputs`, borrowed for the whole call; the bus tables, the
         // parameter/event objects and the context are owned by `self` and untouched until the
         // call returns.
         let r = unsafe { p.process(&mut data) };
+        // What the plug-in sent back (an arpeggiator's or chord tool's notes, its meters): not
+        // used yet, but its first of each is a breadcrumb.
+        if self.out_events.with(|v| !v.is_empty()).unwrap_or(false) {
+            self.tag.first(kind::OUTPUT_EVENT);
+        }
+        // SAFETY: our own object.
+        if unsafe { self.out_params.getParameterCount() } > 0 {
+            self.tag.first(kind::OUTPUT_PARAM);
+        }
         if ok(r) { Ok(()) } else { Err(Vst3Error::Process(format!("process returned {r}"))) }
     }
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        self.tag.step("destroy");
         // Close any editor and cut its handles off before the controller goes away.
         if self.editor.kill() {
             self.bundle.mark_leaked();
@@ -2232,12 +2708,14 @@ impl Drop for Instance {
             // SAFETY: valid controller; detach our handler before it goes away.
             unsafe { c.setComponentHandler(std::ptr::null_mut()) };
             if self.controller_initialized {
+                self.tag.step("edit controller terminate");
                 // SAFETY: separately created controller, initialised once; terminated once.
                 unsafe { c.terminate() };
             }
         }
         self.processor = None;
         if self.component_initialized {
+            self.tag.step("terminate");
             // SAFETY: valid component, inactive; terminated exactly once.
             unsafe { self.component.terminate() };
             self.component_initialized = false;
@@ -2270,6 +2748,18 @@ fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
 pub(crate) struct PlugFrame {
     /// The host window (an `NSWindow*` on macOS), not owned; null when there is none.
     window: std::sync::atomic::AtomicPtr<c_void>,
+    /// The plug-in (breadcrumbs).
+    tag: Option<Arc<Tag>>,
+    /// Set while `resizeView` is telling the view its new size: a view that answers `onSize`
+    /// with another `resizeView` (some do, each time with a size a pixel off on scaled
+    /// displays) would otherwise recurse until the stack overflows.
+    resizing: AtomicBool,
+}
+
+impl PlugFrame {
+    pub(crate) fn new(window: *mut c_void, tag: Option<Arc<Tag>>) -> PlugFrame {
+        PlugFrame { window: std::sync::atomic::AtomicPtr::new(window), tag, resizing: AtomicBool::new(false) }
+    }
 }
 
 impl Class for PlugFrame {
@@ -2280,13 +2770,25 @@ impl IPlugFrameTrait for PlugFrame {
     unsafe fn resizeView(&self, view: *mut sb::IPlugView, new_size: *mut sb::ViewRect) -> sb::tresult {
         // SAFETY: in-pointer from the plugin (or null, handled).
         let Some(r) = (unsafe { new_size.as_mut() }) else { return sb::kInvalidArgument };
+        if let Some(t) = &self.tag {
+            t.first(kind::RESIZE_VIEW);
+        }
         let (w, h) = rect_size(r);
         window::resize(self.window.load(Ordering::Relaxed), w, h);
+        // A request made from inside our own `onSize` call below resizes the window and stops
+        // there: the outer call is already telling the view.
+        if self.resizing.swap(true, Ordering::AcqRel) {
+            if let Some(t) = &self.tag {
+                t.first(kind::RESIZE_NESTED);
+            }
+            return sb::kResultOk;
+        }
         // SAFETY: the plugin passes its own live view (or null, handled).
         if let Some(v) = unsafe { vst3::ComRef::from_raw(view) } {
             // SAFETY: valid view; `r` is the plugin's own writable rect.
             unsafe { v.onSize(r) };
         }
+        self.resizing.store(false, Ordering::Release);
         sb::kResultOk
     }
 }
@@ -2313,6 +2815,8 @@ struct EditorInner {
     /// The proxy towards the component: the messages a controller sent off the main thread
     /// are delivered from `idle` too (`None` for single-component plugins).
     to_component: Option<ComWrapper<ConnectionProxy>>,
+    /// The plug-in (breadcrumbs; `None` only for a link made without an instance).
+    tag: Option<Arc<Tag>>,
 }
 
 /// The link between an instance and its editor and state handles. The instance may process on
@@ -2377,6 +2881,13 @@ impl EditorLink {
             // The user closed the window: start over.
             EditorLink::teardown(&mut g);
         }
+        let tag = g.tag.clone();
+        let step = |what: &str| {
+            if let Some(t) = &tag {
+                t.step(what);
+            }
+        };
+        step("editor open (createView)");
         let view = EditorLink::create_view(&g)?;
         // SAFETY: valid view; `platform` is a static NUL-terminated string.
         if unsafe { view.isPlatformTypeSupported(platform) } != sb::kResultTrue {
@@ -2386,13 +2897,14 @@ impl EditorLink {
         // SAFETY: valid view; `r` is writable. On failure the default size stays.
         unsafe { view.getSize(&mut r) };
         let (w, h) = rect_size(&r);
-        let win = window::HostWindow::new(title, w, h)?;
-        let frame = ComWrapper::new(PlugFrame { window: std::sync::atomic::AtomicPtr::new(win.raw()) });
+        let win = window::HostWindow::new(title, w, h, tag.clone())?;
+        let frame = ComWrapper::new(PlugFrame::new(win.raw(), tag.clone()));
         if let Some(f) = frame.as_com_ref::<sb::IPlugFrame>() {
             // SAFETY: valid view; the frame outlives the view's attachment (kept in `g.frame`
             // and detached in `teardown`).
             unsafe { view.setFrame(f.as_ptr()) };
         }
+        step(&format!("editor attach ({}x{})", w.round(), h.round()));
         // SAFETY: valid view; the parent is the live content view of `win`, of the type named.
         if !ok(unsafe { view.attached(win.parent(), platform) }) {
             // SAFETY: valid view; detach our frame again.
@@ -2400,15 +2912,21 @@ impl EditorLink {
             win.close();
             return Err("the editor could not attach to its window".into());
         }
+        win.guard_children();
         win.raise();
         g.view = Some(view);
         g.frame = Some(frame);
         g.window = Some(win);
+        // A plug-in may have put its own crash handler in front of ours while its editor started.
+        soundcraft_sysmem::crash::reassert();
         Ok(())
     }
 
     fn teardown(g: &mut EditorInner) {
         if let Some(view) = g.view.take() {
+            if let Some(t) = &g.tag {
+                t.step("editor close");
+            }
             // SAFETY: valid, attached view; main thread (callers check). `removed` before the
             // window goes, and the frame is detached before it is released.
             unsafe {
@@ -2663,7 +3181,7 @@ mod window {
             unsafe { self.window.as_ref() }
         }
 
-        pub fn new(title: &str, w: f64, h: f64) -> Result<HostWindow, String> {
+        pub fn new(title: &str, w: f64, h: f64, _tag: Option<std::sync::Arc<soundcraft_plugin_scan::crumbs::Tag>>) -> Result<HostWindow, String> {
             let mtm = MainThreadMarker::new().ok_or_else(|| "not on the main thread".to_string())?;
             let _app = NSApplication::sharedApplication(mtm);
             let rect = NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(w, h));
@@ -2696,6 +3214,9 @@ mod window {
         pub fn parent(&self) -> *mut c_void {
             self.get().and_then(|w| w.contentView()).map_or(std::ptr::null_mut(), |v| Retained::as_ptr(&v).cast_mut().cast())
         }
+
+        /// Nothing to guard on macOS (no window-procedure loops of this kind).
+        pub fn guard_children(&self) {}
 
         pub fn raise(&self) {
             if let Some(w) = self.get() {
@@ -2750,9 +3271,10 @@ mod window {
 /// the window. Messages are dispatched by the app's own event loop on the main thread.
 #[cfg(windows)]
 mod window {
+    use soundcraft_plugin_scan::crumbs::Tag;
     use std::ffi::{c_char, c_void};
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -2762,13 +3284,16 @@ mod window {
     };
     use windows_sys::Win32::Storage::Xps::{PW_CLIENTONLY, PrintWindow};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-        GWL_STYLE, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MSG,
-        PM_REMOVE, PW_RENDERFULLCONTENT, PeekMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-        SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED,
-        WS_SYSMENU,
+        AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        EnumChildWindows, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HC_ACTION,
+        IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MOUSEHOOKSTRUCT, MSG, PM_REMOVE, PW_RENDERFULLCONTENT, PeekMessageW,
+        RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+        SetWindowsHookExW, ShowWindow, TranslateMessage, WH_MOUSE, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCDESTROY,
+        WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
     };
 
     /// Editors are serviced at most this often (60 Hz), whatever the UI's frame rate.
@@ -2993,7 +3518,7 @@ mod window {
             (on_main_thread() && unsafe { IsWindow(self.hwnd) } != 0).then_some(self.hwnd)
         }
 
-        pub fn new(title: &str, w: f64, h: f64) -> Result<HostWindow, String> {
+        pub fn new(title: &str, w: f64, h: f64, tag: Option<Arc<Tag>>) -> Result<HostWindow, String> {
             if !on_main_thread() {
                 return Err("not on the main thread".into());
             }
@@ -3024,6 +3549,9 @@ mod window {
                 return Err("cannot create the editor window".into());
             }
             keep_on_screen(hwnd, true);
+            if let Some(t) = tag {
+                watch_clicks(hwnd, t);
+            }
             Ok(HostWindow { hwnd })
         }
 
@@ -3035,6 +3563,14 @@ mod window {
         /// The `HWND` the plugin view creates its child window in.
         pub fn parent(&self) -> *mut c_void {
             self.live().unwrap_or(std::ptr::null_mut())
+        }
+
+        /// Guards the plug-in's windows inside this one against runaway message loops (see
+        /// `guard_proc`).
+        pub fn guard_children(&self) {
+            if let Some(h) = self.live() {
+                guard_children(h);
+            }
         }
 
         /// Shows the window on top, restored first when it is minimised (a minimised window has
@@ -3055,11 +3591,66 @@ mod window {
         }
 
         pub fn close(self) {
+            unwatch_clicks(self.hwnd);
             if let Some(h) = self.live() {
                 // SAFETY: our own live window; the view was detached before (see `teardown`).
                 unsafe { DestroyWindow(h) };
             }
         }
+    }
+
+    /// The editor host windows and their plug-ins, for [`mouse_hook`] (main thread only, which
+    /// owns the windows and runs the hook).
+    fn editors() -> &'static Mutex<Vec<(usize, Arc<Tag>)>> {
+        static E: Mutex<Vec<(usize, Arc<Tag>)>> = Mutex::new(Vec::new());
+        &E
+    }
+
+    /// The main thread's mouse hook (0 until the first editor opens; then kept for the process).
+    static HOOK: AtomicUsize = AtomicUsize::new(0);
+
+    /// Notes a click in `hwnd` (or any window inside it) as `tag`'s activity, before the plug-in
+    /// handles it: a crash while it does is then attributed to it (see `soundcraft_sysmem::crash`).
+    fn watch_clicks(hwnd: HWND, tag: Arc<Tag>) {
+        editors().lock().unwrap_or_else(PoisonError::into_inner).push((hwnd as usize, tag));
+        if HOOK.load(Ordering::Relaxed) == 0 {
+            // SAFETY: a thread-local hook (no module handle needed) for this, the main thread,
+            // whose procedure is a function of this binary that lives as long as the process.
+            let h = unsafe { SetWindowsHookExW(WH_MOUSE, Some(mouse_hook), std::ptr::null_mut(), GetCurrentThreadId()) };
+            if h.is_null() {
+                log::warn!("vst3: no mouse hook; a crash in an editor will not name the click");
+            } else {
+                HOOK.store(h as usize, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn unwatch_clicks(hwnd: HWND) {
+        editors().lock().unwrap_or_else(PoisonError::into_inner).retain(|(h, _)| *h != hwnd as usize);
+    }
+
+    /// The mouse hook: a button pressed in an editor window becomes its plug-in's activity. Never
+    /// blocks (`try_lock`), never unwinds, always hands the message on.
+    unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let down = matches!(wparam as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK);
+        if code == HC_ACTION as i32 && down {
+            let _ = std::panic::catch_unwind(|| {
+                // SAFETY: for HC_ACTION, `lparam` points to the message's MOUSEHOOKSTRUCT.
+                let Some(m) = (unsafe { (lparam as *const MOUSEHOOKSTRUCT).as_ref() }) else { return };
+                // SAFETY: `GetAncestor` accepts any window handle.
+                let root = unsafe { GetAncestor(m.hwnd, GA_ROOT) } as usize;
+                if let Ok(list) = editors().try_lock()
+                    && let Some((_, t)) = list.iter().find(|(h, _)| *h == root)
+                {
+                    t.first(super::kind::EDITOR_CLICK);
+                    // Windows the plug-in made since its editor opened are guarded before they
+                    // see the click.
+                    guard_children(root as HWND);
+                }
+            });
+        }
+        // SAFETY: hands the message to the next hook, as every hook procedure must.
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
     }
 
     /// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
@@ -3150,6 +3741,93 @@ mod window {
         }
     }
 
+    // ---- re-entrancy guard on the plug-in's own windows ---------------------------------------
+
+    /// The subclass id of [`guard_proc`] (any constant unique to it).
+    const GUARD_ID: usize = 0x5343_4733;
+    /// A window handed the same message while already handling it this many times over is in a
+    /// loop: no plug-in nests one message that deep on purpose.
+    const NEST_LIMIT: usize = 24;
+    /// Below this much free stack, nothing more is handed to a plug-in window: the thread is about
+    /// to overflow, which ends the whole app.
+    const STACK_RESERVE: usize = 512 * 1024;
+
+    thread_local! {
+        /// The (window, message) pairs the guard is inside of on this thread, outermost first.
+        static IN_FLIGHT: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Bytes of stack left below the current frame on this thread (`usize::MAX` if unknown).
+    fn stack_left() -> usize {
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: both are writable; the call only fills them in for the current thread.
+        unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+        let here = std::ptr::addr_of!(low) as usize;
+        if here > low && here <= high { here - low } else { usize::MAX }
+    }
+
+    /// Logs, once per message kind, that the guard stopped a loop.
+    fn note_stopped(msg: u32, nested: usize) {
+        static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if !seen.contains(&msg) {
+            seen.push(msg);
+            log::warn!(
+                "vst3 editor: window message {msg:#06X} re-entered a plug-in window {nested} deep (stack left {} KB); not handed on again, \
+                 so the loop ends instead of the app",
+                stack_left() / 1024
+            );
+        }
+    }
+
+    /// Sits in front of every window inside an editor host window (the plug-in's own windows):
+    /// passes each message on, except one that would continue a runaway loop of the same message
+    /// into the same window, or that arrives with the stack nearly spent. Seen with Scaler 3: a
+    /// click made its window procedure call the input-method layer, which sent its window a
+    /// message, whose handling called the input-method layer again, until the stack overflowed.
+    unsafe extern "system" fn guard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        if msg == WM_NCDESTROY {
+            // SAFETY: our own subclass on this window, removed before the window goes (as
+            // SetWindowSubclass requires).
+            unsafe { RemoveWindowSubclass(hwnd, Some(guard_proc), GUARD_ID) };
+            // SAFETY: the message handed on to the window's own procedure.
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+        let key = (hwnd as usize, msg);
+        let nested = IN_FLIGHT.try_with(|v| v.try_borrow().map(|v| v.iter().filter(|k| **k == key).count()).unwrap_or(0)).unwrap_or(0);
+        if nested >= NEST_LIMIT || stack_left() < STACK_RESERVE {
+            note_stopped(msg, nested);
+            return 0;
+        }
+        let pushed = IN_FLIGHT.try_with(|v| v.try_borrow_mut().map(|mut v| v.push(key)).is_ok()).unwrap_or(false);
+        // SAFETY: the message handed on unchanged to the window's own procedure.
+        let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        if pushed {
+            let _ = IN_FLIGHT.try_with(|v| {
+                if let Ok(mut v) = v.try_borrow_mut()
+                    && let Some(i) = v.iter().rposition(|k| *k == key)
+                {
+                    v.remove(i);
+                }
+            });
+        }
+        r
+    }
+
+    unsafe extern "system" fn guard_each(hwnd: HWND, _l: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: a window handle from EnumChildWindows; a window of another thread is refused by
+        // SetWindowSubclass (FALSE), not harmed; installing it again only updates it.
+        unsafe { SetWindowSubclass(hwnd, Some(guard_proc), GUARD_ID, 0) };
+        1
+    }
+
+    /// Puts [`guard_proc`] in front of every window inside `root` (main thread; again whenever the
+    /// plug-in may have made new ones).
+    fn guard_children(root: HWND) {
+        // SAFETY: `root` is one of our host windows; the callback only installs the guard.
+        unsafe { EnumChildWindows(root, Some(guard_each), 0) };
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -3159,6 +3837,90 @@ mod window {
             KillTimer, LWA_ALPHA, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetTimer, WM_PAINT, WS_EX_LAYERED, WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
         };
+
+        /// A stand-in for a plug-in window that answers a message by sending itself the same
+        /// message again (Scaler 3's input-method loop, reduced): unguarded it would overflow.
+        static LOOPS: AtomicUsize = AtomicUsize::new(0);
+        const LOOP_MSG: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 7;
+
+        unsafe extern "system" fn looping_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if msg == LOOP_MSG {
+                LOOPS.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the window this procedure runs for.
+                return unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(hwnd, LOOP_MSG, wparam, lparam) };
+            }
+            // SAFETY: default handling for the window it was sent to.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        #[test]
+        fn a_plugin_window_that_sends_itself_its_message_forever_is_stopped() {
+            let host_class = class_name().expect("host window class");
+            let title = wide("guard test");
+            // SAFETY: a registered class and NUL-terminated strings that outlive the call (a
+            // hidden top-level window standing in for the editor host window).
+            let host = unsafe {
+                CreateWindowExW(
+                    0,
+                    host_class.as_ptr(),
+                    title.as_ptr(),
+                    STYLE,
+                    0,
+                    0,
+                    200,
+                    100,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!host.is_null());
+            let class = wide("SoundCraftLoopingChild");
+            // SAFETY: a class description whose strings outlive the call.
+            unsafe {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(looping_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: GetModuleHandleW(std::ptr::null()),
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class.as_ptr(),
+                    hIconSm: std::ptr::null_mut(),
+                };
+                RegisterClassExW(&wc);
+            }
+            // SAFETY: registered class; the parent is our live host window.
+            let child = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    class.as_ptr(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::WS_CHILD,
+                    0,
+                    0,
+                    50,
+                    50,
+                    host,
+                    std::ptr::null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!child.is_null());
+            guard_children(host);
+            // SAFETY: our own child window.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(child, LOOP_MSG, 0, 0) };
+            let n = LOOPS.load(Ordering::Relaxed);
+            assert_eq!(n, NEST_LIMIT, "the loop ran to the limit and stopped");
+            // SAFETY: our own window (its child goes with it, the guard removing itself).
+            unsafe { DestroyWindow(host) };
+        }
 
         /// A stand-in for a plugin editor: its timer invalidates it, its paint counts.
         static TIMERS: AtomicUsize = AtomicUsize::new(0);
@@ -3277,7 +4039,7 @@ mod window {
     pub struct HostWindow;
 
     impl HostWindow {
-        pub fn new(_title: &str, _w: f64, _h: f64) -> Result<HostWindow, String> {
+        pub fn new(_title: &str, _w: f64, _h: f64, _tag: Option<std::sync::Arc<soundcraft_plugin_scan::crumbs::Tag>>) -> Result<HostWindow, String> {
             Err("VST3 editors are not hosted on this platform yet".into())
         }
         pub fn raw(&self) -> *mut c_void {
@@ -3287,6 +4049,7 @@ mod window {
             std::ptr::null_mut()
         }
         pub fn raise(&self) {}
+        pub fn guard_children(&self) {}
         pub fn is_visible(&self) -> bool {
             false
         }
@@ -3621,7 +4384,7 @@ mod tests {
     fn a_processor_message_from_another_thread_waits_for_the_ui_thread() {
         let sink = ComWrapper::new(Sink { got: AtomicUsize::new(0), off_main: AtomicUsize::new(0), last: AtomicU64::new(0) });
         let target = sink.to_com_ptr::<sv::IConnectionPoint>().expect("sink");
-        let proxy = ComWrapper::new(ConnectionProxy::new("processor", target));
+        let proxy = ComWrapper::new(ConnectionProxy::new("processor", target, None));
         let point = proxy.to_com_ptr::<sv::IConnectionPoint>().expect("proxy");
         // The test thread is not the main thread: like the audio thread, its notify is queued.
         let m = message_with(0.5);
@@ -3659,5 +4422,238 @@ mod tests {
         assert_eq!(sink.got.load(Ordering::Relaxed), 2 + MESSAGE_QUEUE_CAP);
         // SAFETY: as above; a null message is refused.
         assert_eq!(unsafe { point.notify(std::ptr::null_mut()) }, sb::kInvalidArgument);
+    }
+
+    /// Asks `unknown` for `iid` the way a careless plug-in does: its out variable holds garbage
+    /// before the call, and it looks at the pointer, not the result.
+    fn query(unknown: *mut FUnknown, iid: [u8; 16]) -> (sb::tresult, *mut c_void) {
+        let mut out = 0xDEAD_BEEF_usize as *mut c_void;
+        let iid: sb::TUID = iid.map(|b| b as c_char);
+        // SAFETY: a live object's FUnknown slot; `iid` and `out` are valid for the call.
+        let r = unsafe { ((*(*unknown).vtbl).queryInterface)(unknown, &iid, &mut out) };
+        (r, out)
+    }
+
+    /// The host context (initialize's context, the controller's component handler) answers the
+    /// interfaces it offers from any of its slots, and for anything else returns `kNoInterface`
+    /// with a null out-pointer, as FUnknown requires (vst3's generated objects leave it as it
+    /// was). Its reference count comes back to one.
+    #[test]
+    fn the_host_context_answers_its_interfaces_and_writes_null_for_the_rest() {
+        let h = HostRef::new(HostContext::default());
+        let offered = [
+            FUnknown::IID,
+            sv::IHostApplication::IID,
+            sv::IComponentHandler::IID,
+            sv::IComponentHandler2::IID,
+            sv::IUnitHandler::IID,
+            sv::IPlugInterfaceSupport::IID,
+        ];
+        for from in [h.unknown(), h.handler().cast::<FUnknown>()] {
+            for iid in offered {
+                let (r, out) = query(from, iid);
+                assert_eq!(r, sb::kResultOk);
+                assert!(!out.is_null() && out as usize != 0xDEAD_BEEF);
+                // SAFETY: the counted reference the query gave.
+                drop(unsafe { ComPtr::from_raw(out.cast::<FUnknown>()) });
+            }
+            for iid in [sv::IComponentHandler3::IID, sv::IComponentHandlerBusActivation::IID, sv::IMessage::IID, [7; 16]] {
+                assert_eq!(query(from, iid), (sb::kNoInterface, std::ptr::null_mut()), "an interface the host does not offer");
+            }
+        }
+        assert_eq!(h.refs(), 1, "every reference given was taken back");
+        // Calls through the vtables reach the context.
+        // SAFETY: counted references from the queries, called through their vtables.
+        unsafe {
+            let handler = ComPtr::from_raw(query(h.unknown(), sv::IComponentHandler::IID).1.cast::<sv::IComponentHandler>()).unwrap();
+            assert_eq!(handler.beginEdit(7), sb::kResultOk);
+            assert_eq!(handler.performEdit(7, 0.25), sb::kResultOk);
+            assert_eq!(handler.endEdit(7), sb::kResultOk);
+            assert_eq!(handler.restartComponent((sv::RestartFlags_::kIoChanged | sv::RestartFlags_::kLatencyChanged) as i32), sb::kResultOk);
+            let h2 = ComPtr::from_raw(query(h.handler().cast(), sv::IComponentHandler2::IID).1.cast::<sv::IComponentHandler2>()).unwrap();
+            assert_eq!(h2.setDirty(1), sb::kResultOk);
+            assert_eq!(h2.startGroupEdit(), sb::kResultOk);
+            assert_eq!(h2.finishGroupEdit(), sb::kResultOk);
+            assert_eq!(h2.requestOpenEditor(c"editor".as_ptr()), sb::kResultFalse);
+            let units = ComPtr::from_raw(query(h.unknown(), sv::IUnitHandler::IID).1.cast::<sv::IUnitHandler>()).unwrap();
+            assert_eq!(units.notifyUnitSelection(1), sb::kResultOk);
+            assert_eq!(units.notifyProgramListChange(1, 2), sb::kResultOk);
+            let support = ComPtr::from_raw(query(h.unknown(), sv::IPlugInterfaceSupport::IID).1.cast::<sv::IPlugInterfaceSupport>()).unwrap();
+            let tuid = |i: [u8; 16]| i.map(|b| b as c_char);
+            assert_eq!(support.isPlugInterfaceSupported(&tuid(sv::IMidiMapping::IID)), sb::kResultTrue);
+            assert_eq!(support.isPlugInterfaceSupported(&tuid(sv::IXmlRepresentationController::IID)), sb::kResultFalse);
+            assert_eq!(support.isPlugInterfaceSupported(std::ptr::null()), sb::kInvalidArgument);
+            let app = ComPtr::from_raw(query(h.unknown(), sv::IHostApplication::IID).1.cast::<sv::IHostApplication>()).unwrap();
+            let mut name: sv::String128 = [0; 128];
+            assert_eq!(app.getName(&mut name), sb::kResultOk);
+            assert_eq!(read_c16(&name), "FreeDAWm");
+            assert_eq!(h.refs(), 6, "ours and the five taken");
+        }
+        assert_eq!(h.refs(), 1);
+        assert_eq!(h.take_edits(), vec![(7, 0.25)]);
+        assert!(h.dirty.load(Ordering::Relaxed) && h.latency_changed.load(Ordering::Relaxed));
+        let want = (sv::RestartFlags_::kIoChanged | sv::RestartFlags_::kLatencyChanged) as u32;
+        assert_eq!(h.restart_flags.load(Ordering::Relaxed), want);
+        // A clone shares the object; the last handle frees it.
+        let h2 = h.clone();
+        assert_eq!(h2.refs(), 2);
+        drop(h);
+        assert_eq!(h2.refs(), 1);
+        // A null out-pointer or iid is refused without a write.
+        // SAFETY: a live object's FUnknown slot.
+        let r = unsafe { ((*(*h2.unknown()).vtbl).queryInterface)(h2.unknown(), std::ptr::null(), std::ptr::null_mut()) };
+        assert_eq!(r, sb::kInvalidArgument);
+    }
+
+    /// A view standing in for a resizable editor: records the sizes it is given.
+    struct SizedView {
+        sizes: Mutex<Vec<(i32, i32)>>,
+    }
+
+    impl Class for SizedView {
+        type Interfaces = (sb::IPlugView,);
+    }
+
+    impl IPlugViewTrait for SizedView {
+        unsafe fn isPlatformTypeSupported(&self, _t: sb::FIDString) -> sb::tresult {
+            sb::kResultTrue
+        }
+        unsafe fn attached(&self, _parent: *mut c_void, _t: sb::FIDString) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn removed(&self) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn onWheel(&self, _d: f32) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn onKeyDown(&self, _k: sb::char16, _c: i16, _m: i16) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn onKeyUp(&self, _k: sb::char16, _c: i16, _m: i16) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn getSize(&self, _size: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn onSize(&self, size: *mut sb::ViewRect) -> sb::tresult {
+            // SAFETY: the host's rect for the call.
+            if let Some(r) = unsafe { size.as_ref() } {
+                self.sizes.lock().unwrap().push((r.right - r.left, r.bottom - r.top));
+            }
+            sb::kResultOk
+        }
+        unsafe fn onFocus(&self, _s: sb::TBool) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn setFrame(&self, _f: *mut sb::IPlugFrame) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn canResize(&self) -> sb::tresult {
+            sb::kResultTrue
+        }
+        unsafe fn checkSizeConstraint(&self, _r: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+    }
+
+    /// `IPlugFrame::resizeView` (a resizable editor dragged bigger, or a plug-in changing its own
+    /// size after a click): the view is told its new size at once, re-entrantly, as hosts do; a
+    /// window that is gone or missing (null) and hostile rects do not crash.
+    #[test]
+    fn resize_view_tells_the_view_its_new_size() {
+        let tag = Tag::new("VST3", "vst3:00", "Sized", "Tests", "1", std::path::Path::new("sized.vst3"));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), Some(tag)));
+        let frame = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+        let view = ComWrapper::new(SizedView { sizes: Mutex::new(Vec::new()) });
+        let v = view.to_com_ptr::<sb::IPlugView>().unwrap();
+        let mut r = sb::ViewRect { left: 10, top: 20, right: 650, bottom: 500 };
+        // SAFETY: our own frame and view, valid rects.
+        unsafe {
+            assert_eq!(frame.resizeView(v.as_ptr(), &mut r), sb::kResultOk);
+            assert_eq!(frame.resizeView(v.as_ptr(), std::ptr::null_mut()), sb::kInvalidArgument);
+            let mut huge = sb::ViewRect { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX };
+            assert_eq!(frame.resizeView(std::ptr::null_mut(), &mut huge), sb::kResultOk, "no view: the window alone");
+        }
+        assert_eq!(*view.sizes.lock().unwrap(), vec![(640, 480)]);
+    }
+
+    /// A view that answers every `onSize` by asking the frame for a size one pixel bigger (what
+    /// a scaled editor rounding its size back and forth does).
+    struct RestlessView {
+        frame: Mutex<Option<ComPtr<sb::IPlugFrame>>>,
+        told: AtomicU32,
+    }
+
+    impl Class for RestlessView {
+        type Interfaces = (sb::IPlugView,);
+    }
+
+    impl IPlugViewTrait for RestlessView {
+        unsafe fn isPlatformTypeSupported(&self, _t: sb::FIDString) -> sb::tresult {
+            sb::kResultTrue
+        }
+        unsafe fn attached(&self, _parent: *mut c_void, _t: sb::FIDString) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn removed(&self) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn onWheel(&self, _d: f32) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn onKeyDown(&self, _k: sb::char16, _c: i16, _m: i16) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn onKeyUp(&self, _k: sb::char16, _c: i16, _m: i16) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn getSize(&self, _size: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn onSize(&self, size: *mut sb::ViewRect) -> sb::tresult {
+            self.told.fetch_add(1, Ordering::Relaxed);
+            let frame = self.frame.lock().unwrap().clone();
+            // SAFETY: the host's rect for the call.
+            if let (Some(frame), Some(r)) = (frame, unsafe { size.as_ref() }) {
+                let mut bigger = sb::ViewRect { left: r.left, top: r.top, right: r.right + 1, bottom: r.bottom + 1 };
+                // SAFETY: our own frame; no view pointer is needed for the nested request.
+                unsafe { frame.resizeView(std::ptr::null_mut(), &mut bigger) };
+            }
+            sb::kResultOk
+        }
+        unsafe fn onFocus(&self, _s: sb::TBool) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn setFrame(&self, _f: *mut sb::IPlugFrame) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn canResize(&self) -> sb::tresult {
+            sb::kResultTrue
+        }
+        unsafe fn checkSizeConstraint(&self, _r: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+    }
+
+    /// A view that asks for a new size from inside `onSize`, every time, is told its size once
+    /// per outer request: the nested request stops at the window (it used to recurse until the
+    /// main thread's stack overflowed, taking the app down on a click).
+    #[test]
+    fn a_view_that_resizes_from_inside_on_size_does_not_recurse() {
+        let tag = Tag::new("VST3", "vst3:00", "Restless", "Tests", "1", std::path::Path::new("restless.vst3"));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), Some(tag)));
+        let frame = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+        let view = ComWrapper::new(RestlessView { frame: Mutex::new(Some(frame.clone())), told: AtomicU32::new(0) });
+        let v = view.to_com_ptr::<sb::IPlugView>().unwrap();
+        let mut r = sb::ViewRect { left: 0, top: 0, right: 640, bottom: 480 };
+        // SAFETY: our own frame and view, valid rects.
+        unsafe {
+            assert_eq!(frame.resizeView(v.as_ptr(), &mut r), sb::kResultOk);
+            assert_eq!(view.told.load(Ordering::Relaxed), 1);
+            assert_eq!(frame.resizeView(v.as_ptr(), &mut r), sb::kResultOk, "and the guard is released afterwards");
+        }
+        assert_eq!(view.told.load(Ordering::Relaxed), 2);
+        *view.frame.lock().unwrap() = None;
     }
 }

@@ -37,6 +37,16 @@ fn splash_frames() {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Windows gives the main thread 1 MB of stack unless the executable asks for more. Hosted
+    // plug-in editors run on that thread, below the app's own frames; 8 MB (address space
+    // reserved, memory committed only as used) is what Linux and macOS give it anyway.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+        } else {
+            println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608");
+        }
+    }
     println!("cargo:rerun-if-changed=../../assets/app-icon/freedawm.ico");
     splash_frames();
     println!("cargo:rerun-if-env-changed=FREEDAWM_REQUIRE_WINRES");

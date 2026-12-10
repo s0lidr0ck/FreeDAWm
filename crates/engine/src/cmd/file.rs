@@ -56,6 +56,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let at = position_param(e, "file.import_midi", p, "at")?.unwrap_or(0);
             let bytes = crate::io::read_file(&path)?;
             let tracks = crate::io::import_midi_bytes(e, &bytes, at, bool_or(p, "tempo_map", true))?;
+            name_after_file(e, &tracks, &bytes, &path);
+            // A FreeDAWm Recorder idea's layer played on keys: the instrument it was heard through.
+            crate::idea::apply_to_midi(e, &tracks, std::path::Path::new(&path));
             Ok(json!({"tracks": tracks}))
         }),
         cmd!(
@@ -96,6 +99,29 @@ pub fn specs() -> Vec<CommandSpec> {
                 let path = str_param(p, "path").ok_or_else(|| bad(C, "`path` required"))?.to_string();
                 let at = position_param(e, C, p, "at")?;
                 crate::aaf_import::import_path(e, &path, at, bool_or(p, "rendered_fades", false))
+            }
+        ),
+        cmd!(
+            noundo "file.import_ptx",
+            "Pro Tools Session...",
+            ["File", "Import"],
+            None,
+            "{path} — opens a Pro Tools session (.ptx, Pro Tools 10 and later) as a new unsaved session, loading in the background like Open, at its sample rate and bit depth with its timecode start, frame rate, tempo map, meters and keys: tracks with names, comments, colours, folders, mute, solo, volume, pan, sends, buses, groups, the master; audio clips with fades, crossfades, clip gain, loops and alternate playlists; MIDI notes and controllers; markers; volume/pan/mute automation; EQ3, Dyn3 and Trim as FreeDAWm's own; audio found in its Audio Files folder, else offline under its name; returns {name, sample_rate, tracks, clips, markers, offline: [name: why], exact, approximated, skipped: [what was left out], summary, report_text} (the report is also saved in the Notes tab)",
+            always,
+            |e, p| open_through_job(e, "file.import_ptx", p)
+        ),
+        cmd!(
+            "file.import_ptx_into",
+            "Pro Tools Session into Current Session...",
+            ["File", "Import"],
+            None,
+            "{path, at?: where it starts (default: by timecode)} — adds a .ptx's tracks (below the session's; a used name gets a number), clips, markers and groups as file.import_ptx reads them, one undo step; the session keeps its tempo map, meters, keys, timecode, rate (converted to, as Import Audio does) and master; needs a track; returns as file.import_ptx",
+            has_tracks_to_merge_into,
+            |e, p| {
+                const C: &str = "file.import_ptx_into";
+                let path = str_param(p, "path").ok_or_else(|| bad(C, "`path` required"))?.to_string();
+                let at = position_param(e, C, p, "at")?;
+                crate::ptx_import::merge_path(e, &path, at)
             }
         ),
         cmd!(
@@ -250,6 +276,20 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// Writing a session over an existing file needs `replace: true` (see `io::replaces`).
+/// A MIDI file whose one track has no name (the Recorder writes them so): the track is named
+/// after the file (`Chorus idea (layer 2)`) rather than `MIDI 1`, as an audio file's track is.
+fn name_after_file(e: &mut Engine, tracks: &[TrackId], bytes: &[u8], path: &str) {
+    let unnamed = soundcraft_midi::read_smf(bytes)
+        .is_ok_and(|s| s.tracks.iter().filter(|t| !t.sequence.notes.is_empty() || !t.sequence.ctrls.is_empty()).all(|t| t.name.trim().is_empty()));
+    let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("").trim().to_string();
+    let ([id], true, false) = (tracks, unnamed, stem.is_empty()) else { return };
+    let mut name = stem;
+    soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
+    if let Some(t) = e.session_mut().track_mut(*id) {
+        t.name = name;
+    }
+}
+
 fn refuse_replacing(e: &Engine, id: &str, file: &std::path::Path, p: &Value) -> Result<()> {
     // First, so a path outside the write root is refused as such and never reported as existing.
     crate::file_access::check_write(file).map_err(EngineError::Io)?;
@@ -294,6 +334,16 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// The session-replacing commands run both halves of [`crate::open_job`] in one go (a UI host
 /// runs them a phase at a time behind its progress window instead).
+/// File › Import › Pro Tools Session into Current Session... needs a session with a track to add
+/// to: an empty one (a new or closed session) is better opened from the Pro Tools session itself.
+fn has_tracks_to_merge_into(e: &Engine) -> std::result::Result<(), String> {
+    if e.session().tracks.iter().all(|t| t.kind == TrackKind::Master) {
+        Err("the session has no tracks yet: Pro Tools Session... opens it as a session of its own".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn open_through_job(e: &mut Engine, id: &str, p: &Value) -> Result<Value> {
     let req = crate::open_job::OpenRequest::from_command(e, id, p).ok_or_else(|| bad(id, "not a session-replacing command"))??;
     crate::open_job::open_now(e, req)
@@ -312,6 +362,8 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     let target = import_audio_target(e, p)?;
     let mut out = Vec::new();
     for path in &paths {
+        // A FreeDAWm Recorder idea recorded to its click, into an empty session: its tempo.
+        crate::idea::apply_tempo(e, std::path::Path::new(path));
         out.push(crate::io::import_audio_file(e, path, target, at)?);
     }
     Ok(json!({"imported": out}))
@@ -1252,6 +1304,36 @@ mod tests {
         let cid = v["clip"].as_u64().unwrap();
         assert_eq!(e.session().edit.value(&format!("clip.bpm.{cid}"), 0.0), bpm);
         assert_eq!(e.session().find_clip(soundcraft_model::ClipId(cid)).unwrap().1.length, len);
+    }
+
+    /// With Imported Loops Follow Tempo and Key off a short file's tempo is still detected and
+    /// recorded (only the stretch follows the preference); a file over 30 s is not looked at.
+    #[test]
+    fn a_short_import_is_detected_with_loops_follow_off() {
+        let sr = 48_000usize;
+        let beat = sr * 60 / 100;
+        let clip_of = |beats: usize| {
+            let positions: Vec<usize> = (0..beats).map(|k| k * beat + 2_000).collect();
+            let clicks = soundcraft_dsp::beat::click_track((beats + 1) * beat, &positions, sr as f32, 4);
+            let len = clicks.len() as i64;
+            let buf = AudioBuffer { sample_rate: 48_000, channels: vec![clicks] };
+            (soundcraft_audio_io::encode(&buf, &EncodeOptions::default()).unwrap(), len)
+        };
+        let mut e = Engine::default();
+        e.execute("options.loops_follow", &json!({"value": false})).unwrap();
+        let (bytes, len) = clip_of(16);
+        let v = crate::io::import_audio_bytes(&mut e, "Take 3.wav", &bytes, None, None, 0).unwrap();
+        let bpm = v["loop"]["detected_bpm"].as_f64().unwrap_or(0.0);
+        assert!((bpm - 100.0).abs() < 1.5, "{v}");
+        let cid = v["clip"].as_u64().unwrap();
+        assert_eq!(e.session().edit.value(&format!("clip.bpm.{cid}"), 0.0), bpm);
+        assert_eq!(e.session().find_clip(soundcraft_model::ClipId(cid)).unwrap().1.length, len, "not stretched");
+        // 52 beats at 100 bpm: over 30 s, a song rather than a loop.
+        let (bytes, _) = clip_of(52);
+        let v = crate::io::import_audio_bytes(&mut e, "Take 4.wav", &bytes, None, None, 0).unwrap();
+        assert!(v["loop"].is_null(), "{v}");
+        let cid = v["clip"].as_u64().unwrap();
+        assert!(!e.session().edit.values.contains_key(&format!("clip.bpm.{cid}")));
     }
 
     #[test]

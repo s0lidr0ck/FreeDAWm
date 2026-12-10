@@ -19,6 +19,7 @@ soundcraft-ara-host.workspace = true
 soundcraft-au-host.workspace = true
 soundcraft-model.workspace = true
 soundcraft-band.workspace = true
+soundcraft-sysmem.workspace = true
 log.workspace = true
 serde.workspace = true
 rayon.workspace = true

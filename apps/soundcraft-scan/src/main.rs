@@ -26,13 +26,28 @@ fn main() -> ExitCode {
 fn scan(args: &soundcraft_plugin_scan::HelperArgs) -> std::io::Result<()> {
     // No crash dialog may wait for a click: the app stops a helper that goes quiet.
     soundcraft_vst3_host::quiet_crash_dialogs();
-    let mut out = ResultWriter::create(&args.out)?;
+    // As on the app's main thread, where plug-ins are loaded and used.
+    soundcraft_vst3_host::init_com_like_the_app();
+    let out = std::sync::Arc::new(std::sync::Mutex::new(ResultWriter::create(&args.out)?));
+    // Each step the hosts take with a plug-in is reported as it starts: a plug-in that crashes
+    // this process is reported with the step it crashed in.
+    let stages = std::sync::Arc::clone(&out);
+    soundcraft_plugin_scan::crumbs::set_stage_sink(Some(Box::new(move |what| {
+        if let Ok(mut w) = stages.try_lock() {
+            let _ = w.stage(what);
+        }
+    })));
+    // The writer is only locked to write: the steps come in while a bundle loads.
+    let writer = || out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for b in &args.bundles {
         if args.format == "clap" {
-            out.bundle(b, soundcraft_clap_host::load_bundle(b).map_err(|e| e.to_string()))?;
+            let r = soundcraft_clap_host::load_bundle(b).map_err(|e| e.to_string());
+            writer().bundle(b, r)?;
         } else {
-            out.bundle(b, soundcraft_vst3_host::load_bundle(b).map_err(|e| e.to_string()))?;
+            let r = soundcraft_vst3_host::load_bundle(b).map_err(|e| e.to_string());
+            writer().bundle(b, r)?;
         }
     }
-    out.done()
+    soundcraft_plugin_scan::crumbs::set_stage_sink(None);
+    writer().done()
 }

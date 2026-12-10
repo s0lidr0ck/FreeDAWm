@@ -710,6 +710,11 @@ pub struct CleanQDsp {
     ctl_counter: i32,
     dyn_counter: i32,
     sr_counter: i32,
+
+    /// FreeDAWm addition (not in the C++): each band's detector listens to the sidechain key
+    /// instead of the track ([`Self::set_listen_key`], [`Self::process_keyed`]). Kept across
+    /// `prepare`, as a setting.
+    listen_key: [bool; NUM_BANDS],
 }
 
 impl CleanQDsp {
@@ -743,6 +748,7 @@ impl CleanQDsp {
             ctl_counter: 0,
             dyn_counter: 0,
             sr_counter: 0,
+            listen_key: [false; NUM_BANDS],
         };
         d.prepare(48000.0);
         d
@@ -943,10 +949,34 @@ impl CleanQDsp {
         self.auto_gain_db = self.auto_db as f32;
     }
 
+    /// FreeDAWm addition: whether band `slot`'s detector listens to the sidechain key (true) or
+    /// to the track (false, the C++ behaviour and the default).
+    pub fn set_listen_key(&mut self, slot: usize, key: bool) {
+        if let Some(k) = self.listen_key.get_mut(slot) {
+            *k = key;
+        }
+    }
+
+    /// Whether band `slot`'s detector listens to the sidechain key.
+    pub fn listens_to_key(&self, slot: usize) -> bool {
+        self.listen_key.get(slot).copied().unwrap_or(false)
+    }
+
     // ------------------------------------------------------------------ main
     /// In place on the first `num_channels` (1 or 2) buffers; `numSamples` is clipped to the
-    /// buffers' length.
+    /// buffers' length. No key: [`Self::process_keyed`] with none.
     pub fn process(&mut self, io: &mut [Vec<f32>], num_channels: usize, num_samples: usize) {
+        self.process_keyed(io, num_channels, num_samples, None);
+    }
+
+    /// [`Self::process`] with a sidechain key (FreeDAWm addition): one or two buffers, aligned
+    /// with `io` (one is used for both sides; a key shorter than the block is no key). A dynamic
+    /// band set to listen to the key runs its own detector band-pass over the key instead of the
+    /// track, in its own place (Left / Right / Mid / Side of the key, or the louder side for
+    /// Stereo), exactly as it would over the track. With no key such a band holds its envelope
+    /// at rest: no dynamic offset, the band stays at its static gain. Bands listening to the
+    /// track are untouched, sample for sample.
+    pub fn process_keyed(&mut self, io: &mut [Vec<f32>], num_channels: usize, num_samples: usize, key: Option<&[Vec<f32>]>) {
         if num_channels < 1 {
             return;
         }
@@ -954,6 +984,7 @@ impl CleanQDsp {
         let ch_l: &mut [f32] = first.as_mut_slice();
         let mut ch_r: Option<&mut [f32]> = if num_channels > 1 { rest.first_mut().map(Vec::as_mut_slice) } else { None };
         let n = num_samples.min(ch_l.len()).min(ch_r.as_ref().map_or(usize::MAX, |r| r.len()));
+        let key = key.filter(|k| k.first().is_some_and(|b| b.len() >= n) && k.get(1).is_none_or(|b| b.len() >= n));
 
         for i in 0..n {
             self.ctl_counter += 1;
@@ -970,7 +1001,15 @@ impl CleanQDsp {
             let mut l = xl;
             let mut r = xr;
 
-            for b in &mut self.bands {
+            // The key's two sides at this sample (a mono key is both); a non-finite sample is
+            // silence. `None`: no key routed.
+            let key_lr = key.map(|k| {
+                let k0 = k.first().and_then(|b| b.get(i)).copied().unwrap_or(0.0);
+                let k1 = k.get(1).map_or(k0, |b| b.get(i).copied().unwrap_or(0.0));
+                if k0.is_finite() && k1.is_finite() { (f64::from(k0), f64::from(k1)) } else { (0.0, 0.0) }
+            });
+
+            for (b, &listen_key) in self.bands.iter_mut().zip(self.listen_key.iter()) {
                 if !b.used {
                     continue;
                 }
@@ -978,18 +1017,26 @@ impl CleanQDsp {
                 let pl = b.place;
 
                 if b.dyn_ && b.type_ <= TYPE_HIGH_SHELF {
-                    if pl == PLACE_MID {
-                        let m = (xl + xr) * 0.5;
-                        detect(b, m, m);
-                    } else if pl == PLACE_SIDE {
-                        let s = (xl - xr) * 0.5;
-                        detect(b, s, s);
-                    } else if pl == PLACE_LEFT {
-                        detect(b, xl, xl);
-                    } else if pl == PLACE_RIGHT {
-                        detect(b, xr, xr);
-                    } else {
-                        detect(b, xl, xr);
+                    // What the detector hears: the track (the C++), or the key.
+                    let src = if listen_key { key_lr } else { Some((xl, xr)) };
+                    match src {
+                        Some((dl, dr)) => {
+                            if pl == PLACE_MID {
+                                let m = (dl + dr) * 0.5;
+                                detect(b, m, m);
+                            } else if pl == PLACE_SIDE {
+                                let s = (dl - dr) * 0.5;
+                                detect(b, s, s);
+                            } else if pl == PLACE_LEFT {
+                                detect(b, dl, dl);
+                            } else if pl == PLACE_RIGHT {
+                                detect(b, dr, dr);
+                            } else {
+                                detect(b, dl, dr);
+                            }
+                        }
+                        // Listening to a key that is not there: nothing moves the band.
+                        None => b.env = 0.0,
                     }
                 }
 

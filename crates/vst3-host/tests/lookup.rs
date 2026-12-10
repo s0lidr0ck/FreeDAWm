@@ -19,7 +19,7 @@ fn an_uncached_plugin_resolves_after_the_background_scan() {
     assert!(soundcraft_vst3_host::take_lookup_request());
     assert!(soundcraft_vst3_host::loaded_paths().is_empty(), "nothing loaded while missing");
     // The background scan finds it (here: the fixture's folder, listed in this process).
-    assert_eq!(soundcraft_vst3_host::add_search_dir(&dir), 2);
+    assert_eq!(soundcraft_vst3_host::add_search_dir(&dir), 3);
     // The app then creates the missing plugins again.
     let p = soundcraft_vst3_host::create(gain_id()).expect("resolved");
     assert_eq!(p.info().name, "Fixture Gain");

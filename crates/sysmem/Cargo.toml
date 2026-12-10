@@ -1,6 +1,6 @@
 [package]
 name = "soundcraft-sysmem"
-description = "SoundCraft: the computer's physical memory, a disk's free space and the time zone's offset (an isolated unsafe helper crate: a few OS calls per platform)"
+description = "SoundCraft: the computer's physical memory, a disk's free space, the time zone's offset, flush-to-zero for audio threads and the native crash handler (an isolated unsafe helper crate: a few OS calls and CPU control-register accesses per platform)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,14 +8,15 @@ rust-version.workspace = true
 repository.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_Power"] }
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_Power", "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # The isolated unsafe helper crate (craftrules never-crash): this crate opts out of the workspace
 # `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere and allows it solely on the
-# FFI module (`src/ffi.rs`). The rest mirrors `[workspace.lints]`.
+# FFI module (`src/ffi.rs`), the floating-point control register module (`src/fpu.rs`) and the
+# Windows crash handler (`src/crash_ffi.rs`). The rest mirrors `[workspace.lints]`.
 [lints.rust]
 unsafe_code = "deny"
 

@@ -113,6 +113,15 @@ pub fn specs() -> Vec<CommandSpec> {
             conform
         ),
         cmd!(
+            "clip.tempo_scale",
+            "Scale Clip Tempo",
+            ["Clip"],
+            None,
+            "{clips?, factor: 0.5|2 (0.25..4)} — halves or doubles the tempo recorded on audio clips (an imported loop's, or Conform to Tempo's) when it was read an octave off; nothing is stretched, Conform to Tempo uses the new tempo. Clips with no recorded tempo are left out; an error when none has one",
+            has_selection,
+            tempo_scale
+        ),
+        cmd!(
             "clip.remove_pitch_shift",
             "Remove Pitch Shift",
             ["Clip"],
@@ -434,6 +443,30 @@ pub(crate) fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": out}))
 }
 
+fn tempo_scale(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "clip.tempo_scale";
+    let factor = p.get("factor").and_then(Value::as_f64).filter(|f| f.is_finite()).ok_or_else(|| bad(id, "`factor` required (0.5 or 2)"))?;
+    if !(0.25..=4.0).contains(&factor) {
+        return Err(bad(id, "factor must be 0.25..4"));
+    }
+    let ids = clip_ids_param(e, p);
+    let s = e.session_mut();
+    let mut out = Vec::new();
+    for cid in ids {
+        if !s.find_clip(cid).is_some_and(|(_, c)| c.is_audio()) {
+            continue;
+        }
+        let Some(was) = crate::io::recorded_tempo(s, cid) else { continue };
+        let bpm = ((was * factor * 10.0).round() / 10.0).clamp(5.0, 1000.0);
+        s.edit.values.insert(format!("clip.bpm.{}", cid.0), bpm);
+        out.push(json!({"clip": cid, "was": was, "bpm": bpm}));
+    }
+    if out.is_empty() {
+        return Err(bad(id, "no tempo is recorded on these clips: Detect Tempo or Conform to Tempo first"));
+    }
+    Ok(json!({"clips": out}))
+}
+
 fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.remove_pitch_shift";
     let ids = clip_ids_param(e, p);
@@ -542,6 +575,31 @@ mod tests {
         }
         s.edit.selected_tracks = vec![t];
         (Engine::new(s), t, ids)
+    }
+
+    /// Halve and Double Clip Tempo correct the recorded tempo, one undo step each, and stretch
+    /// nothing; a clip with no recorded tempo is refused.
+    #[test]
+    fn a_recorded_clip_tempo_halves_and_doubles() {
+        let (mut e, _, ids) = engine_with(&[(0, 1000, 0)]);
+        let c = ids[0].0;
+        assert!(e.execute("clip.tempo_scale", &json!({"clips": [c], "factor": 2.0})).is_err(), "no recorded tempo");
+        assert!(e.execute("clip.tempo_scale", &json!({"clips": [c]})).is_err(), "factor required");
+        e.session_mut().edit.values.insert(format!("clip.bpm.{c}"), 92.0);
+        assert_eq!(crate::io::recorded_tempo(e.session(), ids[0]), Some(92.0));
+        let steps = e.undo_history().len();
+        let r = e.execute("clip.tempo_scale", &json!({"clips": [c], "factor": 0.5})).unwrap();
+        assert_eq!(r["clips"][0]["bpm"], 46.0);
+        assert_eq!(crate::io::recorded_tempo(e.session(), ids[0]), Some(46.0));
+        assert_eq!(e.undo_history().len(), steps + 1, "one undo step");
+        e.execute("clip.tempo_scale", &json!({"clips": [c], "factor": 2.0})).unwrap();
+        e.execute("clip.tempo_scale", &json!({"clips": [c], "factor": 2.0})).unwrap();
+        assert_eq!(crate::io::recorded_tempo(e.session(), ids[0]), Some(184.0));
+        let clip = e.session().find_clip(ids[0]).unwrap().1.clone();
+        assert_eq!((clip.length, clip.stretch), (1000, 1.0), "nothing is stretched");
+        e.undo();
+        assert_eq!(crate::io::recorded_tempo(e.session(), ids[0]), Some(92.0));
+        assert!(e.execute("clip.tempo_scale", &json!({"clips": [c], "factor": 9.0})).is_err());
     }
 
     #[test]

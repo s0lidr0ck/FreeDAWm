@@ -226,6 +226,8 @@ pub(crate) fn unit_named(name: &str) -> Unit {
 }
 
 fn run(p: &mut dyn Plugin, ids: &[&'static str], events: &[Event], io: &mut [Vec<f32>], n: usize) {
+    // The plug-in runs as it would on the host's own audio thread: flush-to-zero.
+    let _fpu = soundcraft_sysmem::FlushDenormals::new();
     for e in events {
         match *e {
             Event::Param { index, value } => {

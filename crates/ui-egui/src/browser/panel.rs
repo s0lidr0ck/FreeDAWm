@@ -359,6 +359,7 @@ fn grid(
     }
     let spare = (width - cols as f32 * size.x - (cols as f32 - 1.0) * GAP).max(0.0) / cols as f32;
     card::set_on_selected_track(ui.ctx(), on_selected_track(app));
+    card::set_crashed_last_time(ui.ctx(), crate::crash_notice::crashed_last_time(app));
     let b = &app.ui.browser;
     let tab = b.tab.index();
     let restored = Id::new(("browser-scroll-restored", tab));

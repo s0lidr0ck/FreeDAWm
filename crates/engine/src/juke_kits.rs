@@ -674,6 +674,8 @@ pub fn takes(family: DrumFamily) -> usize {
 /// detuned by `cents`: the pad alone, centred, at unity, through no bus and no kit level, its
 /// silent tail trimmed. Mono, at `rate`. `None` when nothing sounds.
 pub fn render_pad(params: &std::collections::BTreeMap<String, f32>, pad: usize, velocity: u8, cents: f32, rate: u32) -> Option<AudioBuffer> {
+    // Flush-to-zero, as the mix renders the instrument.
+    let _fpu = soundcraft_sysmem::FlushDenormals::new();
     let mut j = soundcraft_dsp::create(JUKE_INFO.id)?;
     j.prepare(rate as f32, 512, 2);
     for (k, v) in params {

@@ -398,7 +398,8 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
     }
     // Only this plugin's own bundle is loaded, found through the scan cache.
     let desc = find(id).ok_or_else(|| ClapError::NotFound(id.to_string()))?;
-    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(plugin_id));
+    let tag = soundcraft_plugin_scan::crumbs::Tag::new("CLAP", id, &desc.name, &desc.vendor, &desc.version, &desc.path);
+    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(plugin_id, tag));
     let mut r = lock();
     match made {
         Ok(inst) => {

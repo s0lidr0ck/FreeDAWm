@@ -25,6 +25,7 @@ pub mod edit;
 pub mod file_access;
 pub mod gild;
 pub mod gild_presets;
+pub mod idea;
 pub mod inspect;
 pub mod io;
 pub mod juke_kits;
@@ -51,6 +52,7 @@ pub mod open_job;
 pub mod pattern;
 pub mod peak_cache;
 pub mod peak_pages;
+pub mod ptx_import;
 pub mod render_job;
 pub mod score;
 pub mod scout_profiles;
@@ -264,6 +266,9 @@ pub struct Engine {
     pub journal: Vec<(String, Value)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
+    /// The tool a new empty session (File › New without a template, Close) starts on. The app
+    /// sets it from its preferences; a session opened from a file keeps its own.
+    pub new_session_tool: soundcraft_model::Tool,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
     pub revision: u64,
     dirty: bool,
@@ -384,6 +389,7 @@ impl Engine {
             transport: TransportStatus::default(),
             journal: Vec::new(),
             path: None,
+            new_session_tool: soundcraft_model::Tool::default(),
             revision: 1,
             dirty: false,
             dirty_at: Cell::new((0, false)),
@@ -893,7 +899,7 @@ impl Engine {
     /// Whether command `id` must wait for the take being recorded: nothing may replace the
     /// session or quit under it.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
-        self.transport.recording && matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit")
+        self.transport.recording && matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_ptx" | "app.quit")
     }
 
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the

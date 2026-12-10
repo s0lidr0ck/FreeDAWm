@@ -27,6 +27,9 @@ fn fake_helper() {
     for b in &args.bundles {
         let name = b.file_stem().unwrap().to_string_lossy().into_owned();
         if name.starts_with("crash") {
+            // Like the hosts: each step is reported before it runs (see `crumbs`).
+            out.stage("module entry").unwrap();
+            out.stage("ARA: asking the audio module for its ARA entry points").unwrap();
             std::process::abort();
         }
         if name.starts_with("hang") {
@@ -66,6 +69,12 @@ fn main() {
     let r = BatchRunner::<Fake>::run(&mut runner, &paths(&["a", "crash", "b"]), per, &never);
     assert!(matches!(r.end, BatchEnd::Crashed(_)), "{:?}", r.end);
     assert_eq!(r.results.len(), 1, "what was reported before the crash is kept");
+    match &r.end {
+        BatchEnd::Crashed(why) => {
+            assert!(why.ends_with(" while: ARA: asking the audio module for its ARA entry points"), "the last step reported: {why}")
+        }
+        other => panic!("{other:?}"),
+    }
     println!("crashed batch: ok ({:?})", r.end);
 
     let started = Instant::now();
@@ -84,7 +93,10 @@ fn main() {
     assert_eq!(names, vec!["a", "b", "c", "d", "e"]);
     let failures = cache.failures();
     assert_eq!(failures.len(), 3, "{failures:?}");
-    assert!(failures.iter().any(|(p, r)| p.ends_with("crash1.vst3") && r.contains("crashed during scan")), "{failures:?}");
+    assert!(
+        failures.iter().any(|(p, r)| p.ends_with("crash1.vst3") && r.contains("crashed during scan") && r.contains("while: ARA")),
+        "{failures:?}"
+    );
     assert!(failures.iter().any(|(p, r)| p.ends_with("hang1.vst3") && r.contains("timed out during scan")), "{failures:?}");
     assert!(failures.iter().any(|(p, r)| p.ends_with("bad1.vst3") && r == "not a plugin"), "{failures:?}");
     println!("isolating scan: ok");

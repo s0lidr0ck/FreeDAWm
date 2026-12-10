@@ -40,6 +40,8 @@ File > Import > Video...
 File > Import > Clip Groups...
 File > Import > DAWproject...
 File > Import > AAF...
+File > Import > Pro Tools Session...
+File > Import > Pro Tools Session into Current Session...
 File > Import > Reference... = @ui.scout.import_reference
 File > Import > FireStation User Presets = File > Import > FireStation User Presets
 File > Export > MIDI...
@@ -311,6 +313,7 @@ Track > Rename... = @track.rename
 Track > Rename Selected Tracks... = @track.rename_selected
 Track > Pin = @track.pin
 Track > Color... = @window.color_palette
+Track > Spread Track Colors = @track.spread_colors
 Track > Group...
 Track > Move to New Folder = Track > Move to New Folder...
 Track > Convert Aux to Routing Folder
@@ -702,6 +705,7 @@ Window > ---
 Window > Editors > MIDI Editor = Window > MIDI Editor
 Window > Editors > Vocal Editor = Window > Vocal Editor
 Window > Editors > Vocal Studio = @window.vocal_studio
+Window > Editors > Tangle = @window.spectrum
 Window > Editors > Score Editor = Window > Score Editor
 Window > Editors > MIDI Event List = Window > MIDI Event List
 Window > Editors > Musical Typing = Window > Musical Typing
@@ -754,3 +758,6 @@ Window > Layout > Reset Panel Layout = Window > Reset Panel Layout
 Window > Layout > Close Floating Windows = Window > Close Window
 Window > Layout > Close Plug-in Windows = @window.close_plugin_windows
 Window > Layout > Close All Workspaces = Window > Workspaces > Close All Workspaces
+
+Help > ## Troubleshooting
+Help > Open Log Folder = @ui.open_log_folder

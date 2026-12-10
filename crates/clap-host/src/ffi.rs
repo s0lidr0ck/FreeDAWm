@@ -48,6 +48,7 @@ use clap_sys::timestamp::clap_timestamp;
 use clap_sys::universal_plugin_id::clap_universal_plugin_id;
 use clap_sys::version::{CLAP_VERSION, clap_version_is_compatible};
 use soundcraft_dsp::Transport;
+use soundcraft_plugin_scan::crumbs::{Kind, Tag};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -144,9 +145,11 @@ impl Bundle {
     fn open(path: &Path) -> Result<Bundle, ClapError> {
         let err = |m: String| ClapError::Load(path.display().to_string(), m);
         let exe = scan::bundle_executable(path).ok_or_else(|| err("no loadable binary".into()))?;
-        // SAFETY: loading a shared library runs its static initialisers. That is inherent to
-        // hosting plugins; we only load files found in CLAP plugin folders or named explicitly.
-        let lib = unsafe { libloading::Library::new(&exe) }.map_err(|e| err(e.to_string()))?;
+        let tag = Tag::module("CLAP", path);
+        tag.step("module load");
+        let lib = load_library(&exe).map_err(err)?;
+        // A plug-in may put its own crash handler in front of ours while it loads.
+        soundcraft_sysmem::crash::reassert();
         // SAFETY: `clap_entry` is the CLAP-mandated exported data symbol of type
         // `const clap_plugin_entry`; the symbol's address is therefore a `*const clap_plugin_entry`.
         let entry: *const clap_plugin_entry = match unsafe { lib.get::<*const clap_plugin_entry>(b"clap_entry\0") } {
@@ -163,6 +166,7 @@ impl Bundle {
         }
         let (Some(init), Some(get_factory)) = (e.init, e.get_factory) else { return Err(err("incomplete clap_entry".into())) };
         let cpath = CString::new(path.to_string_lossy().into_owned()).map_err(|_| err("path contains NUL".into()))?;
+        tag.step("module entry (clap_entry.init)");
         // SAFETY: `init` comes from a valid entry; the path is a valid NUL-terminated string that
         // outlives the call.
         if !unsafe { init(cpath.as_ptr()) } {
@@ -315,11 +319,13 @@ impl Bundle {
     }
 
     /// Creates and initialises one plugin instance.
-    pub fn instantiate(self: &Arc<Self>, plugin_id: &str) -> Result<Instance, ClapError> {
+    pub fn instantiate(self: &Arc<Self>, plugin_id: &str, tag: Arc<Tag>) -> Result<Instance, ClapError> {
         let err = |m: &str| ClapError::Instantiate(plugin_id.to_string(), m.to_string());
         let create = self.factory().create_plugin.ok_or_else(|| err("factory cannot create plugins"))?;
         let cid = CString::new(plugin_id).map_err(|_| err("id contains NUL"))?;
         let state = Arc::new(HostState::default());
+        let _ = state.tag.set(Arc::clone(&tag));
+        tag.step("instance create");
         let host = Box::new(clap_host {
             clap_version: CLAP_VERSION,
             host_data: Arc::as_ptr(&state).cast_mut().cast::<c_void>(),
@@ -359,6 +365,7 @@ impl Bundle {
         };
         // SAFETY: `plugin` is a fresh non-null instance; we copy its vtable struct.
         let vt = unsafe { *plugin };
+        tag.step("init");
         let ok = match vt.init {
             // SAFETY: `init` is called exactly once, right after creation, as CLAP requires.
             Some(init) => unsafe { init(plugin) },
@@ -379,6 +386,8 @@ impl Bundle {
             inner: Mutex::new(GuiInner { plugin, gui, timer, state: inst.state_ext, alive: true, created: false, visible: false, window: None }),
             host: Arc::clone(&inst.state),
         });
+        // A plug-in may have put its own crash handler in front of ours while it started.
+        soundcraft_sysmem::crash::reassert();
         Ok(inst)
     }
 }
@@ -392,6 +401,30 @@ impl Drop for Bundle {
             // to this bundle any more (they keep it alive), so no plugin code still runs.
             unsafe { deinit() };
         }
+    }
+}
+
+/// Loads a plug-in binary. On Windows the DLLs it ships beside itself are found
+/// (`LOAD_WITH_ALTERED_SEARCH_PATH` with an absolute path, as the VST3 host does: the search starts
+/// in the DLL's own folder, then goes on as usual, `PATH` included); a failure keeps the OS error
+/// and says what it usually means.
+fn load_library(exe: &Path) -> Result<libloading::Library, String> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library as WinLibrary};
+        // The flag needs an absolute path (a relative one gives an undefined search order).
+        let abs = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf());
+        // SAFETY: loading a shared library runs its static initialisers. That is inherent to
+        // hosting plugins; we only load files found in CLAP plugin folders or named explicitly.
+        let lib =
+            unsafe { WinLibrary::load_with_flags(&abs, LOAD_WITH_ALTERED_SEARCH_PATH) }.map_err(|e| soundcraft_plugin_scan::load_error_text(&e))?;
+        Ok(lib.into())
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: loading a shared library runs its static initialisers. That is inherent to
+        // hosting plugins; we only load files found in CLAP plugin folders or named explicitly.
+        unsafe { libloading::Library::new(exe) }.map_err(|e| soundcraft_plugin_scan::load_error_text(&e))
     }
 }
 
@@ -421,6 +454,43 @@ pub(crate) struct HostState {
     pub timers: Mutex<Vec<HostTimer>>,
     /// The next timer id to hand out.
     timer_ids: AtomicU32,
+    /// The plug-in (breadcrumbs; set once it is known).
+    pub tag: std::sync::OnceLock<Arc<Tag>>,
+}
+
+/// Breadcrumb kinds of the host callbacks (see `soundcraft_plugin_scan::crumbs`).
+mod kind {
+    use soundcraft_plugin_scan::crumbs::Kind;
+    pub const REQUEST_RESTART: Kind = Kind::new(0, "request_restart");
+    pub const REQUEST_PROCESS: Kind = Kind::new(1, "request_process");
+    pub const REQUEST_CALLBACK: Kind = Kind::new(2, "request_callback");
+    pub const PARAMS_RESCAN: Kind = Kind::new(3, "params.rescan");
+    pub const PARAMS_FLUSH: Kind = Kind::new(4, "params.request_flush");
+    pub const LATENCY: Kind = Kind::new(5, "latency.changed");
+    pub const DIRTY: Kind = Kind::new(6, "state.mark_dirty");
+    pub const GUI_RESIZE: Kind = Kind::new(7, "gui.request_resize");
+    pub const GUI_SHOW: Kind = Kind::new(8, "gui.request_show");
+    pub const GUI_HIDE: Kind = Kind::new(9, "gui.request_hide");
+    pub const GUI_CLOSED: Kind = Kind::new(10, "gui.closed");
+    pub const TIMER: Kind = Kind::new(11, "timer-support.register_timer");
+    pub const PROCESS: Kind = Kind::new(12, "process");
+    pub const OUTPUT_PARAM: Kind = Kind::new(13, "output parameter change");
+}
+
+impl HostState {
+    /// A host callback of `k` came in (breadcrumb; logged the first time).
+    fn crumb(&self, k: Kind) {
+        if let Some(t) = self.tag.get() {
+            t.first(k);
+        }
+    }
+
+    /// A lifecycle step of the plug-in (logged).
+    pub(crate) fn step(&self, what: &str) {
+        if let Some(t) = self.tag.get() {
+            t.step(what);
+        }
+    }
 }
 
 /// One periodic timer a plugin registered through `clap.timer-support`.
@@ -489,6 +559,7 @@ impl Default for HostState {
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
             timers: Mutex::new(Vec::with_capacity(MAX_TIMERS)),
             timer_ids: AtomicU32::new(1),
+            tag: std::sync::OnceLock::new(),
         }
     }
 }
@@ -508,6 +579,7 @@ unsafe fn state<'a>(host: *const clap_host) -> Option<&'a HostState> {
 unsafe extern "C" fn host_request_restart(host: *const clap_host) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
+        s.crumb(kind::REQUEST_RESTART);
         s.restart.store(true, Ordering::Relaxed);
     }
 }
@@ -515,6 +587,7 @@ unsafe extern "C" fn host_request_restart(host: *const clap_host) {
 unsafe extern "C" fn host_request_process(host: *const clap_host) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
+        s.crumb(kind::REQUEST_PROCESS);
         s.process.store(true, Ordering::Relaxed);
     }
 }
@@ -522,6 +595,7 @@ unsafe extern "C" fn host_request_process(host: *const clap_host) {
 unsafe extern "C" fn host_request_callback(host: *const clap_host) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
+        s.crumb(kind::REQUEST_CALLBACK);
         s.callback.store(true, Ordering::Relaxed);
     }
 }
@@ -539,6 +613,7 @@ unsafe extern "C" fn host_log(_host: *const clap_host, severity: clap_log_severi
 unsafe extern "C" fn host_params_rescan(host: *const clap_host, _flags: clap_param_rescan_flags) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
+        s.crumb(kind::PARAMS_RESCAN);
         s.params_rescan.store(true, Ordering::Relaxed);
     }
 }
@@ -548,6 +623,7 @@ unsafe extern "C" fn host_params_clear(_host: *const clap_host, _id: clap_id, _f
 unsafe extern "C" fn host_params_request_flush(host: *const clap_host) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
+        s.crumb(kind::PARAMS_FLUSH);
         s.process.store(true, Ordering::Relaxed);
     }
 }
@@ -555,6 +631,7 @@ unsafe extern "C" fn host_params_request_flush(host: *const clap_host) {
 unsafe extern "C" fn host_latency_changed(host: *const clap_host) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
+        s.crumb(kind::LATENCY);
         s.latency_changed.store(true, Ordering::Relaxed);
     }
 }
@@ -562,6 +639,7 @@ unsafe extern "C" fn host_latency_changed(host: *const clap_host) {
 unsafe extern "C" fn host_state_mark_dirty(host: *const clap_host) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
+        s.crumb(kind::DIRTY);
         s.dirty.store(true, Ordering::Relaxed);
     }
 }
@@ -576,6 +654,7 @@ unsafe extern "C" fn host_gui_request_resize(host: *const clap_host, width: u32,
         && width > 0
         && height > 0
     {
+        s.crumb(kind::GUI_RESIZE);
         s.gui_resize.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
     }
     true
@@ -585,6 +664,7 @@ unsafe extern "C" fn host_gui_request_show(host: *const clap_host) -> bool {
     // SAFETY: the plugin passes back the host pointer we gave it.
     match unsafe { state(host) } {
         Some(s) => {
+            s.crumb(kind::GUI_SHOW);
             s.gui_show.store(true, Ordering::Relaxed);
             true
         }
@@ -596,6 +676,7 @@ unsafe extern "C" fn host_gui_request_hide(host: *const clap_host) -> bool {
     // SAFETY: the plugin passes back the host pointer we gave it.
     match unsafe { state(host) } {
         Some(s) => {
+            s.crumb(kind::GUI_HIDE);
             s.gui_hide.store(true, Ordering::Relaxed);
             true
         }
@@ -606,6 +687,7 @@ unsafe extern "C" fn host_gui_request_hide(host: *const clap_host) -> bool {
 unsafe extern "C" fn host_gui_closed(host: *const clap_host, was_destroyed: bool) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
+        s.crumb(kind::GUI_CLOSED);
         if was_destroyed {
             s.gui_destroyed.store(true, Ordering::Relaxed);
         }
@@ -615,6 +697,11 @@ unsafe extern "C" fn host_gui_closed(host: *const clap_host, was_destroyed: bool
 
 unsafe extern "C" fn host_timer_register(host: *const clap_host, period_ms: u32, timer_id: *mut clap_id) -> bool {
     // SAFETY: the plugin passes back the host pointer we gave it, and an out-pointer (or null).
+    // SAFETY: as above.
+    if let Some(s) = unsafe { state(host) } {
+        s.crumb(kind::TIMER);
+    }
+    // SAFETY: as above.
     match (unsafe { state(host) }.and_then(|s| s.register_timer(period_ms)), unsafe { timer_id.as_mut() }) {
         (Some(id), Some(out)) => {
             *out = id;
@@ -1253,6 +1340,7 @@ impl GuiLink {
         if !on_main_thread() {
             return Err("plugin editors must be opened on the main thread".into());
         }
+        self.host.step("editor open");
         let mut g = self.lock();
         let vt = GuiLink::vt(&g).ok_or_else(|| "this plugin has no editor".to_string())?;
         if g.created {
@@ -1365,6 +1453,7 @@ impl GuiLink {
         if g.created
             && let Some(f) = GuiLink::vt(g).and_then(|v| v.destroy)
         {
+            log::info!("clap: editor close (gui.destroy)");
             // SAFETY: live plugin with a created GUI; destroyed exactly once.
             unsafe { f(g.plugin) };
         }
@@ -1410,6 +1499,7 @@ impl GuiLink {
         if !g.alive {
             return false;
         }
+        self.host.step("state load");
         // SAFETY: `state` is null or the plugin's static extension vtable, valid while `alive`.
         let Some(load) = (unsafe { g.state.as_ref() }).and_then(|s| s.load) else { return false };
         let mut cursor = ReadCursor { data, pos: 0 };
@@ -1723,6 +1813,7 @@ impl Instance {
 
     /// `clap_plugin_state.load` from memory. `false` without the extension or when refused.
     pub fn load_state(&self, data: &[u8]) -> bool {
+        self.state.step("state load");
         // SAFETY: the extension pointer, when non-null, points to a static vtable in the plugin.
         let Some(load) = (unsafe { self.state_ext.as_ref() }).and_then(|s| s.load) else { return false };
         let mut cursor = ReadCursor { data, pos: 0 };
@@ -1866,6 +1957,7 @@ impl Instance {
 
     pub fn activate(&mut self, sample_rate: f64, min_frames: u32, max_frames: u32) -> Result<(), ClapError> {
         self.deactivate();
+        self.state.step(&format!("activate ({} Hz, {min_frames}..{max_frames} frames)", sample_rate.round()));
         let f = self.vt().activate.ok_or_else(|| ClapError::Process("plugin has no activate".into()))?;
         // SAFETY: valid, inactive instance; arguments are sane (checked by the caller).
         if !unsafe { f(self.plugin, sample_rate, min_frames, max_frames) } {
@@ -1891,6 +1983,7 @@ impl Instance {
     pub fn deactivate(&mut self) {
         self.stop_processing();
         if self.active {
+            self.state.step("deactivate");
             if let Some(f) = self.vt().deactivate {
                 // SAFETY: valid, active instance.
                 unsafe { f(self.plugin) };
@@ -1992,7 +2085,14 @@ impl Instance {
         // valid f32s owned by `inputs`/`outputs`, which are borrowed for the whole call; the event
         // lists and their contexts and the transport live on this stack frame / in `self.raw`,
         // untouched until the call returns.
+        // The audio thread's last plug-in activity (never blocks or allocates; logged the first
+        // time only, through the logger's deferred audio-thread path).
+        self.state.crumb(kind::PROCESS);
+        // SAFETY: as above.
         let status = unsafe { process(self.plugin, &p) };
+        if !self.out_params.is_empty() {
+            self.state.crumb(kind::OUTPUT_PARAM);
+        }
         if !self.out_params.is_empty()
             && let Ok(mut edits) = self.state.edits.try_lock()
         {
@@ -2010,6 +2110,7 @@ impl Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        self.state.step("destroy");
         // Editors first (CLAP: destroy the GUI before the plugin), and no handle may call in after.
         self.gui.kill();
         self.deactivate();

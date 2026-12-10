@@ -693,10 +693,19 @@ pub fn ara_board() -> Arc<soundcraft_mix::ara::AraBoard> {
     BOARD.get_or_init(|| Arc::new(soundcraft_mix::ara::AraBoard::default())).clone()
 }
 
+/// The Tangle editor's taps (one per process, made on first use off the audio thread): every
+/// live engine feeds them while the editor is open; offline renders never do (see
+/// `soundcraft_mix::spectrum_tap`). They are never freed, so the audio thread never drops them.
+pub fn spectrum_taps() -> &'static soundcraft_mix::spectrum_tap::SpectrumTaps {
+    static TAPS: std::sync::OnceLock<soundcraft_mix::spectrum_tap::SpectrumTaps> = std::sync::OnceLock::new();
+    TAPS.get_or_init(soundcraft_mix::spectrum_tap::SpectrumTaps::new)
+}
+
 fn new_engine(sr: f32, max_block: usize) -> MixEngine {
     let mut m = MixEngine::new(sr, max_block);
     m.set_external_instances(true);
     m.set_ara_board(Some(ara_board()));
+    m.set_spectrum_taps(Some(spectrum_taps()));
     // Built-in modules and Clip Effects come made from the UI thread too (`Side::builtins`).
     m.set_prepared_builtins(true);
     m.metronome = true;
@@ -1627,6 +1636,9 @@ impl AudioState {
     /// rendered at the session rate and resampled to the device. Both read `pending` from `read`,
     /// so switching paths plays out what the other rendered rather than dropping it.
     fn fill(&mut self, out: &mut [f32], channels: usize) {
+        // The whole callback (the mix, previews, hosted plug-ins) flushes subnormals to zero, and
+        // the device's thread gets its own mode back after: see `soundcraft_sysmem::FlushDenormals`.
+        let _fpu = soundcraft_sysmem::FlushDenormals::new();
         self.fill_mix(out, channels);
         if !self.add_synced_preview(out, channels) {
             self.add_preview(out, channels);
@@ -2780,7 +2792,8 @@ impl Player {
     #[doc(hidden)]
     pub fn stalled(session: Arc<Session>, device_rate: u32, max_block: usize, device_channels: usize) -> (Player, StalledAudio) {
         let (p, st) = Player::offline(session, device_rate, max_block, device_channels);
-        (p, StalledAudio(st))
+        let fault = Arc::clone(&p.fault);
+        (p, StalledAudio(st, fault))
     }
 
     /// A player with no device and no thread, and the audio state its commands go to, for tests
@@ -3781,11 +3794,14 @@ impl Drop for LendingInstances {
 
 /// The audio state of a [`Player::stalled`] player: fill it to make its "audio thread" answer.
 #[doc(hidden)]
-pub struct StalledAudio(AudioState);
+pub struct StalledAudio(AudioState, Arc<Fault>);
 
 impl StalledAudio {
-    /// One callback of `out.len() / channels` frames.
+    /// One callback of `out.len() / channels` frames. It counts as a device callback does
+    /// ([`guarded_block`]), so the stall watch ([`Player::trouble`]) sees a device that answers
+    /// while the test fills it and a stalled one when it stops; a panic is left to fail the test.
     pub fn fill(&mut self, out: &mut [f32], channels: usize) {
+        self.1.beats.fetch_add(1, Ordering::Relaxed);
         self.0.fill(out, channels);
     }
 
@@ -4382,6 +4398,25 @@ mod tests {
         assert!(!shared.playing.load(Ordering::Relaxed));
         assert_eq!((fault.trouble(false), fault.trouble(false)), (Some(OutputTrouble::Bug), None));
         assert_eq!(fault.beats.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_stalled_players_fills_are_callbacks_to_the_stall_watch() {
+        let (player, mut st) = Player::stalled(Arc::new(Session::default()), 48_000, 256, 2);
+        let mut out = vec![0.0f32; 2 * 256];
+        player.play(0, None, None);
+        st.fill(&mut out, 2);
+        let ago = |p: &Player| {
+            if let Some(s) = p.watch.lock().unwrap().as_mut() {
+                s.1 = std::time::Instant::now().checked_sub(STALL).unwrap();
+            }
+        };
+        assert_eq!(player.trouble(), None);
+        ago(&player);
+        st.fill(&mut out, 2);
+        assert_eq!(player.trouble(), None, "the test filled it: the device answered");
+        ago(&player);
+        assert_eq!(player.trouble(), Some(OutputTrouble::Stalled), "then it stopped answering");
     }
 
     #[test]
@@ -6500,6 +6535,51 @@ mod tests {
             st.fill(&mut out, 2);
         }
         assert!(!st.playing);
+    }
+
+    /// The audio callback runs every plug-in under flush-to-zero (no slow subnormal arithmetic
+    /// in a decaying tail; see `soundcraft_sysmem::FlushDenormals`), and gives the device's
+    /// thread its own mode back after each callback.
+    #[test]
+    fn the_audio_callback_runs_plugins_under_flush_to_zero() {
+        use soundcraft_dsp::plugins::test_ftz::take_record;
+        use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+        let mut s = Session::default();
+        s.edit.click = false;
+        s.pool.insert(
+            SourceId(5),
+            Arc::new(SourceAudio::new(soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] })),
+        );
+        // One track and eight: the strips render on the audio thread itself, then on workers.
+        for tracks in [1usize, 8] {
+            let mut s = s.clone();
+            for _ in 0..tracks {
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let id = s.new_clip_id();
+                let tr = s.track_mut(t).unwrap();
+                tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(5), 0, 0, 48_000));
+                tr.mixer.add_module(Insert::new("test_ftz"), None).unwrap();
+            }
+            let (player, mut st) = Player::offline(Arc::new(s), 48_000, 256, 2);
+            player.play(0, None, None);
+            let after = std::thread::spawn(move || {
+                mark_audio_thread();
+                let mut out = vec![0.0f32; 2 * 256];
+                for _ in 0..20 {
+                    st.fill(&mut out, 2);
+                }
+                soundcraft_sysmem::denormals_flushed()
+            })
+            .join()
+            .unwrap();
+            assert!(!after, "the device's thread has its own mode back");
+            let (blocks, unflushed, _) = take_record();
+            assert!(blocks >= tracks * 10, "{tracks} track(s): the probes ran ({blocks} blocks)");
+            if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+                assert_eq!(unflushed, 0, "{tracks} track(s): {unflushed} of {blocks} blocks without flush-to-zero");
+            }
+            drop(player);
+        }
     }
 
     /// Playback jumps over a skip range: what is played of it is at most the declick ramp, and

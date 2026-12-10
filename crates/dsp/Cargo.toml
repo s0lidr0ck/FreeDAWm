@@ -20,6 +20,8 @@ test-plugins = []
 [dev-dependencies]
 proptest.workspace = true
 soundcraft-audio-io.workspace = true
+# The tests run plug-ins the way every host thread does: under flush-to-zero.
+soundcraft-sysmem.workspace = true
 
 [lints]
 workspace = true

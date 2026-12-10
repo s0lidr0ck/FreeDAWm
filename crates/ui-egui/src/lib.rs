@@ -19,6 +19,7 @@ pub mod chord_pads;
 pub mod cleanq_ceiling;
 pub mod control;
 pub mod control_room;
+pub mod crash_notice;
 pub mod credits;
 pub mod curve_worker;
 pub mod dawproject_report;
@@ -53,6 +54,7 @@ pub mod levelup_ui;
 mod lift;
 pub mod link_picker;
 pub mod live_midi;
+pub mod loop_tempo;
 pub mod lyric_ruler;
 pub mod lyrics_lane;
 pub mod lyrics_panel;
@@ -90,6 +92,7 @@ pub mod notes_panel;
 pub mod open_progress;
 pub mod ops_windows;
 pub mod palette;
+pub mod palette_window;
 pub mod panels;
 pub mod pantry;
 pub mod plugin_close;
@@ -116,6 +119,7 @@ pub mod shortcuts;
 pub mod sidechain_picker;
 pub mod slider_drag;
 pub mod spectral;
+pub mod spectrum_view;
 pub mod split_progress;
 pub mod spot;
 pub mod step_grid;
@@ -264,6 +268,10 @@ pub struct UiState {
     pub show_midi_editor: bool,
     /// The Vocal Editor (AI › Tune Vocal › Open…); plan 3 draws it.
     pub show_vocal_editor: bool,
+    /// The Tangle editor (Window › Editors › Tangle): a tab of the lower dock beside the Vocal
+    /// and MIDI editors (`spectrum_view`). Kept with the preferences, as they are.
+    #[serde(default)]
+    pub show_spectrum: bool,
     /// The Vocal Editor's Preview toggle: a clicked or edited note plays once (`vocal.preview`).
     #[serde(default = "default_true", rename = "vocal.preview")]
     pub vocal_preview: bool,
@@ -309,6 +317,13 @@ pub struct UiState {
     /// Kept with the preferences, not the session.
     #[serde(default)]
     pub mix_strip_tint: f32,
+    /// Window › Color Palette: the last custom colours applied, newest first (at most
+    /// `palette_window::MAX_CUSTOM`). Kept with the preferences, not the session.
+    #[serde(default)]
+    pub custom_colors: Vec<[u8; 3]>,
+    /// The palette window's colour picker (Custom…) while open: the colour being picked.
+    #[serde(skip)]
+    pub custom_pick: Option<[u8; 3]>,
     /// Open plugin windows: (track, module or instrument). Keyed by module id, so a window
     /// follows its module when the chain is reordered.
     pub plugin_windows: Vec<(TrackId, SlotKey)>,
@@ -574,6 +589,9 @@ pub struct UiState {
     /// The Library folder (plugin presets, chains, track presets, Juke presets, templates) when
     /// the user moved it, say into a folder a sync service keeps; empty: the settings folder.
     pub library_dir: String,
+    /// The edit tool last chosen on this computer (`edit.tool`'s id); new empty sessions start on
+    /// it. None (a new install): the Smart Tool ([`UiState::new_session_tool`]).
+    pub edit_tool: Option<String>,
 }
 
 /// The plugin a successful command put on a track, if it was an insert (for the browser's recents).
@@ -595,6 +613,12 @@ pub const NEW_MIX_VIEWS: &[&str] = &["pitch"];
 pub const RENDER_HOLDS_DEVICE: &str = "Finish or cancel the render first";
 
 impl UiState {
+    /// The tool new empty sessions start on: the one last chosen here, the Smart Tool when none
+    /// was (a new install) or the saved one is unknown.
+    pub fn new_session_tool(&self) -> soundcraft_model::Tool {
+        self.edit_tool.as_deref().and_then(soundcraft_model::Tool::from_id).unwrap_or(soundcraft_model::Tool::Smart)
+    }
+
     /// Switches on, once, each of [`NEW_MIX_VIEWS`] these settings were saved without (an older
     /// `ui.json`), and records it, so a section the user turns off afterwards stays off. Returns
     /// whether anything changed. The host calls it on loading `ui.json`.
@@ -653,6 +677,7 @@ impl Default for UiState {
             show_about: false,
             show_midi_editor: false,
             show_vocal_editor: false,
+            show_spectrum: false,
             vocal_preview: true,
             vocal_zoom_factor: 1.0,
             vocal_row_h: vocal_editor::ROW_H,
@@ -668,6 +693,8 @@ impl Default for UiState {
             edit_views: vec!["color".into()],
             track_tint: 0.5,
             mix_strip_tint: 0.0,
+            custom_colors: Vec::new(),
+            custom_pick: None,
             plugin_windows: Vec::new(),
             full_editors: Vec::new(),
             detached_plugins: Vec::new(),
@@ -781,6 +808,7 @@ impl Default for UiState {
             show_plugin_browser: false,
             browser: browser::BrowserState::default(),
             library_dir: String::new(),
+            edit_tool: None,
         }
     }
 }
@@ -806,6 +834,11 @@ pub struct Services {
     pub profiles_dir: Option<std::path::PathBuf>,
     /// Setup › Network's settings file (`<config dir>/network.json`); `None` keeps them in memory.
     pub network_file: Option<std::path::PathBuf>,
+    /// The folder of the app's log file (Help › Open Log Folder); `None` when this run keeps none.
+    pub log_dir: Option<std::path::PathBuf>,
+    /// What the previous run's crash marker says (it closed unexpectedly): shown once at launch
+    /// (`crash_notice`), and its plug-in marked in the plug-in browser.
+    pub crash: Option<soundcraft_sysmem::crash::CrashMarker>,
 }
 
 /// File-system-safe folder name for a plugin id (`clap:com.x.y` → `clap_com.x.y`).
@@ -1186,6 +1219,11 @@ pub struct SoundApp {
     autosaved_rev: u64,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
+    /// The crash notice is showing (see `crash_notice`).
+    pub crash_notice_open: bool,
+    /// Plug-ins (id, name) whose tracks are made inactive in sessions opened or recovered in this
+    /// run, as the user asked in the crash notice.
+    pub quarantine: Vec<(String, String)>,
     /// The document revision last autosaved after a caught panic.
     panic_rev: u64,
     /// Folder for user plugin presets (native apps set it).
@@ -1217,6 +1255,10 @@ pub struct SoundApp {
     pub score: score_editor::ScoreState,
     /// The Vocal Editor's selection, scroll and panel state.
     pub vocal: vocal_editor::VocalEditorState,
+    /// The Tangle editor's analysis and curves between frames.
+    pub spectrum: spectrum_view::SpectrumView,
+    /// The loop tempo bar after an import that recorded a tempo it did not apply.
+    pub loop_bar: Option<loop_tempo::LoopBar>,
     /// The word lanes' selection, drag and retype, and tap mode.
     pub words: word_lane::WordUi,
     /// While a Vocal Editor preview plays: the track the player hears soloed (it is handed a
@@ -1366,6 +1408,7 @@ pub struct SoundApp {
 impl SoundApp {
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
         let thumb_dir = services.thumb_dir.clone();
+        let crashed = services.crash.is_some();
         SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
@@ -1429,6 +1472,8 @@ impl SoundApp {
             autosaver: None,
             autosaved_rev: 0,
             leftovers: Vec::new(),
+            crash_notice_open: crashed,
+            quarantine: Vec::new(),
             panic_rev: 0,
             preset_dir: None,
             library_default: None,
@@ -1448,6 +1493,8 @@ impl SoundApp {
             midi: midi_editor::MidiEditorState::default(),
             score: score_editor::ScoreState::default(),
             vocal: vocal_editor::VocalEditorState::default(),
+            spectrum: spectrum_view::SpectrumView::default(),
+            loop_bar: None,
             words: word_lane::WordUi::default(),
             preview_solo: None,
             audition_session: None,
@@ -1557,7 +1604,8 @@ impl SoundApp {
         if id == "edit.undo" && midi_devices::loop_undo_applies(self) {
             return midi_devices::undo_last_pass(self);
         }
-        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_dawproject");
+        let replacing =
+            matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_dawproject" | "file.import_ptx");
         // (a running render refuses the session commands below, through `render::blocked`)
         if replacing && ml_ui::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
@@ -1643,7 +1691,8 @@ impl SoundApp {
     /// The second half of [`SoundApp::run`]: the command itself and what the UI does after it.
     /// A render job runs its command through this once its renders are ready.
     pub(crate) fn run_command(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_dawproject");
+        let replacing =
+            matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "file.import_dawproject" | "file.import_ptx");
         match self.engine.execute(id, &params) {
             Ok(v) => {
                 // A sidechain the command silenced (or cleared) shows in the status line.
@@ -1660,11 +1709,15 @@ impl SoundApp {
                 }
                 if replacing {
                     self.after_session_replaced();
+                    self.loop_bar = None;
+                }
+                if id == "file.import_audio" {
+                    loop_tempo::offer(self, &v);
                 }
                 if id == "file.import_dawproject" {
                     dawproject_report::offer(self, &v);
                 }
-                if id == "file.import_aaf"
+                if matches!(id, "file.import_aaf" | "file.import_ptx" | "file.import_ptx_into")
                     && let Some(summary) = v.get("summary").and_then(serde_json::Value::as_str)
                 {
                     // Tracks, clips, markers, offline files, anything not carried (the full
@@ -1673,6 +1726,12 @@ impl SoundApp {
                 }
                 if id == "app.quit" {
                     self.quit_requested = true;
+                }
+                if id == "edit.tool" {
+                    // Remembered on this computer: new empty sessions start on it.
+                    let tool = self.engine.session().edit.tool;
+                    self.ui.edit_tool = Some(tool.id().to_string());
+                    self.engine.new_session_tool = tool;
                 }
                 if id == "options.scrolling" {
                     // Re-selecting a scrolling mode resumes the playhead follow.
@@ -1724,6 +1783,19 @@ impl SoundApp {
     /// this every frame, and a host that keeps `logic` from running (the launch splash) calls it.
     pub fn open_step(&mut self, ctx: &egui::Context) {
         open_progress::step(self, ctx);
+    }
+
+    /// Takes the tool new empty sessions start on from the preferences ([`UiState::new_session_tool`]:
+    /// the Smart Tool on a new install). With `empty_now` (the empty session the app starts with,
+    /// before any is opened) that session starts on it too, still unchanged as far as saving goes.
+    /// A session opened from a file keeps the tool it was saved with.
+    pub fn start_on_preferred_tool(&mut self, empty_now: bool) {
+        let tool = self.ui.new_session_tool();
+        self.engine.new_session_tool = tool;
+        if empty_now && self.engine.path.is_none() && self.engine.session().edit.tool != tool && !self.engine.is_dirty() {
+            self.engine.session_mut().edit.tool = tool;
+            self.engine.mark_clean();
+        }
     }
 
     /// What the UI lets go of when the session has just been replaced (open, new, close, revert):
@@ -2648,6 +2720,8 @@ impl SoundApp {
         self.close_autosave();
         match soundcraft_engine::autosave::recover(&mut self.engine, left) {
             Ok(missing) => {
+                // Before the player makes its plug-ins (this frame's sync).
+                let quarantined = crash_notice::quarantine(self.engine.session_mut(), &self.quarantine);
                 if self.write_autosave() {
                     soundcraft_engine::autosave::discard(left);
                 }
@@ -2655,6 +2729,9 @@ impl SoundApp {
                     0 => format!("Recovered “{}”. Save it to keep the changes.", left.name),
                     n => format!("Recovered “{}”, but {n} audio file(s) are missing. Save it to keep the changes.", left.name),
                 };
+                if let Some(q) = crash_notice::quarantine_status(self, &quarantined) {
+                    self.ui.status = format!("{} {q}", self.ui.status);
+                }
                 // Silent sidechains in the recovered session (also in the engine's messages).
                 let notes = self.engine.take_sidechain_notes();
                 if !notes.is_empty() {
@@ -3411,6 +3488,9 @@ impl SoundApp {
         fullscreen::step(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
+        // The Tangle editor's taps run only while it is drawn.
+        self.spectrum.tick(ctx.cumulative_pass_nr());
+        loop_tempo::tick(self);
         browser::thumbs::ThumbCache::capture_when_open(self, ctx);
         browser::scan_job::step(self, ctx);
         open_progress::step(self, ctx);
@@ -3621,6 +3701,7 @@ impl SoundApp {
         step_input::show(self, &ctx);
         extra_windows::show(self, &ctx);
         recovery::show(self, &ctx);
+        crash_notice::show(self, &ctx);
         score_editor::show(self, &ctx);
         wavetable_import::show(self, &ctx);
         scout::panel::show(self, &ctx);
@@ -3761,7 +3842,7 @@ fn one_f32() -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Services, SoundApp};
+    use super::{Services, SoundApp, UiState};
     use serde_json::json;
 
     #[test]
@@ -3804,6 +3885,51 @@ mod tests {
         let fell = 20.0 * (0.5 / ppm.level[0]).log10();
         assert!((fell - 24.0).abs() < 0.6, "fell {fell} dB");
         assert_eq!(crate::widgets::MeterScale::from_id("ppm"), Some(crate::widgets::MeterScale::Ppm));
+    }
+
+    #[test]
+    fn a_new_install_starts_on_the_smart_tool() {
+        use soundcraft_model::Tool;
+        // No ui.json, or one saved before the tool was remembered: the Smart Tool.
+        assert_eq!(UiState::default().new_session_tool(), Tool::Smart);
+        let older: UiState = serde_json::from_str(r#"{"show_splash": false}"#).unwrap();
+        assert_eq!(older.new_session_tool(), Tool::Smart);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.start_on_preferred_tool(true);
+        assert_eq!(app.engine.session().edit.tool, Tool::Smart, "the empty session at launch");
+        assert!(!app.engine.is_dirty(), "starting on it is no change to save");
+        for (command, params) in [("session.new", json!({"name": "B"})), ("session.close", json!({}))] {
+            app.run_sync(command, params).unwrap();
+            assert_eq!(app.engine.session().edit.tool, Tool::Smart, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_saved_tool_choice_is_kept() {
+        use soundcraft_model::Tool;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.start_on_preferred_tool(true);
+        app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
+        assert_eq!(app.ui.edit_tool.as_deref(), Some("grabber"), "the choice is remembered");
+        app.run_sync("session.new", json!({"name": "B"})).unwrap();
+        assert_eq!(app.engine.session().edit.tool, Tool::Grabber, "File › New starts on it");
+        // The next launch reads it back from ui.json.
+        let saved: UiState = serde_json::from_str(&serde_json::to_string(&app.ui).unwrap()).unwrap();
+        let mut next = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        next.ui = saved;
+        next.start_on_preferred_tool(true);
+        assert_eq!(next.engine.session().edit.tool, Tool::Grabber);
+        // A session opened from a file keeps its own: the preference is only for empty ones.
+        let mut opened = soundcraft_engine::Engine::default();
+        opened.path = Some("song.fdawm".into());
+        opened.session_mut().edit.tool = Tool::Pencil;
+        opened.mark_clean();
+        let mut app = SoundApp::new(opened, None, Services::default());
+        app.ui = UiState { edit_tool: Some("trim".into()), ..UiState::default() };
+        app.start_on_preferred_tool(true);
+        assert_eq!(app.engine.session().edit.tool, Tool::Pencil);
+        // A name the app no longer knows falls back to the Smart Tool.
+        assert_eq!(UiState { edit_tool: Some("lasso".into()), ..UiState::default() }.new_session_tool(), Tool::Smart);
     }
 
     #[test]

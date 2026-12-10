@@ -339,6 +339,43 @@ pub(super) fn card_body(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Edito
             let row2 = thirds(yy);
             let o = field(ui, st, row2[0], Field::Rel, rel);
             apply_band_field(app, cx, slot, Field::Rel, o);
+            listen_switch(app, ui, cx, slot, row2[1].union(row2[2]));
+        }
+    }
+}
+
+/// Whether the band's detector hears the sidechain key (FreeDAWm) instead of the track, in the
+/// dynamics' free space beside Release. Shown as Key: Off / On (the parameter ids keep their
+/// first name, `bNN_listen`). With Key On and no key routed it says so: the band then stays at
+/// its static gain.
+fn listen_switch(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, slot: usize, r: Rect) {
+    let key = pv(cx.ins(), cq_listen_id(slot)) > 0.5;
+    let missing = key && cx.ins().sidechain.is_none();
+    let label_h = 12.0;
+    let label = if missing { "KEY \u{00B7} NO SOURCE ROUTED" } else { "KEY" };
+    let label_r = Rect::from_min_size(r.min, vec2(r.width(), label_h));
+    ui.painter().text(pos2(r.left() + 2.0, label_r.center().y), Align2::LEFT_CENTER, label, regular(9.0), if missing { WARN } else { TEXT_FAINT });
+    let btns = Rect::from_min_max(pos2(r.left(), r.top() + label_h + 2.0), r.max);
+    let half = btns.width() / 2.0;
+    for (k, name, tip) in [
+        (false, "Off", "The band's detector hears this track"),
+        (
+            true,
+            "On",
+            if missing {
+                "The band's detector hears the sidechain key, but no source is routed: the band stays at its static gain. Pick a source in the insert's Sidechain row."
+            } else {
+                "The band's detector hears the sidechain key, around the band's own frequency"
+            },
+        ),
+    ] {
+        let b = Rect::from_min_size(pos2(btns.left() + half * f32::from(u8::from(k)), btns.top()), vec2(half, btns.height())).shrink2(vec2(2.0, 0.0));
+        let mut btn = Btn::new(name).on(key == k);
+        if k && missing {
+            btn = btn.warn();
+        }
+        if card_button(ui, b, ("listen", slot, k), &PALETTE, btn, Sense::click()).on_hover_text(tip).clicked() && key != k {
+            params(app, cx, &[(cq_listen_id(slot), if k { cq::LISTEN_KEY } else { cq::LISTEN_SELF })]);
         }
     }
 }

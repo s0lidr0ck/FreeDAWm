@@ -1,13 +1,12 @@
 //! `Vst3Plugin`: a loaded VST3 instance behind the safe `soundcraft_dsp::Plugin` trait.
 
 use crate::ffi::{
-    AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, MIDI_CTRLS, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, PROGRAM_CHANGE,
+    AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostRef, Instance, MIDI_CTRLS, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, PROGRAM_CHANGE,
 };
 use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use vst3::ComWrapper;
 use vst3::Steinberg::Vst as sv;
 
 /// Largest block we set a plugin up for.
@@ -784,7 +783,7 @@ impl soundcraft_dsp::PluginStateReader for Vst3State {
 /// A VST3 plugin's editor (`IPlugView` in a host window), driven from the main thread.
 struct Vst3Editor {
     link: Arc<EditorLink>,
-    host: ComWrapper<HostContext>,
+    host: HostRef,
     info: &'static PluginInfo,
     /// Position of each SoundCraft param id in `info.params` (looked up once per row and frame).
     index: HashMap<&'static str, usize>,

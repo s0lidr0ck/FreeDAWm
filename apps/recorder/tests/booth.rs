@@ -226,6 +226,7 @@ fn the_recorder_pairs_follows_a_take_that_lands_on_the_booth_and_hears_its_mix()
     // The booth records: the recorder records with it.
     w.booth.run("transport.record", json!({})).unwrap();
     w.until("recording with the booth", 10, |w| w.rec.rig.recording());
+    w.rec.reset_late();
     w.frames_for(0.4);
     w.booth.tick();
     let played = w.booth.view.position;
@@ -234,14 +235,31 @@ fn the_recorder_pairs_follows_a_take_that_lands_on_the_booth_and_hears_its_mix()
     w.rec.keys.send("Keys", &[0x80, 60, 0]);
     w.frames_for(0.4);
     w.booth.run("transport.stop", json!({})).unwrap();
+    let late_ms = w.rec.late.as_secs_f64() * 1000.0;
     w.until("the take landed on the booth", 30, |w| w.vox_clips() > 0 && !w.landed_notes().is_empty());
     assert_eq!(w.landed_notes(), vec![60], "the note lands on the booth's track on the recorder's port");
-    // Where it was played on the booth's timeline (within the jitter of this test's device,
-    // which runs on sleeps), and the audio from where the booth started recording.
+    // Where it was played on the booth's timeline, and the audio from where the booth started
+    // recording. Within the jitter of this test's device, which runs on sleeps: 40 ms, plus the
+    // most a block of it ran late during the take (see `Offline::reset_late`: the note and the
+    // sync points that place it are each early by how late their own blocks were, so they
+    // disagree by at most that). A real device's callbacks keep its clock; on a quiet machine
+    // this one's are late by a few milliseconds at most.
     let off_ms = (w.note_at() - played) as f64 * 1000.0 / f64::from(RATE);
-    assert!(off_ms.abs() < 40.0, "the note lands where it was played: {off_ms:.1} ms off");
+    assert!(off_ms.abs() < 40.0 + late_ms, "the note lands where it was played: {off_ms:.1} ms off ({late_ms:.1} ms the most a block ran late)");
+    // The audio: from where the booth started recording, at most 100 ms later (the recorder
+    // hears of the Record and starts with its next block). Never earlier than that block, which
+    // runs once Record was pressed; but the take clock counts from when the block was due, not
+    // when it ran, so a block that ran late puts the take's start that much early. The first
+    // block of the take runs after `reset_late`, and the device catches up on its own clock
+    // after a stall (`Offline::block`): a stall just before Record (the pairing frames, the
+    // checks above) leaves it behind when the take starts, which a real device's callbacks never
+    // are. The start is early by that block's lateness and a block at most (the take clock
+    // counts the block it rendered); later, by the recorder's reaction, as before.
     let start_ms = w.vox_start() as f64 * 1000.0 / f64::from(RATE);
-    assert!(start_ms.abs() < 100.0, "the audio take starts where the booth's did: {start_ms:.1} ms");
+    assert!(
+        start_ms < 100.0 && start_ms > -(100.0 + late_ms),
+        "the audio take starts where the booth's did: {start_ms:.1} ms ({late_ms:.1} ms the most a block ran late)"
+    );
     assert!(!w.rec.rig.recording());
     // The local copies, in the ideas folder, named after the booth's session.
     let local = soundcraft_recorder::files::recent(&w.ideas, 10);

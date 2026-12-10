@@ -620,7 +620,8 @@ impl Streams {
 }
 
 /// A new smoothed spectrum of `ring` when it has new samples; cleared while it was never fed.
-fn feed_spectrum(
+/// (CleanQ's analyser frame; the Tangle editor takes its frames the same way.)
+pub(crate) fn feed_spectrum(
     spec: &mut Vec<f32>,
     seen: &mut usize,
     ring: &AnalysisRing,
@@ -743,6 +744,11 @@ pub fn cq_band_color(slot: usize) -> Color32 {
 /// The parameter id of one field of a CleanQ band.
 pub fn cq_param_id(slot: usize, field: usize) -> &'static str {
     CLEANQ_PARAMS.get(cq::band_param(slot, field)).map_or("", |p| p.id)
+}
+
+/// The id of CleanQ band `slot`'s Key switch (Off / On; the id says `listen`, its first name).
+pub fn cq_listen_id(slot: usize) -> &'static str {
+    CLEANQ_PARAMS.get(cq::listen_param(slot)).map_or("", |p| p.id)
 }
 
 /// A cached CleanQ curve: the hash of what it was computed from, and the curve.

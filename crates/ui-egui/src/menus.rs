@@ -54,6 +54,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.ara", "ARA Plug-ins...", "", None),
     ("window.about", "About FreeDAWm", "", None),
+    // Help › Open Log Folder: where `freedawm.log` (and the log of the run before) is, to send
+    // with a report; a crash is written there too (`crash_notice`).
+    ("ui.open_log_folder", "Open Log Folder", "", None),
     ("window.close", "Close Window", "Window > Close Window", Some("Cmd+W")),
     ("window.hide_floating", "Hide All Floating Windows", "Window > Hide All Floating Windows", Some("Cmd+Ctrl+W")),
     // Every plug-in and effect editor window at once (`plugin_close`); Cmd+Alt+W is the macOS
@@ -61,6 +64,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.close_plugin_windows", "Close Plug-in Windows", "", Some("Cmd+Alt+W")),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     ("window.vocal_editor", "Vocal Editor", "Window > Vocal Editor", None),
+    ("window.spectrum", "Tangle", "", Some("Cmd+8")),
     ("window.vocal_studio", "Vocal Studio", "", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
@@ -931,6 +935,8 @@ pub fn availability(app: &SoundApp, id: &str) -> Result<(), String> {
         {
             Ok(())
         }
+        // Help › Open Log Folder: greyed out when this run keeps no log file.
+        "ui.open_log_folder" => crate::crash_notice::log_folder_available(app),
         // File › Import › MIDI Chords… asks for a file.
         "ui.band.import_chords" => when(app.services.pick_open.is_some(), "No file dialog in this build"),
         // FireStation's own folder, where this platform keeps it; greyed out with where it looked.
@@ -1179,6 +1185,7 @@ fn toggle_state(app: &SoundApp, path: &str, id: Option<&str>) -> Option<bool> {
         Some("window.clip_effects") => app.ui.show_clip_effects,
         Some("window.midi_editor") => app.ui.show_midi_editor,
         Some("window.vocal_editor") => app.ui.show_vocal_editor,
+        Some("window.spectrum") => app.ui.show_spectrum,
         Some("window.vocal_studio") => app.ui.show_vocal_editor && app.vocal.studio.on,
         Some("window.score") => app.ui.show_score,
         Some("window.event_list") => app.ui.show_event_list,
@@ -1720,6 +1727,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if id == "ui.audio_device" {
         return Some(crate::windows::audio_device_command(app, p));
     }
+    if id == "ui.open_log_folder" {
+        return Some(crate::crash_notice::open_log_folder(app));
+    }
     if id == "setup.record_offset" {
         return Some(crate::record_offset::record_offset_command(app, p));
     }
@@ -1843,6 +1853,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.about" => toggle(&mut app.ui.show_about),
         "window.midi_editor" => toggle(&mut app.ui.show_midi_editor),
         "window.vocal_editor" => toggle(&mut app.ui.show_vocal_editor),
+        "window.spectrum" => toggle(&mut app.ui.show_spectrum),
         "window.midi_front" => {
             app.ui.show_midi_editor = true;
             json!({"value": true})

@@ -140,3 +140,50 @@ fn an_ara_clip_menu_bypasses_and_removes() {
     let left = ids.iter().filter(|id| h.state().engine.session().find_clip(**id).unwrap().1.ara.is_some()).count();
     assert_eq!(left, ids.len() - 1, "Remove took the clicked clip back");
 }
+
+/// An audio clip's menu has Tempo: greyed (with its reason) while the clip has no recorded tempo;
+/// with one, a submenu named with it whose Halve corrects it in one undo step.
+#[test]
+fn audio_clip_menu_has_the_tempo_submenu() {
+    let mut h = app_harness();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    press(&mut h, 880.0, 240.0, PointerButton::Secondary);
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    assert!(h.query_by_label("Tempo").is_some(), "greyed while the clip has no recorded tempo");
+
+    let mut h = app_harness();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let ids = kick_clips(&h);
+    for id in &ids {
+        h.state_mut().engine.session_mut().edit.values.insert(format!("clip.bpm.{}", id.0), 92.0);
+    }
+    press(&mut h, 880.0, 240.0, PointerButton::Secondary);
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    // A submenu button is found by what its label contains (as the ARA one is).
+    let tempo = h.get(egui_kittest::kittest::By::new().label_contains("Tempo (92.0 BPM)")).rect();
+    press(&mut h, tempo.center().x, tempo.center().y, PointerButton::Primary);
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    for item in ["Follow Session Tempo", "Set Session to Clip Tempo (92.0)", "Double Clip Tempo (184.0)"] {
+        assert!(h.query_by_label(item).is_some(), "{item}");
+    }
+    let steps = h.state().engine.undo_history().len();
+    let halve = h.get_by_label("Halve Clip Tempo (46.0)").rect();
+    press(&mut h, halve.center().x, halve.center().y, PointerButton::Primary);
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    let s = h.state().engine.session();
+    let halved = ids.iter().filter(|id| soundcraft_engine::io::recorded_tempo(s, **id) == Some(46.0)).count();
+    assert!(halved >= 1, "the clicked clip's tempo is halved");
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1, "one undo step");
+}
