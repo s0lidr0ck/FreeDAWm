@@ -499,26 +499,27 @@ mod tests {
 
     #[test]
     fn long_lyrics_scroll_inside_the_song_dialog_instead_of_growing_it() {
-        let lyrics = (0..200).map(|i| format!("line {i} of a long song")).collect::<Vec<_>>().join("\n");
-        let style = (0..30).map(|i| format!("tag {i}")).collect::<Vec<_>>().join("\n");
+        let lines = |n: usize, what: &str| (0..n).map(|i| format!("{what} {i}")).collect::<Vec<_>>().join("\n");
         let height = |d: &mut SongDialog| {
             let ctx = egui::Context::default();
             let mut h = 0.0;
             for _ in 0..2 {
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     let top = ui.cursor().top();
                     song_options(ui, d, "1:1");
                     h = ui.cursor().top() - top;
                 });
+                out.textures_delta.clear();
             }
             h
         };
-        let short = height(&mut SongDialog::default());
-        let long = height(&mut SongDialog { style, lyrics, ..SongDialog::default() });
-        // Both boxes are already at their full height when empty (12 and 3 rows tall), so a whole
-        // song's worth of text adds at most what the scroll areas cap them at, not 200 lines.
-        assert!(long <= short + 40.0, "the dialog grew from {short:.0} to {long:.0} points with long lyrics");
-        assert!(long < 900.0, "the dialog is {long:.0} points tall");
+        let empty = height(&mut SongDialog::default());
+        let long = height(&mut SongDialog { style: lines(30, "tag"), lyrics: lines(200, "line"), ..SongDialog::default() });
+        let longer = height(&mut SongDialog { style: lines(60, "tag"), lyrics: lines(400, "line"), ..SongDialog::default() });
+        // Past the scroll areas' caps the text scrolls: twice the text, the same dialog, and at
+        // most the caps' worth taller than empty boxes (200 lines alone would be 3000 points).
+        assert_eq!(long, longer, "the dialog grows with the lyrics");
+        assert!(long <= empty + SONG_STYLE_HEIGHT + SONG_LYRICS_HEIGHT, "the dialog grew from {empty:.0} to {long:.0} points");
     }
 
     #[test]
