@@ -52,14 +52,7 @@ impl Offline {
     /// One device callback: `BLOCK` input frames (`sample(frame, channel)`), then the output.
     /// Returns the output block (interleaved stereo).
     pub fn block(&mut self, sample: &dyn Fn(usize, usize) -> f32) -> Vec<f32> {
-        let now = Instant::now();
-        if self.next > now {
-            std::thread::sleep(self.next - now);
-        }
-        self.late = self.late.max(Instant::now().saturating_duration_since(self.next));
-        // A sound card's clock does not slow down when the computer is busy: after a late block
-        // the next ones run back to back until the device is on time again.
-        self.next += Duration::from_secs_f64(BLOCK as f64 / f64::from(RATE));
+        self.pace();
         if let Some(i) = &self.input {
             let ch = self.rig.input_channels().max(1);
             let mut v = Vec::with_capacity(BLOCK * ch);
@@ -74,6 +67,20 @@ impl Offline {
         let mut out = vec![0.0f32; BLOCK * 2];
         self.audio.fill(&mut out, 2);
         out
+    }
+
+    /// Waits until the next block is due, as a device's callbacks come on its clock. A sound
+    /// card's clock does not slow down when the computer is busy: after a late block the next
+    /// ones run back to back until the device is on time again (a device whose blocks only ever
+    /// came later would fall ever further behind real time, its takes running long against
+    /// every wall-clock deadline). Every block calls this once, first.
+    pub fn pace(&mut self) {
+        let now = Instant::now();
+        if self.next > now {
+            std::thread::sleep(self.next - now);
+        }
+        self.late = self.late.max(Instant::now().saturating_duration_since(self.next));
+        self.next += Duration::from_secs_f64(BLOCK as f64 / f64::from(RATE));
     }
 
     /// Starts measuring [`Offline::late`] afresh. A sound card's callbacks come on its own

@@ -2792,7 +2792,8 @@ impl Player {
     #[doc(hidden)]
     pub fn stalled(session: Arc<Session>, device_rate: u32, max_block: usize, device_channels: usize) -> (Player, StalledAudio) {
         let (p, st) = Player::offline(session, device_rate, max_block, device_channels);
-        (p, StalledAudio(st))
+        let fault = Arc::clone(&p.fault);
+        (p, StalledAudio(st, fault))
     }
 
     /// A player with no device and no thread, and the audio state its commands go to, for tests
@@ -3793,11 +3794,14 @@ impl Drop for LendingInstances {
 
 /// The audio state of a [`Player::stalled`] player: fill it to make its "audio thread" answer.
 #[doc(hidden)]
-pub struct StalledAudio(AudioState);
+pub struct StalledAudio(AudioState, Arc<Fault>);
 
 impl StalledAudio {
-    /// One callback of `out.len() / channels` frames.
+    /// One callback of `out.len() / channels` frames. It counts as a device callback does
+    /// ([`guarded_block`]), so the stall watch ([`Player::trouble`]) sees a device that answers
+    /// while the test fills it and a stalled one when it stops; a panic is left to fail the test.
     pub fn fill(&mut self, out: &mut [f32], channels: usize) {
+        self.1.beats.fetch_add(1, Ordering::Relaxed);
         self.0.fill(out, channels);
     }
 
@@ -4394,6 +4398,25 @@ mod tests {
         assert!(!shared.playing.load(Ordering::Relaxed));
         assert_eq!((fault.trouble(false), fault.trouble(false)), (Some(OutputTrouble::Bug), None));
         assert_eq!(fault.beats.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_stalled_players_fills_are_callbacks_to_the_stall_watch() {
+        let (player, mut st) = Player::stalled(Arc::new(Session::default()), 48_000, 256, 2);
+        let mut out = vec![0.0f32; 2 * 256];
+        player.play(0, None, None);
+        st.fill(&mut out, 2);
+        let ago = |p: &Player| {
+            if let Some(s) = p.watch.lock().unwrap().as_mut() {
+                s.1 = std::time::Instant::now().checked_sub(STALL).unwrap();
+            }
+        };
+        assert_eq!(player.trouble(), None);
+        ago(&player);
+        st.fill(&mut out, 2);
+        assert_eq!(player.trouble(), None, "the test filled it: the device answered");
+        ago(&player);
+        assert_eq!(player.trouble(), Some(OutputTrouble::Stalled), "then it stopped answering");
     }
 
     #[test]

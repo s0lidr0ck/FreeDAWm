@@ -34,26 +34,22 @@ fn click_idea(dir: &Path) -> TakeFiles {
 }
 
 /// A device where the output comes back into the input `delay` frames later (a cable, or the
-/// speaker heard by the microphone), plus `own(i)`: what is played into the input.
+/// speaker heard by the microphone), plus `own(i)`: what is played into the input. Its blocks
+/// keep time as [`Offline`]'s do ([`Offline::pace`]).
 struct Loopback {
     o: Offline,
     heard: Vec<f32>,
     delay: usize,
-    next: Instant,
 }
 
 impl Loopback {
     fn new(o: Offline, delay: usize) -> Loopback {
         assert!(delay >= BLOCK, "the loop comes back after the block that played it");
-        Loopback { o, heard: Vec::new(), delay, next: Instant::now() }
+        Loopback { o, heard: Vec::new(), delay }
     }
 
     fn block(&mut self, own: &dyn Fn(usize) -> f32, bleed: f32) {
-        let now = Instant::now();
-        if self.next > now {
-            std::thread::sleep(self.next - now);
-        }
-        self.next = self.next.max(now) + Duration::from_secs_f64(BLOCK as f64 / f64::from(RATE));
+        self.o.pace();
         let fed = self.o.fed;
         let back = |i: usize| i.checked_sub(self.delay).and_then(|k| self.heard.get(k)).copied().unwrap_or(0.0);
         let v: Vec<f32> = (0..BLOCK).map(|f| own(fed + f) + bleed * back(fed + f)).collect();
