@@ -901,9 +901,14 @@ impl Hub {
 
     /// The booth's transport, with the playhead as of the last [`Hub::set_position`].
     pub fn transport(&self) -> BoothTransport {
-        let mut t = lock(&self.inner.transport).1.clone();
+        self.transport_seq().1
+    }
+
+    /// [`Hub::transport`] and how many changes it has had (what a pusher has seen).
+    fn transport_seq(&self) -> (u64, BoothTransport) {
+        let (seq, mut t) = lock(&self.inner.transport).clone();
         t.position = *lock(&self.inner.position);
-        t
+        (seq, t)
     }
 
     /// The booth's playhead now (each frame; nothing is pushed for it).
@@ -1612,6 +1617,9 @@ impl Hub {
         let mut who: Option<PairedDevice> = None;
         let mut link: Option<u64> = None;
         let mut pusher: Option<Arc<AtomicBool>> = None;
+        // A transport pusher to start once the hello answer is out, from the transport change the
+        // answer carried (see [`Hub::push_transport`]).
+        let mut push_after: Option<(Arc<AtomicBool>, u64)> = None;
         // This connection is a listening PC's (not a recorder's).
         let mut listening = false;
         // The status and mixer feeds pushed on this connection, while on.
@@ -1734,6 +1742,10 @@ impl Hub {
                             json!({"ok": false, "error": "the studio disconnected this PC: it can let it back in from Setup › Network", "away": true}),
                         ),
                         Some(dev) => {
+                            // The transport the answer carries, and its change count: the pusher
+                            // starts from exactly this one, so a change made while the answer is
+                            // on its way (a Record pressed as the recorder connects) is pushed.
+                            let (seq, transport) = self.transport_seq();
                             if who.is_none() {
                                 lock(&self.inner.conns).push((conn, dev.token.clone(), dev.name.clone(), Arc::clone(&out)));
                             }
@@ -1754,12 +1766,7 @@ impl Hub {
                                 link = Some(l);
                                 let flag = Arc::new(AtomicBool::new(false));
                                 pusher = Some(Arc::clone(&flag));
-                                let hub = self.clone();
-                                let out = Arc::clone(&out);
-                                let stop = Arc::clone(stop);
-                                let _ = std::thread::Builder::new()
-                                    .name("freedawm-net-push".into())
-                                    .spawn(move || hub.push_transport(&out, &flag, &stop));
+                                push_after = Some((flag, seq));
                             }
                             let what = if follower {
                                 " as a remote recorder"
@@ -1769,7 +1776,7 @@ impl Hub {
                                 ""
                             };
                             log::info!("network: {} connected from {addr}{what}", dev.name);
-                            let r = json!({"ok": true, "result": {"pc": self.pc_name(), "name": dev.name, "transport": self.transport(), "locked": self.remote_lock()}});
+                            let r = json!({"ok": true, "result": {"pc": self.pc_name(), "name": dev.name, "transport": transport, "locked": self.remote_lock()}});
                             who = Some(dev);
                             Some(r)
                         }
@@ -1892,6 +1899,11 @@ impl Hub {
                 if !write_line(&out, &r) {
                     break;
                 }
+            }
+            // Only after the hello answer: the remote reads that answer first, never an event.
+            if let Some((flag, seen)) = push_after.take() {
+                let (hub, out, stop) = (self.clone(), Arc::clone(&out), Arc::clone(stop));
+                let _ = std::thread::Builder::new().name("freedawm-net-push".into()).spawn(move || hub.push_transport(&out, &flag, &stop, seen));
             }
             if close {
                 break;
@@ -2084,9 +2096,9 @@ impl Hub {
         self.feed_audio(pc, &json!({"input": input, "peaks": peaks, "clips": clips}));
     }
 
-    /// Pushes the booth's transport to one follower whenever it changes (and a tick every 5 s).
-    fn push_transport(&self, out: &Arc<Mutex<TcpStream>>, done: &AtomicBool, stop: &AtomicBool) {
-        let mut seen = lock(&self.inner.transport).0;
+    /// Pushes the booth's transport to one follower whenever it changes from the change `seen`
+    /// (the one its hello answer carried), and a tick every 5 s.
+    fn push_transport(&self, out: &Arc<Mutex<TcpStream>>, done: &AtomicBool, stop: &AtomicBool, mut seen: u64) {
         loop {
             let next = {
                 let t = lock(&self.inner.transport);
@@ -2703,5 +2715,36 @@ pub fn read_events(addr: SocketAddr, path: &str, timeout: Duration, mut until: i
 impl TransportState {
     pub fn recording(self) -> bool {
         self == TransportState::Recording
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transport_change_made_while_the_hello_answer_is_out_is_pushed() {
+        let hub = Hub::new(NetConfig::default(), None);
+        // What a recorder's hello answer carries: the booth stopped.
+        let (seen, said) = hub.transport_seq();
+        assert_eq!(said.state, TransportState::Stopped);
+        // Record is pressed before that connection's pusher has started.
+        hub.set_transport(BoothTransport { state: TransportState::Recording, take: 7, ..said });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let out = Arc::new(Mutex::new(listener.accept().unwrap().0));
+        let (done, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let pusher = {
+            let (hub, out, done, stop) = (hub.clone(), Arc::clone(&out), Arc::clone(&done), Arc::clone(&stop));
+            std::thread::spawn(move || hub.push_transport(&out, &done, &stop, seen))
+        };
+        client.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((v["event"].as_str(), v["params"]["take"].as_u64()), (Some("transport"), Some(7)), "the Record reaches the recorder: {line}");
+        done.store(true, Ordering::SeqCst);
+        hub.inner.transport_changed.notify_all();
+        pusher.join().unwrap();
     }
 }
