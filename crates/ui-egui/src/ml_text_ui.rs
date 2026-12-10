@@ -505,12 +505,10 @@ mod tests {
             let ctx = egui::Context::default();
             let mut h = 0.0;
             for _ in 0..2 {
-                let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let top = ui.cursor().top();
-                        song_options(ui, d, "1:1");
-                        h = ui.cursor().top() - top;
-                    });
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let top = ui.cursor().top();
+                    song_options(ui, d, "1:1");
+                    h = ui.cursor().top() - top;
                 });
             }
             h
