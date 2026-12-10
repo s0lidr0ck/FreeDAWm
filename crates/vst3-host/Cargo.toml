@@ -41,6 +41,10 @@ harness = false
 name = "messages_main_thread"
 harness = false
 
+[[test]]
+name = "chord_tool_main_thread"
+harness = false
+
 # Opens a real installed plugin's editor and saves its picture: run with `-- --ignored`.
 [[test]]
 name = "editor_capture"
