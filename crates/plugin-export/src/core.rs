@@ -15,7 +15,7 @@
 
 use crate::Export;
 use soundcraft_dsp::analysis::Analysis;
-use soundcraft_dsp::{MidiOut, MidiOutEvent, ParamInfo, Plugin, PluginInfo, Taper, Transport, Unit};
+use soundcraft_dsp::{MidiOut, MidiOutEvent, ParamInfo, Plugin, PluginInfo, SampleSource, Taper, Transport, Unit};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -43,6 +43,11 @@ const MAX_STATE: usize = 16 << 20;
 /// preset, no editor state".
 pub const UI_MAGIC: &[u8; 4] = b"FDUI";
 
+/// After the editor's trailer: the files loaded for the engine (Amp's impulse responses), as a
+/// count and (asset key, path) pairs of long strings. A trailer without it (an older build's)
+/// loads as "no files".
+pub const ASSETS_MAGIC: &[u8; 4] = b"FDAS";
+
 /// What the editor keeps about the module beyond its parameters, as FreeDAWm keeps it on the
 /// module (`Insert::preset`, `Insert::state`, `Insert::memory`), saved with the plug-in's state.
 /// Only the host's main/UI thread touches it (never the audio thread).
@@ -54,6 +59,21 @@ pub struct UiMemory {
     pub state: Option<String>,
     /// The derived-parameter memory (Dist's per-circuit knobs).
     pub memory: BTreeMap<String, f32>,
+    /// Files the engine works from, by asset key (Amp's impulse response per amp: `ir0`..), as
+    /// FreeDAWm keeps them on the module (`Insert::assets`); loaded again with the state.
+    pub assets: BTreeMap<String, String>,
+}
+
+/// Files loaded for the engine ([`Shared::set_user_asset`]): made ready on the main thread,
+/// swapped in by the audio thread before its next block.
+#[derive(Default)]
+struct UserAssets {
+    /// Waiting for the audio thread (it reads them, never drops them).
+    pending: Vec<(String, Arc<dyn SampleSource>)>,
+    /// What the engine was last handed, per key, and every asset it was handed since the last
+    /// activation: kept alive here, so the audio thread never frees one.
+    current: BTreeMap<String, Arc<dyn SampleSource>>,
+    retired: Vec<Arc<dyn SampleSource>>,
 }
 
 /// The live values an editor shows, published by the audio thread after every block (atomics:
@@ -268,6 +288,9 @@ pub struct Shared {
     analysis: Mutex<Option<Arc<Analysis>>>,
     /// The editor's part of the state (main/UI thread only).
     ui: Mutex<UiMemory>,
+    /// Loaded files for the engine (see [`UserAssets`]); `assets_fresh` while some wait.
+    user_assets: Mutex<UserAssets>,
+    assets_fresh: AtomicBool,
     /// Edits from the editor for the host (CLAP output events).
     pub edits: EditQueue,
     /// The engine's own state (`Plugin::save_state` / `load_state`; empty: the engine's
@@ -318,6 +341,8 @@ impl Shared {
             meters: Meters::default(),
             analysis: Mutex::new(None),
             ui: Mutex::new(UiMemory::default()),
+            user_assets: Mutex::new(UserAssets::default()),
+            assets_fresh: AtomicBool::new(false),
             edits: EditQueue::new(4096),
             engine_state: Mutex::new(Vec::new()),
             prepared: Mutex::new(Prepared::default()),
@@ -658,7 +683,49 @@ impl Shared {
             push_long(&mut out, k.as_bytes());
             out.extend_from_slice(&v.to_le_bytes());
         }
+        out.extend_from_slice(ASSETS_MAGIC);
+        out.extend_from_slice(&u32::try_from(ui.assets.len()).unwrap_or(0).to_le_bytes());
+        for (k, path) in &ui.assets {
+            push_long(&mut out, k.as_bytes());
+            push_long(&mut out, path.as_bytes());
+        }
         out
+    }
+
+    /// Loads `path` (or, with `None`, goes back to the built-in) as the engine's asset `key`
+    /// (Amp: `ir0`..`ir6`): read and made ready here, at the engine's sample rate, handed to
+    /// the audio thread for its next block, and its path kept in the state. Main thread. A file
+    /// that cannot be read or decoded changes nothing.
+    pub fn set_user_asset(&self, key: &str, path: Option<&str>) -> Result<(), String> {
+        let rate = f64::from(self.sample_rate());
+        let asset = match path {
+            Some(p) => Some(crate::irs::user_impulse(p, rate)?),
+            None if self.export.id == "fs_amp" => crate::irs::amp_assets(rate).into_iter().find(|(k, _)| *k == key).map(|(_, a)| a),
+            None => None,
+        };
+        self.edit_ui_memory(|m| match path {
+            Some(p) => {
+                m.assets.insert(key.to_string(), p.to_string());
+            }
+            None => {
+                m.assets.remove(key);
+            }
+        });
+        if let Some(a) = asset {
+            let mut u = self.user_assets.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.assets_fresh.load(Ordering::Acquire) {
+                u.pending.clear();
+            }
+            // What no engine holds any more is freed here, on this thread.
+            u.retired.retain(|a| Arc::strong_count(a) > 1);
+            u.pending.retain(|(k, _)| k != key);
+            u.pending.push((key.to_string(), Arc::clone(&a)));
+            if let Some(old) = u.current.insert(key.to_string(), a) {
+                u.retired.push(old);
+            }
+            self.assets_fresh.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Restores a [`Shared::save_state`] blob: every parameter it names (unknown ones are
@@ -703,9 +770,19 @@ impl Shared {
         } else {
             return None;
         };
+        let files = ui.assets.clone();
         *self.ui.lock().unwrap_or_else(PoisonError::into_inner) = ui;
         for (i, v) in values.into_iter().enumerate() {
             self.store(i, v);
+        }
+        // The files the state names, made ready again (a missing one keeps its path, so it
+        // loads once the file is back, and the built-in plays meanwhile).
+        for (key, path) in &files {
+            if self.set_user_asset(key, Some(path)).is_err() {
+                self.edit_ui_memory(|m| {
+                    m.assets.insert(key.clone(), path.clone());
+                });
+            }
         }
         self.set_engine_state(engine_state.clone());
         self.generation.fetch_add(1, Ordering::Release);
@@ -727,7 +804,23 @@ fn read_ui(r: &mut Reader) -> Option<UiMemory> {
             memory.insert(k, v);
         }
     }
-    Some(UiMemory { preset, state: (!state.is_empty()).then_some(state), memory })
+    // The loaded files: a section of their own after the trailer (older trailers end before
+    // it); anything else after the trailer must be a whole such section.
+    let mut assets = BTreeMap::new();
+    if r.pos != r.data.len() {
+        if r.take(4)? != ASSETS_MAGIC {
+            return None;
+        }
+        for _ in 0..usize::try_from(r.u32()?).ok()?.min(MAX_ENTRIES) {
+            let k = String::from_utf8_lossy(r.long()?).into_owned();
+            let path = String::from_utf8_lossy(r.long()?).into_owned();
+            assets.insert(k, path);
+        }
+        if r.pos != r.data.len() {
+            return None;
+        }
+    }
+    Some(UiMemory { preset, state: (!state.is_empty()).then_some(state), memory, assets })
 }
 
 fn push_long(out: &mut Vec<u8>, b: &[u8]) {
@@ -900,9 +993,24 @@ impl Engine {
         let Some(mut dsp) = soundcraft_dsp::create(self.shared.export.id) else { return false };
         dsp.set_offline(self.offline);
         dsp.prepare(sr as f32, mb, ch);
-        if self.shared.export.id == "fs_amp" {
-            for (key, asset) in crate::irs::amp_assets(f64::from(sr as f32)) {
-                dsp.set_asset(key, Some(asset));
+        // Every asset the engine is handed is also kept in the shared store (the built-in ones
+        // too), so one it lets go of is never freed on the audio thread. Files loaded for it are
+        // made ready again at this rate (the old engine is gone: nothing it held is in use).
+        {
+            let mut u = self.shared.user_assets.lock().unwrap_or_else(PoisonError::into_inner);
+            *u = UserAssets::default();
+            self.shared.assets_fresh.store(false, Ordering::Release);
+            if self.shared.export.id == "fs_amp" {
+                for (key, asset) in crate::irs::amp_assets(f64::from(sr as f32)) {
+                    dsp.set_asset(key, Some(Arc::clone(&asset)));
+                    u.retired.push(asset);
+                }
+            }
+            for (key, path) in self.shared.ui_memory().assets {
+                if let Ok(a) = crate::irs::user_impulse(&path, f64::from(sr as f32)) {
+                    dsp.set_asset(&key, Some(Arc::clone(&a)));
+                    u.current.insert(key, a);
+                }
             }
         }
         // The engine's own state (CleanQ, CopyQ): its `load_state` also takes in what
@@ -1062,6 +1170,18 @@ impl Engine {
             p.fresh = false;
             dsp.set_prepared_state(&p.data);
         }
+        // Files loaded since the last block (made ready on the main thread; the shared copy
+        // keeps every one alive, so nothing is freed here).
+        if self.shared.assets_fresh.load(Ordering::Acquire)
+            && let Ok(u) = self.shared.user_assets.try_lock()
+        {
+            for (key, a) in &u.pending {
+                dsp.set_asset(key, Some(Arc::clone(a)));
+            }
+            self.shared.assets_fresh.store(false, Ordering::Release);
+        }
+        // (the shared store still holds each one: letting go here frees nothing)
+        while dsp.take_released_asset().is_some() {}
         // Actions asked for since the last block.
         let mut asked = self.shared.actions.swap(0, Ordering::AcqRel);
         while asked != 0 {
@@ -1311,11 +1431,14 @@ mod tests {
         let other = Shared::new(&EXPORTS[1]).unwrap();
         assert_eq!(other.load_state(&blob), None, "another plug-in's state");
         // The editor's trailer starts where a blob from before it ended: that prefix loads.
+        // So does one that ends before the loaded files' section (an older build's trailer).
         let v1 = blob.windows(4).rposition(|w| w == UI_MAGIC).unwrap();
-        for cut in (0..blob.len()).filter(|c| *c != v1) {
+        let v2 = blob.windows(4).rposition(|w| w == ASSETS_MAGIC).unwrap();
+        for cut in (0..blob.len()).filter(|c| *c != v1 && *c != v2) {
             assert_eq!(t.load_state(&blob[..cut]), None, "truncated at {cut}");
         }
         assert_eq!(t.load_state(&blob[..v1]), Some(vec![1, 2, 3]));
+        assert_eq!(t.load_state(&blob[..v2]), Some(vec![1, 2, 3]));
         let mut newer = blob.clone();
         newer[4] = 2;
         assert_eq!(t.load_state(&newer), None);
@@ -1328,6 +1451,7 @@ mod tests {
             preset: "Klon Noon".into(),
             state: Some("eyJ0YWIiOjF9".into()),
             memory: [("drive.0".to_string(), 0.25f32), ("tone.3".to_string(), -1.5)].into_iter().collect(),
+            assets: BTreeMap::new(),
         };
         s.edit_ui_memory(|m| *m = ui.clone());
         let blob = s.save_state(&[]);
@@ -1338,6 +1462,96 @@ mod tests {
         let v1 = blob.windows(4).rposition(|w| w == UI_MAGIC).unwrap();
         assert!(t.load_state(&blob[..v1]).is_some());
         assert_eq!(t.ui_memory(), UiMemory::default());
+    }
+
+    /// A WAV file of 32-bit float mono samples.
+    fn write_wav(path: &std::path::Path, rate: u32, samples: &[f32]) {
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 4).to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        b.extend_from_slice(&data);
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// Amp through its IR cabinet: the output of `blocks` blocks of a test tone.
+    fn amp_through(engine: &mut Engine, blocks: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        for b in 0..blocks {
+            for ch in 0..2 {
+                let input = engine.input_mut(ch).unwrap();
+                for (i, s) in input.iter_mut().enumerate() {
+                    *s = (((b * 256 + i) as f32) * 0.05).sin() * 0.3;
+                }
+            }
+            engine.run(256, false, false);
+            out.extend_from_slice(engine.output(0).unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn a_loaded_impulse_response_reaches_the_engine_and_the_state() {
+        use soundcraft_dsp::plugins::fs::amp::amp_engine_dsp::{Role, param};
+        use soundcraft_dsp::plugins::fs::amp::{AMP_PARAMS, IR_KEYS};
+        let dir = std::env::temp_dir().join(format!("plugin-export-ir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dirac.wav");
+        let mut ir = vec![0.0f32; 480];
+        ir[0] = 1.0;
+        write_wav(&file, 48_000, &ir);
+        let path = file.display().to_string();
+
+        let export = crate::export("fs_amp").unwrap();
+        let s = Shared::new(export).unwrap();
+        // The first amp, its cabinet on IR.
+        let cab = param(0, Role::Cab).and_then(|i| AMP_PARAMS.get(i)).unwrap();
+        let ci = s.index_of_name(cab.id).unwrap();
+        s.set_from_outside(ci, 1.0);
+        let mut e = Engine::new(Arc::clone(&s));
+        assert!(e.activate(48_000.0, 256, 2));
+        let built_in = amp_through(&mut e, 40);
+
+        // A bad file changes nothing.
+        assert!(s.set_user_asset(IR_KEYS[0], Some(&dir.join("missing.wav").display().to_string())).is_err());
+        assert!(s.ui_memory().assets.is_empty());
+
+        // The file plays from the next block on and is in the state.
+        s.set_user_asset(IR_KEYS[0], Some(&path)).unwrap();
+        let mut fresh = Engine::new(Arc::clone(&s));
+        assert!(fresh.activate(48_000.0, 256, 2));
+        let reference = amp_through(&mut fresh, 40);
+        let mut again = Engine::new(Arc::clone(&s));
+        assert!(again.activate(48_000.0, 256, 2));
+        s.set_user_asset(IR_KEYS[0], Some(&path)).unwrap();
+        let swapped = amp_through(&mut again, 40);
+        assert!(reference != built_in, "the file's response sounds different from the built-in");
+        assert_eq!(swapped, reference, "loaded while running, it plays as when loaded first");
+        assert_eq!(s.ui_memory().assets.get(IR_KEYS[0]), Some(&path));
+
+        // Saved and restored: a new instance plays the file.
+        let blob = s.save_state(&[]);
+        let t = Shared::new(export).unwrap();
+        assert!(t.load_state(&blob).is_some());
+        assert_eq!(t.ui_memory().assets.get(IR_KEYS[0]), Some(&path));
+        let mut restored = Engine::new(Arc::clone(&t));
+        assert!(restored.activate(48_000.0, 256, 2));
+        assert_eq!(amp_through(&mut restored, 40), reference);
+
+        // Back to the built-in.
+        s.set_user_asset(IR_KEYS[0], None).unwrap();
+        assert!(s.ui_memory().assets.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

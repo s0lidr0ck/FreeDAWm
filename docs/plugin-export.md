@@ -21,8 +21,8 @@ The fifth group is the instruments: **Burley** (`subtractive_synth`), **Steeple*
 The plug-in side of both formats is written here by hand: no plug-in framework, no SDK files.
 The VST3 interfaces are declared in `src/vst3.rs` from the SDK's documented ABI; CLAP uses the
 `clap-sys` bindings FreeDAWm's CLAP host already uses. The 17 FireStation effects,
-Rez, Lull, Sprawl, Keel, Heft and the four meters (Spectrum, Loudness Meter, Phase Meter, Tuner)
-open **FreeDAWm's own editors** inside the DAW (see [Editors](#editors)); the others show the host's generic
+Rez, Lull, Sprawl, Keel, Heft, Plumb (`autopitch`), Shale and the four meters (Spectrum,
+Loudness Meter, Phase Meter, Tuner) open **FreeDAWm's own editors** inside the DAW (see [Editors](#editors)); the others show the host's generic
 parameter controls until their editor is wired (one line each, `EDITORS` in `src/editor.rs`).
 
 ## Building
@@ -194,7 +194,7 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   | LevelUp | the IN/OUT pair through a link group; reference tracks (`set_asset` `ref0`..`ref3`, decoded by the app from session audio) | unlinked: an instance with Role IN or OUT behaves as Off (no pair); no reference can be loaded, so the reference slots and Ref Slot do nothing (a file chosen in the editor could feed them later) |
   | Shale | link groups (bleed handling across a kit) | unlinked: each instance gates on its own (sidechain and MIDI out work) |
   | CleanQ | its ceiling, edited in its editor (session state) | works from the ceiling in the plug-in's state (saved in the blob); the editor will set it |
-  | Amp | impulse responses chosen in the app | two of the app's IRs compiled in (see below) |
+  | Amp | impulse responses chosen in the app | two of the app's IRs compiled in (see below); the editor's Load IR… loads a file per amp |
   | Burley, Steeple | — | everything (sounds come from code) |
   | Cicada | a user wavetable drawn in its editor (`set_asset`, prepared) | its thirteen built-in banks (made in code); no user table yet |
   | Lift | the sample (`set_sample`, session audio) | **silent**: no sample can be loaded until the editor offers a file |
@@ -222,8 +222,8 @@ table). They come from `soundcraft-editors` (the editors split out of the app's 
 without the app's engine, playback, networking or ML); everything that touches it is
 `src/editor.rs`.
 
-- **Which plug-ins**: `EDITORS` in `src/editor.rs` (26 plug-ins: the 17 FireStation effects, Rez, Lull, Sprawl, Keel, Heft, Spectrum, Loudness
-  Meter, Phase Meter, Tuner). Adding one
+- **Which plug-ins**: `EDITORS` in `src/editor.rs` (28 plug-ins: the 17 FireStation effects, Rez, Lull, Sprawl, Keel, Heft, Spectrum, Loudness
+  Meter, Phase Meter, Tuner, Plumb, Shale). Adding one
   whose editor is on `EditorHost` is one line there; the others return no view (VST3
   `createView` gives null, CLAP has no `gui` extension) and hosts show generic controls.
 - **VST3**: `IEditController::createView("editor")` returns an `IPlugView` (with
@@ -246,7 +246,9 @@ without the app's engine, playback, networking or ML); everything that touches i
   allocates for it. Host automation and host-side changes land in the same store and the editor
   reads it every frame, so dials follow automation.
 - **Editor actions** (a meter's Reset, …) go to the engine through `Shared::request_action`
-  and run before its next block.
+  and run before its next block. The editor's own bypass (Plumb's header) is the plug-in's
+  `bypass` parameter, one host-recorded edit; engines without one ignore it. Cross-track links
+  (Shale's Kit Link) show inactive (`links()` is false).
 - **Meters, readouts and analysis** are published by the audio thread through atomics (running
   peaks, gain reduction, the engine's readouts) and the engine's own lock-free `Analysis`
   handle, the same values FreeDAWm's editors read.
@@ -255,9 +257,19 @@ without the app's engine, playback, networking or ML); everything that touches i
   `~/Library/Application Support/FreeDAWm`, `%APPDATA%\FreeDAWm`), the same files, so presets
   are shared with the app. The current preset name, the editor's state and memory slots are kept
   in the plug-in state (an `FDUI` trailer after the engine state; older states load).
-- **Not in the plug-in (yet)**: file dialogs (Amp's "Load IR" says so in the editor's status
-  line), editor actions that need a FreeDAWm session, and the editor size/scale are not saved
-  (the host's scale is applied on open).
+- **Files.** The editors' open dialogs are `rfd`'s, as in the app (modal on the editor's
+  thread; on Linux the desktop portal through a `dlopen`ed libdbus, else zenity; with neither
+  the status line says so). Amp's Load IR… decodes the file there (`irs::user_impulse`, any
+  format FreeDAWm reads, first channel, `ImpulseAsset` at the engine's rate, as `mix.module_ir`
+  does), hands it to the audio thread (`Shared::set_user_asset`: a pending list taken with
+  `try_lock` before the next block; every asset the engine was handed stays held by `Shared`,
+  so the audio thread never frees one) and turns that amp's Cabinet to IR as one host-recorded
+  edit. The paths are kept in the state (an `FDAS` section after the `FDUI` trailer; older
+  states load) and loaded again on restore and on every activation; a missing file keeps its
+  path and the built-in cabinet plays.
+- **Not in the plug-in (yet)**: editor actions that need a FreeDAWm session, sample loading
+  for Lift and Pantry, and the editor size/scale are not saved (the host's scale is applied on
+  open).
 
 ## Tests
 

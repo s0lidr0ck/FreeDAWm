@@ -6386,6 +6386,7 @@ version = "0.12.0"
 dependencies = [
  "clap-sys",
  "egui",
+ "rfd",
  "serde_json",
  "soundcraft-audio-io",
  "soundcraft-clap-host",

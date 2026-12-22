@@ -75,11 +75,13 @@ Then rescan plug-ins in your DAW. They appear under the vendor "FreeDAWm".
 Good to know
 ------------
 
-- The FireStation effects (Comp … Vint), Rez, Lull, Sprawl, Keel, Heft, Spectrum, Loudness
-  Meter, Phase Meter and Tuner open the same editor window as in FreeDAWm. The other plug-ins
+- The FireStation effects (Comp … Vint), Rez, Lull, Sprawl, Keel, Heft, Plumb, Shale,
+  Spectrum, Loudness Meter, Phase Meter and Tuner open the same editor window as in FreeDAWm. The other plug-ins
   show your DAW's own generic controls for now.
 - Your user presets are saved in FreeDAWm's preset folder, so they show up in FreeDAWm too.
-- Amp's "Load IR" file picker is not available in the plug-in yet.
+- Amp's "Load IR…" loads your own impulse response files (WAV or AIFF); the project
+  remembers the file's location, so keep the file where it is. On Linux the file dialog needs
+  xdg-desktop-portal (standard on GNOME/KDE) or zenity.
 - On Linux the editors need a working OpenGL/Vulkan driver (Mesa is fine).
 - The FireStation plug-ins (Comp … Vint, CleanQ, CopyQ, LevelUp, Shale) have a Bypass parameter,
   which DAWs use as their bypass switch; for the others use your DAW's own bypass.

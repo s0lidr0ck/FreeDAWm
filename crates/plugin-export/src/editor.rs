@@ -61,6 +61,8 @@ pub const EDITORS: &[&str] = &[
     "loudness",
     "phase_meter",
     "tuner",
+    "autopitch",
+    "fs_shale",
 ];
 
 /// The module id the editor's snapshot carries (a plug-in has one module).
@@ -161,6 +163,17 @@ fn refresh(ins: &mut Insert, shared: &Shared) {
     }
     ins.state = ui.state;
     ins.memory = ui.memory;
+    ins.assets = ui.assets;
+}
+
+/// Whether rfd has a dialog to show: always on Windows and macOS; on Linux the desktop portal
+/// (on the session bus) or zenity.
+fn file_dialog_available() -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    let on_path = |name: &str| std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(name).is_file()));
+    std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || on_path("zenity")
 }
 
 /// The editor's [`EditorHost`]: the shared store, and the shell's link to the host.
@@ -287,8 +300,31 @@ impl EditorHost for PlugHost {
         }
     }
 
-    fn load_impulse(&mut self, _host: &Host, _amp: usize, _path: &str) {
-        self.status("Loading an impulse response file is not available in the plug-in yet".into());
+    /// The module's own bypass (Plumb's header): the plug-in's bypass parameter, one edit the
+    /// host records. Engines without one (the host bypasses them itself) ignore it.
+    fn set_bypass(&mut self, host: &Host, on: bool) {
+        if let Some(name) = self.shared.bypass_index().and_then(|b| self.shared.info.params.get(b)).map(|p| p.id) {
+            self.set_params(host, &[(name, if on { 1.0 } else { 0.0 })]);
+        }
+    }
+
+    /// Amp's Load IR…: the file is decoded and made ready here (the editor's thread, never the
+    /// audio thread), handed to the engine for its next block and kept in the plug-in's state;
+    /// the amp's Cabinet goes to IR, one edit the host records, as in FreeDAWm.
+    fn load_impulse(&mut self, host: &Host, amp: usize, path: &str) {
+        use soundcraft_dsp::plugins::fs::amp::amp_engine_dsp::{Role, param};
+        use soundcraft_dsp::plugins::fs::amp::{AMP_PARAMS, IR_KEYS};
+        let Some(key) = IR_KEYS.get(amp) else { return };
+        match self.shared.set_user_asset(key, Some(path)) {
+            Ok(()) => {
+                if let Some(cab) = param(amp, Role::Cab).and_then(|i| AMP_PARAMS.get(i)) {
+                    self.set_params(host, &[(cab.id, 1.0)]);
+                }
+                let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+                self.status(format!("Impulse response loaded: {name}"));
+            }
+            Err(err) => self.status(format!("Could not load the impulse response: {err}")),
+        }
     }
 
     fn live_module(&self, _host: &Host) -> Option<Insert> {
@@ -313,9 +349,23 @@ impl EditorHost for PlugHost {
         self.status = (!msg.is_empty()).then(|| (msg, Instant::now()));
     }
 
-    fn pick_open(&mut self, _purpose: &str, _exts: &[&str]) -> Option<String> {
-        self.status("File dialogs are not available in the plug-in yet".into());
-        None
+    /// The system's open-file dialog (rfd, as the app uses it), modal on the editor's thread.
+    /// On Linux it asks the desktop portal, then zenity; with neither there is no dialog, and the
+    /// status line says so.
+    fn pick_open(&mut self, purpose: &str, exts: &[&str]) -> Option<String> {
+        let title = match purpose {
+            "mix.module_ir" => "Load Impulse Response",
+            _ => "Open File",
+        };
+        let mut dialog = rfd::FileDialog::new().set_title(title);
+        if !exts.is_empty() {
+            dialog = dialog.add_filter("Supported files", exts);
+        }
+        let picked = dialog.pick_file();
+        if picked.is_none() && !file_dialog_available() {
+            self.status("No file dialog on this system: install xdg-desktop-portal (or zenity) to load files".into());
+        }
+        picked.map(|p| p.display().to_string())
     }
 
     fn take_script_tab(&mut self, _host: &Host) -> Option<String> {
@@ -637,6 +687,58 @@ mod tests {
         }
         for id in EDITORS {
             assert!(soundcraft_editors::editor_kit::standalone::PLUGINS.contains(id), "{id} is not a standalone editor");
+        }
+    }
+
+    /// The editor's bypass is the bypass parameter, recorded by the host as one edit; an
+    /// engine without one ignores it.
+    #[test]
+    fn the_editor_bypass_is_the_bypass_parameter() {
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<(char, usize, f32)>>);
+        impl Link for Seen {
+            fn begin(&self, i: usize) {
+                self.0.lock().unwrap().push(('b', i, 0.0));
+            }
+            fn perform(&self, i: usize, v: f32) {
+                self.0.lock().unwrap().push(('p', i, v));
+            }
+            fn end(&self, i: usize) {
+                self.0.lock().unwrap().push(('e', i, 0.0));
+            }
+        }
+        for id in ["fs_shale", "autopitch"] {
+            let shared = Shared::new(crate::export(id).unwrap()).unwrap();
+            let seen = Arc::new(Seen::default());
+            let mut ph = PlugHost {
+                ins: snapshot(&shared),
+                shared: Arc::clone(&shared),
+                link: seen.clone(),
+                gestures: ParamGestures::default(),
+                dirty: None,
+                status: None,
+                presets: None,
+            };
+            let ins = ph.ins.clone();
+            let host = Host {
+                track: soundcraft_model::TrackId(0),
+                ins: &ins,
+                info: shared.info,
+                meters: None,
+                sr: 48_000.0,
+                rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0)),
+                session: Arc::new(soundcraft_model::Session::default()),
+            };
+            ph.set_bypass(&host, true);
+            match shared.bypass_index() {
+                Some(b) => {
+                    assert_eq!(shared.value(b), 1.0, "{id}");
+                    assert_eq!(*seen.0.lock().unwrap(), vec![('b', b, 0.0), ('p', b, 1.0), ('e', b, 0.0)], "{id}");
+                    ph.set_bypass(&host, false);
+                    assert_eq!(shared.value(b), 0.0, "{id}");
+                }
+                None => assert!(seen.0.lock().unwrap().is_empty(), "{id}"),
+            }
         }
     }
 

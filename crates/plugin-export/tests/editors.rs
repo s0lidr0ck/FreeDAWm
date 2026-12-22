@@ -184,10 +184,19 @@ mod linux {
         let t = Instant::now();
         loop {
             pump(ed, 50);
-            if let Some(p) = ed.capture().filter(|p| colours(p) >= 24) {
-                // Two more frames, so the picture is settled (fonts, first layout).
-                pump(ed, 150);
-                return ed.capture().unwrap_or(p);
+            if let Some(mut p) = ed.capture().filter(|p| colours(p) >= 24) {
+                // Settled: the same picture twice running, several frames apart (fonts, first
+                // layout, and a busy machine that draws late). An editor that never holds still
+                // (a running animation) gives its picture after a while.
+                let since = Instant::now();
+                loop {
+                    pump(ed, 150);
+                    let Some(q) = ed.capture() else { return p };
+                    if q == p || since.elapsed() > Duration::from_secs(10) {
+                        return q;
+                    }
+                    p = q;
+                }
             }
             assert!(t.elapsed() < Duration::from_secs(30), "{what}: the editor never drew");
         }
@@ -365,16 +374,25 @@ mod linux {
         );
 
         // Host automation: another value redraws the dial, the old one restores it.
-        // Live displays (levels, spectra) fed by the run above decay first: a second of silence.
+        // Live displays (levels, spectra, holds) fed by the run above decay first: silence, a
+        // second at a time, until the picture holds still.
         let quiet = |p: &mut dyn Plugin, ed: &mut dyn PluginEditor| {
-            let mut block = vec![vec![0.0f32; BLOCK]; 2];
-            for _ in 0..(RATE as usize / BLOCK) {
-                p.set_transport(&transport());
-                p.process(&mut block, BLOCK);
-                block.iter_mut().for_each(|c| c.fill(0.0));
+            let mut last: Option<Picture> = None;
+            for _ in 0..20 {
+                let mut block = vec![vec![0.0f32; BLOCK]; 2];
+                for _ in 0..(RATE as usize / BLOCK) {
+                    p.set_transport(&transport());
+                    p.process(&mut block, BLOCK);
+                    block.iter_mut().for_each(|c| c.fill(0.0));
+                }
+                pump(ed, 400);
+                let now = drawn(ed, "quiet");
+                if last.as_ref() == Some(&now) {
+                    return now;
+                }
+                last = Some(now);
             }
-            pump(ed, 400);
-            drawn(ed, "quiet")
+            last.unwrap_or_else(|| drawn(ed, "quiet"))
         };
         let settled = quiet(p.as_mut(), ed.as_mut());
         let info = soundcraft_dsp::plugin_info(e.id).expect("info");
