@@ -6378,6 +6378,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "soundcraft-plugin-window"
+version = "0.12.0"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "log",
+ "objc2 0.6.5",
+ "raw-window-handle",
+ "windows-sys 0.61.2",
+ "x11rb",
+]
+
+[[package]]
 name = "soundcraft-pocket"
 version = "0.12.0"
 dependencies = [

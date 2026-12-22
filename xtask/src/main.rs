@@ -65,6 +65,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("automation", 5),
     ("net", 5),
     ("ui-egui", 6),
+    ("plugin-window", 6),
 ];
 /// Standalone format crates: no workspace dependencies at all (publishable on their own).
 const STANDALONE: &[&str] = &["time", "audio-io", "midi", "video", "dsp", "aaf", "ptx"];

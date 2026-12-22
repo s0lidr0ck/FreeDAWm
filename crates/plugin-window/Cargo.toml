@@ -1,0 +1,48 @@
+[package]
+name = "soundcraft-plugin-window"
+description = "SoundCraft plug-in editor window: runs an egui UI inside a parent window a DAW supplies (VST3 IPlugView / CLAP gui), drawn with wgpu (an isolated unsafe FFI crate)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+egui.workspace = true
+log.workspace = true
+# Default features: every native wgpu backend (Vulkan + GL on Linux, DX12/Vulkan/GL on Windows,
+# Metal on macOS). No winit.
+egui-wgpu = "0.36"
+raw-window-handle = "0.6"
+
+# The X11 child window. `dl-libxcb` (with `allow-unsafe-code`) loads libxcb at run time so the
+# connection has a raw `xcb_connection_t*` for wgpu's Vulkan/EGL surface; `xtest` is for the tests'
+# synthetic input only (and costs nothing at run time).
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "dl-libxcb", "xtest"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+# The isolated unsafe helper crate (craftrules never-crash), like soundcraft-clap-host: this crate
+# opts out of the workspace `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere
+# and allows it solely on the per-OS FFI modules (`src/win.rs`, `src/mac.rs`, `src/x11.rs`) and the
+# wgpu surface creation (`src/gpu.rs`). The rest mirrors `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+# Real X11 windows driven with XTEST (starts an Xvfb when DISPLAY is unset); its own main so it
+# can set DISPLAY before any thread exists and run the cases in order.
+[[test]]
+name = "x11_embed"
+harness = false
