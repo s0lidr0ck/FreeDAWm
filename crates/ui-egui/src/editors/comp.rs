@@ -19,6 +19,7 @@ mod slim;
 mod style_strip;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{
     DialOpts, LabelLayout, PillLook, PillStyle, SelectionStyle, crossover_id, dial, glyph_pill, pill_ex, pill_height, pill_width_ex,
     preset_name_button_ex, segmented_ex, segmented_id, tip,
@@ -164,7 +165,7 @@ impl VstEditor for Editor {
         if self.slim { slim::size(self.slim_h) } else { SIZE }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -207,7 +208,7 @@ impl Editor {
     }
 
     /// `restore`: style first in the C++; here one command sets them all.
-    fn restore(app: &mut SoundApp, host: &Host, v: &Snapshot) {
+    fn restore(app: &mut dyn EditorHost, host: &Host, v: &Snapshot) {
         end_gesture(app);
         set_params(app, host, v);
     }
@@ -218,7 +219,7 @@ impl Editor {
 /// What both layouts do before they paint: the scripted drawer tabs, the 30 Hz timer, and the
 /// preset browser, which covers the whole editor while it is open (then `true`: paint nothing
 /// else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> bool {
     let ed = host.rect;
     if !st.init {
         st.init = true;
@@ -227,7 +228,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
     }
     // `ui.mix.drawer {tab}` (scripts, tests): "Presets" opens the browser; "Lane A".."Lane C"
     // selects the lane on screen, as a press on its mixer header does.
-    if let Some((_, _, tab)) = app.ui.drawer_tab.take_if(|(t, m, _)| *t == host.track && *m == host.ins.id) {
+    if let Some(tab) = app.take_script_tab(host) {
         match tab.as_str() {
             "Presets" => presets::open(app, host, &mut st.presets),
             "Lane A" => st.lane = 0,
@@ -273,7 +274,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
     false
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let ed = host.rect;
     if prelude(st, app, ui, host) {
         return;
@@ -375,7 +376,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
 // The pieces both layouts draw, each in the rectangle its layout gives it.
 
 /// The style picker's pick: the selected lane's circuit, after an Undo snapshot.
-fn pick_style(st: &mut Editor, app: &mut SoundApp, host: &Host, i: usize) {
+fn pick_style(st: &mut Editor, app: &mut dyn EditorHost, host: &Host, i: usize) {
     st.push_undo(host);
     set_params(app, host, &[(lane_param("style", st.lane), i as f32)]);
 }
@@ -399,7 +400,7 @@ fn paint_blurb(ui: &Ui, r: Rect, style: i32, max_rows: usize) {
 }
 
 /// The Parallel / Multiband / Serial switch in `r`; returns the split shown.
-fn split_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) -> i64 {
+fn split_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) -> i64 {
     let split = param(host, "split").round() as i64;
     if let Some(i) =
         segmented_ex(ui, r, "split", &PALETTE, &["Parallel", "Multiband", "Serial"], 1, usize::try_from(split).ok(), SelectionStyle::Filled, false)
@@ -416,7 +417,7 @@ fn split_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Re
 }
 
 /// The crossover bar (A low / B mid / C high) in `r` and its drags.
-fn crossover_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, split: i64) {
+fn crossover_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, split: i64) {
     let xv = crossover::View {
         spec: crossover::Spec { names: ["A  low", "B  mid", "C  high"], default_lo: 0.467, default_hi: 0.42 },
         lo_knob: param(host, "xoverLo"),
@@ -444,7 +445,7 @@ fn crossover_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r
 
 /// One of the style's switches (`variant`, `detMode`) in `r`, its caption under it; nothing when
 /// the style has none.
-fn switch_ui(st: &Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, base: &'static str, v: &CompValues) {
+fn switch_ui(st: &Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, base: &'static str, v: &CompValues) {
     let (label, opts) = model::switch_def(base, v.style);
     if opts.is_empty() {
         return;
@@ -459,7 +460,7 @@ fn switch_ui(st: &Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect,
 }
 
 /// The Auto gain pill in `r`, "matches loudness" under it.
-fn auto_gain_ui(st: &Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn auto_gain_ui(st: &Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     let auto_id = lane_param("autoGain", st.lane);
     let on = param(host, auto_id) > 0.5;
     if small_pill(ui, r, "autoGain", "Auto gain", on, false, None).clicked() {
@@ -472,7 +473,7 @@ fn auto_gain_ui(st: &Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Re
 /// After a recall (`loadPreset`): presets from before Multiband do not mention it; they load in
 /// Parallel at the default crossovers (`fs_presets::fill_missing`, which every other recall path
 /// applies too), joining the recall's undo step.
-fn after_recall(app: &mut SoundApp, host: &Host, params: Option<&serde_json::Map<String, serde_json::Value>>, recalled: bool) {
+fn after_recall(app: &mut dyn EditorHost, host: &Host, params: Option<&serde_json::Map<String, serde_json::Value>>, recalled: bool) {
     if let Some(m) = params {
         let mut filled = m.clone();
         crate::fs_presets::fill_missing(host.info, &mut filled);
@@ -493,7 +494,7 @@ fn after_recall(app: &mut SoundApp, host: &Host, params: Option<&serde_json::Map
 }
 
 /// The header: title, preset strip, Channels, Undo, 1, 2, Bypass.
-fn header_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, header: Rect) {
+fn header_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, header: Rect) {
     let p = ui.painter().clone();
     paint_title(&p, header, "Comp", "Engine", &PALETTE);
     let btn_h = pill_height(PillStyle::Small);
@@ -513,7 +514,7 @@ fn header_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, head
     let chan_r = place_right(&mut row, small_w(ui, chan_text).max(74.0));
     let listen_r = place_right(&mut row, small_w(ui, "Listen"));
     let ahead_r = place_right(&mut row, small_w(ui, "Ahead 10 ms"));
-    let wide = host.session.track(host.track).is_some_and(|t| t.channels() > 2);
+    let wide = app.channels(host) > 2;
     let link_r = wide.then(|| place_right(&mut row, small_w(ui, "Link all")));
 
     // the title claims its own width on the left, the strip centres in what is left
@@ -574,7 +575,7 @@ fn lookahead_pill(v: f32) -> (String, f32) {
 
 /// The header's controls and their gestures: Bypass, the 1 / 2 slots, Undo, Channels and the
 /// preset strip.
-fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, h: &HeaderRects) {
+fn header_controls(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, h: &HeaderRects) {
     let (bypass_r, a_r, b_r, undo_r, chan_r, prev, next, name_r) = (h.bypass, h.slot_1, h.slot_2, h.undo, h.chan, h.prev, h.next, h.name);
     let chan = param(host, "chanMode").round() as i32;
     let chan_text = model::channel_mode_name(chan);
@@ -646,7 +647,7 @@ fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host
 /// A knob (`addKnob` / `attachKnob`): bound to the selected lane, its readout and label from the
 /// model, `pushUndo` on the drag start, stepped knobs snapped to their positions.
 #[allow(clippy::too_many_arguments)]
-fn knob(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, base: &'static str, v: &CompValues, small: bool) {
+fn knob(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, base: &'static str, v: &CompValues, small: bool) {
     knob_laid(st, app, ui, host, r, base, v, small, if small { LabelLayout::Right } else { LabelLayout::Below });
 }
 
@@ -654,7 +655,7 @@ fn knob(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, 
 #[allow(clippy::too_many_arguments)]
 fn knob_laid(
     st: &mut Editor,
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     r: Rect,
@@ -693,7 +694,7 @@ fn knob_laid(
 }
 
 /// The lane mixer (`laneMixer`) and what its gestures do.
-fn mixer(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, split: i64) {
+fn mixer(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, split: i64) {
     let strip =
         |level: &str, on: &str, gr: f32, style: &'static str| lane_mixer::Strip { level: param(host, level), gr, on: param(host, on) > 0.5, style };
     let view = lane_mixer::View {

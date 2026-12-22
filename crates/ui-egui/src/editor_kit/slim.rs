@@ -7,12 +7,12 @@
 //! and merge keys). Conventions: `docs/superpowers/specs/2026-10-21-slim-editors.md`; Comp's slim
 //! layout (`editors/comp/slim.rs`) is the reference.
 
+use super::EditorHost;
 use super::controls::{PillStyle, SelectionStyle, pill_height, segmented_ex};
 use super::family::{self, Family, FamilyState, HeaderRects};
 use super::look::{CAPTION_SIZE, LABEL_SIZE, paint_title};
 use super::palette::{al, rgb};
 use super::{Host, VstPalette};
-use crate::SoundApp;
 use crate::theme::{bold, regular};
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
@@ -94,7 +94,7 @@ pub enum AbPlace {
 /// ([`family::header`]): the same gestures. Returns the y under the header.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn family_header(
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     pal: &VstPalette,

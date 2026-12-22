@@ -13,6 +13,7 @@ mod descriptions;
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, pill_ex, pill_height, segmented_ex};
 use crate::editor_kit::family::{self, Family, FamilyState, HeaderRects};
 use crate::editor_kit::link_cal::{self, CalSpec};
@@ -106,7 +107,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { vec2(DEFAULT_WIDTH, required_height(circuit_of(ins).1.switches.len())) }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -158,7 +159,7 @@ fn plain() -> PillLook {
 /// What both layouts do first: the scripted drawer tabs ("Calibrate" starts the wizard; the slim
 /// layout's "Circuit" opens its menu and "More" its More section) and the preset browser, which
 /// covers the whole editor while it is open (then `true`: paint nothing else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> bool {
     let (_, c) = circuit_of(host.ins);
     match family::take_drawer_tab(app, host, &mut st.fam).as_deref() {
         Some("Calibrate") if !st.cal.active => link_cal::start(app, host, &mut st.cal, &cal_spec(c)),
@@ -176,7 +177,7 @@ fn dial_defs(c: &CircuitDef) -> [(&'static str, &'static str, bool); 4] {
 }
 
 /// One dial in `r` (Level locked while Linked, outside the wizard; the wizard's focus ring).
-fn dial_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Editor, r: Rect, pid: &str, label: &str, small: bool) {
+fn dial_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut Editor, r: Rect, pid: &str, label: &str, small: bool) {
     let linked = pv(host.ins, "link") >= 0.5 && !st.cal.active;
     let v = family::value01(host, pid);
     let text = if pid == "trim" { input_db(v) } else { tenths(v) };
@@ -205,7 +206,7 @@ fn link_text(ins: &Insert, c: &CircuitDef) -> String {
 }
 
 /// The Link and Calibrate pills.
-fn link_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Editor, c: &CircuitDef, link_r: Rect, cal_r: Rect) {
+fn link_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut Editor, c: &CircuitDef, link_r: Rect, cal_r: Rect) {
     let pal = &PALETTE;
     let link_on = if st.cal.active { st.cal.saved_link >= 0.5 } else { pv(host.ins, "link") >= 0.5 };
     if pill_ex(ui, link_r, "link", pal, "Link", link_on, PillStyle::Small, plain()).clicked() {
@@ -228,7 +229,7 @@ fn switch_state(ins: &Insert, pid: &str) -> (usize, &'static str) {
     (sel, desc)
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }
@@ -343,7 +344,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
 
 /// `SwitchRow`: the name, the Segmented after it, the current option's description under it
 /// (textDim, fitted to two lines).
-fn switch_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Editor, r: Rect, label: &str, pid: &str) {
+fn switch_row(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut Editor, r: Rect, label: &str, pid: &str) {
     let pal = &PALETTE;
     let p = ui.painter().clone();
     let row = Rect::from_min_size(r.min, vec2(r.width(), ROW_H));

@@ -14,18 +14,21 @@ pub mod cards;
 pub mod controls;
 pub mod crossover;
 pub mod family;
+pub mod host;
 pub mod icons;
 pub mod link_cal;
 pub mod look;
 pub mod palette;
 pub mod presets;
 pub mod slim;
+pub mod standalone;
 
+pub use host::{EditorHost, GestureEvent, ParamGestures};
 pub use palette::{VstPalette, argb, rgb};
 
 use crate::SoundApp;
 use egui::{Id, Rect, Sense, Ui, Vec2, vec2};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use soundcraft_dsp::PluginInfo;
 use soundcraft_dsp::analysis::LiveValues;
 use soundcraft_mix::StripMeter;
@@ -44,8 +47,15 @@ pub(crate) trait VstEditor: Clone + Default + Send + Sync + 'static {
     const PLUGIN: &'static str;
     /// `setSize`: the default width, and `requiredHeight()` for this state where the VST has one.
     fn size(&self, ins: &Insert) -> Vec2;
-    /// Paints the editor into `host.rect` and handles its gestures.
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>);
+    /// Paints the editor into `host.rect` and handles its gestures, with the whole app at hand.
+    /// By default the editor draws against its [`EditorHost`] ([`Self::draw`]).
+    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+        self.draw(app, ui, host);
+    }
+    /// Paints the editor into `host.rect` and handles its gestures, against any [`EditorHost`]
+    /// (the app, or a plug-in wrapper: see [`standalone`]). An editor that still needs the whole
+    /// app implements [`Self::ui`] instead.
+    fn draw(&mut self, _app: &mut dyn EditorHost, _ui: &mut Ui, _host: &Host<'_>) {}
     /// `keyPressed`: the keys this editor takes from the DAW while hovered.
     fn owns_key(_key: egui::Key, _mods: egui::Modifiers) -> bool {
         false
@@ -55,7 +65,7 @@ pub(crate) trait VstEditor: Clone + Default + Send + Sync + 'static {
 }
 
 /// What an editor needs to know about where it is drawn.
-pub(crate) struct Host<'a> {
+pub struct Host<'a> {
     pub track: TrackId,
     pub ins: &'a Insert,
     pub info: &'static PluginInfo,
@@ -242,76 +252,47 @@ pub fn frame_rect(ctx: &egui::Context, track: TrackId, module: ModuleId) -> Opti
 }
 
 // ---------------------------------------------------------------------------- commands
+//
+// The editors' changes, through their [`EditorHost`] (in the app: commands on the session).
 
-fn report(app: &mut SoundApp, r: Result<(), String>) {
-    if let Err(e) = r {
-        app.ui.status = e;
-    }
+/// A complete change of `list`: one undo step.
+pub(crate) fn set_params(app: &mut dyn EditorHost, host: &Host, list: &[(&str, f32)]) {
+    app.set_params(host, list);
 }
 
-fn params_json(host: &Host, list: &[(&str, f32)], preset: Option<&str>) -> Value {
-    let map: Map<String, Value> = list.iter().map(|(k, v)| ((*k).to_string(), json!(v))).collect();
-    let mut p = json!({"track": host.track.0, "module": host.ins.id.0, "params": map});
-    if let (Some(name), Some(o)) = (preset, p.as_object_mut()) {
-        o.insert("preset".into(), json!(name));
-    }
-    p
-}
-
-/// `mix.module_params`, one undo step.
-pub(crate) fn set_params(app: &mut SoundApp, host: &Host, list: &[(&str, f32)]) {
-    if list.is_empty() {
-        return;
-    }
-    let r = app.run("mix.module_params", params_json(host, list, None)).map(|_| ());
-    report(app, r);
-}
-
-/// `mix.module_params` merged into the open `gesture` (a drag or a wheel burst): one undo step
-/// until [`end_gesture`].
-pub(crate) fn set_params_merged(app: &mut SoundApp, host: &Host, list: &[(&str, f32)], gesture: &str) {
-    if list.is_empty() {
-        return;
-    }
-    let r = app.engine.execute_merged("mix.module_params", &params_json(host, list, None), &host.key(gesture)).map(|_| ()).map_err(|e| e.to_string());
-    report(app, r);
+/// `list` merged into the open `gesture` (a drag or a wheel burst): one undo step until
+/// [`end_gesture`].
+pub(crate) fn set_params_merged(app: &mut dyn EditorHost, host: &Host, list: &[(&str, f32)], gesture: &str) {
+    app.set_params_merged(host, list, gesture);
 }
 
 /// Ends the open gesture: the next change is a new undo step.
-pub(crate) fn end_gesture(app: &mut SoundApp) {
-    app.engine.end_merge();
+pub(crate) fn end_gesture(app: &mut dyn EditorHost) {
+    app.end_gesture();
 }
 
-/// The editor changed the module's stored state: `mix.module_state_edit` with `bytes`, one undo
-/// step.
-pub(crate) fn set_state(app: &mut SoundApp, host: &Host, bytes: &[u8]) {
-    let b64 = soundcraft_model::b64::encode(bytes);
-    let r = app.run("mix.module_state_edit", json!({"track": host.track.0, "module": host.ins.id.0, "state": b64})).map(|_| ());
-    report(app, r);
+/// The editor changed the module's stored state, one undo step.
+pub(crate) fn set_state(app: &mut dyn EditorHost, host: &Host, bytes: &[u8]) {
+    app.set_state(host, bytes, None);
 }
 
-/// `mix.module_state_edit` merged into `gesture`.
-pub(crate) fn set_state_merged(app: &mut SoundApp, host: &Host, bytes: &[u8], gesture: &str) {
-    let b64 = soundcraft_model::b64::encode(bytes);
-    let p = json!({"track": host.track.0, "module": host.ins.id.0, "state": b64});
-    let r = app.engine.execute_merged("mix.module_state_edit", &p, &host.key(gesture)).map(|_| ()).map_err(|e| e.to_string());
-    report(app, r);
+/// The module's stored state merged into `gesture`.
+pub(crate) fn set_state_merged(app: &mut dyn EditorHost, host: &Host, bytes: &[u8], gesture: &str) {
+    app.set_state(host, bytes, Some(gesture));
 }
 
 /// Several changes as ONE undo step: `body` runs with a fresh merge `gesture` open (use the
 /// `*_merged` helpers with it inside), which is closed after.
-pub(crate) fn one_step(app: &mut SoundApp, body: impl FnOnce(&mut SoundApp)) {
-    app.engine.end_merge();
+pub(crate) fn one_step<A: EditorHost + ?Sized>(app: &mut A, body: impl FnOnce(&mut A)) {
+    app.end_gesture();
     body(app);
-    app.engine.end_merge();
+    app.end_gesture();
 }
 
-/// Recalls a preset: `params` and its name through `mix.module_params {preset}`, merged into
-/// `gesture` (so a state change that goes with it joins the same undo step).
-pub(crate) fn recall_preset_merged(app: &mut SoundApp, host: &Host, name: &str, params: &Map<String, Value>, gesture: &str) {
-    let p = json!({"track": host.track.0, "module": host.ins.id.0, "params": params, "preset": name});
-    let r = app.engine.execute_merged("mix.module_params", &p, &host.key(gesture)).map(|_| ()).map_err(|e| e.to_string());
-    report(app, r);
+/// Recalls a preset: `params` and its name, merged into `gesture` (so a state change that goes
+/// with it joins the same undo step).
+pub(crate) fn recall_preset_merged(app: &mut dyn EditorHost, host: &Host, name: &str, params: &Map<String, Value>, gesture: &str) {
+    app.recall_preset(host, name, params, gesture);
     // `setCurrentPreset (name, false)`: the loaded preset starts clean.
     presets::set_dirty(app, host, false);
 }
@@ -323,24 +304,15 @@ pub(crate) fn ui_state(ins: &Insert) -> Map<String, Value> {
     ins.state_bytes().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
-/// `uiState.setProperty`: `entries` merged into the module's `uiState` through
-/// `mix.module_state` (not undoable, as in the C++).
-pub(crate) fn set_ui_state(app: &mut SoundApp, host: &Host, entries: &[(&str, Value)]) {
-    let live = app.engine.session().track(host.track).and_then(|t| t.module(host.ins.id)).map(ui_state);
-    let mut m = live.unwrap_or_else(|| ui_state(host.ins));
-    for (k, v) in entries {
-        m.insert((*k).to_string(), v.clone());
-    }
-    let bytes = Value::Object(m).to_string();
-    let p = json!({"track": host.track.0, "module": host.ins.id.0, "state": soundcraft_model::b64::encode(bytes.as_bytes())});
-    let r = app.run("mix.module_state", p).map(|_| ());
-    report(app, r);
+/// `uiState.setProperty`: `entries` merged into the module's `uiState` (not undoable, as in the
+/// C++).
+pub(crate) fn set_ui_state(app: &mut dyn EditorHost, host: &Host, entries: &[(&str, Value)]) {
+    app.set_ui_state(host, entries);
 }
 
-/// `mix.module_action {action: name}`.
-pub(crate) fn action(app: &mut SoundApp, host: &Host, name: &str) {
-    let r = app.run("mix.module_action", json!({"track": host.track.0, "module": host.ins.id.0, "action": name})).map(|_| ());
-    report(app, r);
+/// A one-shot module action (`mix.module_action {action: name}` in the app).
+pub(crate) fn action(app: &mut dyn EditorHost, host: &Host, name: &str) {
+    app.action(host, name);
 }
 
 /// The module's live values ([`soundcraft_dsp::analysis::Analysis::live`]) while it plays.

@@ -32,7 +32,12 @@ fn defaults_file(app: &SoundApp) -> Option<PathBuf> {
 /// Writes a user preset's file (`body`, as `editor_kit::presets::user_preset_body` makes it).
 /// The one place a user preset is saved. Returns the name it was saved under.
 pub fn write_user(app: &SoundApp, plugin: &str, name: &str, body: &Value) -> Result<String, String> {
-    let dir = user_dir(app, plugin).ok_or("User presets need the desktop app")?;
+    write_user_in(app.preset_dir.as_deref(), plugin, name, body)
+}
+
+/// [`write_user`] under the preset folder `root` (`None`: no user presets).
+pub fn write_user_in(root: Option<&std::path::Path>, plugin: &str, name: &str, body: &Value) -> Result<String, String> {
+    let dir = root.map(|d| d.join(crate::preset_folder_name(plugin))).ok_or("User presets need the desktop app")?;
     let clean = soundcraft_engine::io::sanitize_name(name.trim());
     let clean = if clean.is_empty() { "Preset".to_string() } else { clean };
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

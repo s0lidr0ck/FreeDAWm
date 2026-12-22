@@ -7,7 +7,7 @@
 //! are the full editor's own code.
 
 use super::{Editor, FAMILY, PALETTE, cal_spec, choices, circuit_of, dial_defs, dial_ui, link_text, link_ui, prelude, switch_state};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{PillStyle, SelectionStyle, pill_height, segmented_ex};
 use crate::editor_kit::look::{CAPTION_SIZE, font, paint_background};
 use crate::editor_kit::slim::{self as kit, GAP, MODEL_H, MORE_H, MenuEntry, MenuLook, PAD_X, PAD_Y, ROW_H};
@@ -18,7 +18,7 @@ use soundcraft_dsp::plugins::fs::dist::wrapper as cfg;
 const KNOB: f32 = 60.0;
 const INPUT_KNOB: f32 = 46.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }
@@ -96,7 +96,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
 /// A switch row stacked: its name, then the switch (a menu past four options, each option with its
 /// description; a segmented switch with the description under it otherwise). Returns its bottom.
 #[allow(clippy::too_many_arguments)]
-fn switch_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Editor, x0: f32, w: f32, y: f32, pid: &'static str, label: &str) -> f32 {
+fn switch_row(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut Editor, x0: f32, w: f32, y: f32, pid: &'static str, label: &str) -> f32 {
     let pal = &PALETTE;
     let opts = choices(pid);
     let (sel, desc) = switch_state(host.ins, pid);

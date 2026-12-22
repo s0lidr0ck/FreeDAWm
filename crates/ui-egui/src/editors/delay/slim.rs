@@ -9,7 +9,7 @@ use super::{
     Editor, FAM, PLAIN, TAB_DYNAMICS, TAB_MOTION, TAB_RHYTHM, TAB_SETUP, TAB_STEREO, TAB_TONE, TABS, applies, dial_ctl, effective_bpm, help_text,
     host_bpm, model, tap_ui, tempo_readout,
 };
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{PillStyle, SelectionStyle, led, pill_height, segmented};
 use crate::editor_kit::family::{self, pill_param, segmented_param};
 use crate::editor_kit::look::{CAPTION_SIZE, PANEL_CORNER, font, paint_background, paint_title};
@@ -24,7 +24,7 @@ const MODEL_H: f32 = 28.0;
 const BIG_KNOB: f32 = 64.0;
 const SMALL_KNOB: f32 = 36.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host) {
     let pal = &super::PALETTE;
     let ed = host.rect;
     st.tab = st.tab.min(TABS.len() - 1);
@@ -53,7 +53,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
     let a = applies(ins);
     let style = model(ins, "style");
     let ro = readouts(host);
-    let bpm = effective_bpm(host, ro);
+    let bpm = effective_bpm(app, host, ro);
 
     // ---- 1. header: the title and the preset strip; then Undo, A, B, Bypass
     let head = row(y, ROW_H + 2.0);
@@ -102,7 +102,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
     pill_param(app, ui, host, &mut st.fam, &FAM, cells[2], pal, "reverse", "Reverse", PLAIN);
     pill_param(app, ui, host, &mut st.fam, &FAM, cells[3], pal, "freeze", "Freeze", PLAIN);
     y += pill_height(PillStyle::Small) + 4.0;
-    let text = tempo_readout(param(host, "tempoSrc") < 0.5, host_bpm(host), bpm);
+    let text = tempo_readout(param(host, "tempoSrc") < 0.5, host_bpm(app), bpm);
     p.text(pos2(x0 + w / 2.0, y + 7.0), Align2::CENTER_CENTER, text, font(CAPTION_SIZE, false), pal.text_faint);
     y += 14.0 + GAP;
 
@@ -137,12 +137,12 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
 }
 
 /// The open tab's controls from `r`'s top; returns their bottom.
-fn tab_panel(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, bpm: f32, ro: Option<[f32; 8]>) -> f32 {
+fn tab_panel(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, bpm: f32, ro: Option<[f32; 8]>) -> f32 {
     let pal = &super::PALETTE;
     let (x0, w, y) = (r.left() + 6.0, r.width() - 12.0, r.top());
     let a = applies(host.ins);
     let cell = vec2((w / 3.0).floor(), SMALL_KNOB + 32.0);
-    let dials = |st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, y: f32, list: &[(&str, &str)]| -> Vec<Rect> {
+    let dials = |st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, y: f32, list: &[(&str, &str)]| -> Vec<Rect> {
         let cells = sk::grid(x0, w, y, list.len(), sk::per_row(list.len()), cell, 2.0);
         for ((id, label), c) in list.iter().zip(&cells) {
             dial_ctl(app, ui, host, &mut st.fam, *c, id, label, true, bpm);

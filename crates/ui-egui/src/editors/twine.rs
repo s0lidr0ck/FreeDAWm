@@ -13,6 +13,7 @@ mod display;
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{
     DialOpts, PillLook, PillStyle, SelectionStyle, crossover_id, dial, pill_ex, preset_name_button_ex, segmented_ex, segmented_id, tip,
 };
@@ -150,7 +151,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { SIZE }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -210,13 +211,13 @@ fn panel(p: &egui::Painter, a: Rect) {
 // ============================================================================ the editor
 /// What both layouts do before they paint: the scripted drawer tabs, the 30 Hz timer, and the
 /// preset browser, which covers the whole editor while it is open (then `true`).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> bool {
     let ed = host.rect;
     if !st.init {
         st.init = true;
         st.presets.category = "All".into();
     }
-    if let Some((_, _, tab)) = app.ui.drawer_tab.take_if(|(t, m, _)| *t == host.track && *m == host.ins.id) {
+    if let Some(tab) = app.take_script_tab(host) {
         match tab.as_str() {
             "Presets" => presets::open(app, host, &mut st.presets),
             "More" if st.slim => st.slim_more = true,
@@ -251,7 +252,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
     false
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let ed = host.rect;
     if prelude(st, app, ui, host) {
         return;
@@ -319,7 +320,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
 }
 
 /// The header: TWINE, "clip + limit", the preset name, < >, Undo, Bypass.
-fn header_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, h: Rect) {
+fn header_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, h: Rect) {
     let p = ui.painter().clone();
     tracked_text(&p, Rect::from_min_size(h.min, vec2(70.0, h.height())), Align2::LEFT_CENTER, "TWINE", 15.0, 0.24, true, true, PALETTE.text_bright);
     let sub = Rect::from_min_size(pos2(h.left() + 74.0, h.top()), vec2(110.0, h.height()));
@@ -348,7 +349,7 @@ struct HeaderRects {
 }
 
 /// The header's gestures: Bypass, Undo, < > (`step`, pushing the VST's Undo) and the name.
-fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: &HeaderRects) {
+fn header_controls(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: &HeaderRects) {
     let (bypass_r, undo_r, prev_r, next_r, name_r) = (r.bypass, r.undo, r.prev, r.next, r.name);
 
     let byp = param(host, "bypass") > 0.5;
@@ -381,7 +382,7 @@ fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host
 }
 
 /// The crossover strip (`TwineCrossover`) in `r` and its drags.
-fn crossover_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, strip: Rect) {
+fn crossover_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, strip: Rect) {
     let xv = crossover::View {
         spec: XOVER,
         lo_knob: param(host, "xoverLo"),
@@ -408,7 +409,7 @@ fn crossover_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, s
 
 /// Clip shape (`shape`) or the limiter's character (`character`) in `r`: a pick pushes the VST's
 /// Undo and is one step.
-fn seg_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, id: &'static str) {
+fn seg_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, id: &'static str) {
     let opts: &[&str] = if id == "shape" { &["Hard", "Soft", "Tape"] } else { &["Transparent", "Punchy", "Loud"] };
     let sel = usize::try_from(param(host, id).round() as i64).ok();
     if let Some(i) = segmented_ex(ui, r, id, &PALETTE, opts, 1, sel, SelectionStyle::Filled, true) {
@@ -419,7 +420,7 @@ fn seg_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect
 }
 
 /// Match, Chaff (lit in the clipper's colour) or Multiband in `r`.
-fn toggle_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, id: &'static str) {
+fn toggle_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, id: &'static str) {
     let (text, lit) = match id {
         "match" => ("Match", None),
         "chaff" => ("Chaff", Some(CLIP_COL)),
@@ -458,7 +459,7 @@ fn tooltip(id: &str) -> &'static str {
 }
 
 /// A dial (`attachDial`): `pushUndo` on the drag start, the parameter's own readout.
-fn knob(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, id: &'static str) -> Option<egui::Response> {
+fn knob(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, id: &'static str) -> Option<egui::Response> {
     let info = host.info.params.iter().find(|p| p.id == id)?;
     let value = param(host, id);
     let text = info.format(value);
