@@ -18,19 +18,16 @@ mod slim;
 
 pub use slim::slim_scope_rect;
 
-use crate::SoundApp;
 use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, pill_ex, pill_height};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{CAPTION_SIZE, LABEL_SIZE, TINY_SIZE, paint_background, paint_panel, paint_title};
 use crate::editor_kit::palette::al;
 use crate::editor_kit::presets;
-use crate::editor_kit::{Host, VstEditor, VstPalette, argb, end_gesture, param, run_with, set_params_merged};
+use crate::editor_kit::{Host, VstEditor, VstPalette, argb, end_gesture, param, set_params_merged};
 use crate::theme::{bold, regular};
 use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use soundcraft_dsp::plugins::lull::{Curve, LIVE_GR, LIVE_LEVEL, LIVE_OPEN, LIVE_OUT, LIVE_THRESHOLD};
-use soundcraft_mix::StripMeter;
-use soundcraft_model::{ModuleId, Track};
 use std::collections::VecDeque;
 
 // ============================================================================ layout
@@ -59,7 +56,7 @@ pub const PALETTE: VstPalette = VstPalette::engine_look(argb(ACCENT));
 const GUARD_COLOUR: Color32 = argb(0xFFFF_C46B);
 
 /// A/B and Undo walk every parameter.
-pub(crate) const FAMILY: Family = Family::new("Lull", &[]);
+pub const FAMILY: Family = Family::new("Lull", &[]);
 
 /// The widths of the first row's groups (Threshold, Shape, Time) and the second's (Detector,
 /// Output); each row fills the editor with [`GAP`] between its groups.
@@ -111,7 +108,7 @@ struct Frame {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Editor {
+pub struct Editor {
     init: bool,
     fam: FamilyState,
     /// The scope's history, newest last.
@@ -123,11 +120,11 @@ pub(crate) struct Editor {
     slim_more: bool,
 }
 
-pub(crate) fn draw(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    run_with::<Editor>(app, ui, track, module, meters, |st, app| st.slim = app.ui.slim_editors);
-}
-
 impl VstEditor for Editor {
+    fn set_slim(&mut self, slim: bool) {
+        self.slim = slim;
+    }
+
     const PLUGIN: &'static str = "lull";
 
     fn size(&self, _ins: &soundcraft_model::Insert) -> Vec2 {
@@ -135,7 +132,6 @@ impl VstEditor for Editor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -177,7 +173,7 @@ fn value_text(host: &Host, id: &str) -> String {
 
 /// One dial bound to parameter `id`; `inactive` when it does nothing as things stand.
 #[allow(clippy::too_many_arguments)]
-fn dial_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, big: bool, inactive: bool) {
+fn dial_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, big: bool, inactive: bool) {
     let value_text = value_text(host, id);
     let o =
         DialOpts { label, value_text: &value_text, default: family::default01(host, id), small: !big, hero: big, inactive, ..DialOpts::default() };
@@ -195,7 +191,7 @@ fn inactive(host: &Host, id: &str) -> bool {
 }
 
 /// A row of small dials centred in `r`.
-fn dial_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, dials: &[(&str, &str)]) {
+fn dial_row(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, dials: &[(&str, &str)]) {
     let cell_w = (r.width() / dials.len().max(1) as f32).trunc();
     for (i, (id, label)) in dials.iter().enumerate() {
         let cell = Rect::from_min_size(pos2(r.left() + cell_w * i as f32, r.top()), vec2(cell_w, r.height()));
@@ -210,7 +206,7 @@ fn group_label(p: &egui::Painter, panel: Rect, text: &str) {
 // ---------------------------------------------------------------------------- the header
 
 /// The header's pills in their rectangles: the editor's Undo, A and B, and Listen.
-fn header_pills(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, [undo, a, b, listen]: [Rect; 4]) {
+fn header_pills(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, [undo, a, b, listen]: [Rect; 4]) {
     let pal = &PALETTE;
     let plain = PillLook { tracked: false, ..PillLook::default() };
     let look = PillLook { dimmed: !st.fam.can_undo(), ..plain };
@@ -233,7 +229,7 @@ fn header_pills(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, [
 }
 
 /// The preset strip (previous, the name, next) in its rectangles.
-fn preset_strip_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, [prev, name, next]: [Rect; 3]) {
+fn preset_strip_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, [prev, name, next]: [Rect; 3]) {
     let pal = &PALETTE;
     for (rect, left) in [(prev, true), (next, false)] {
         if family::arrow_pill(ui, rect, ("lull-preset-step", left), pal, left).clicked() {
@@ -252,7 +248,7 @@ fn preset_strip_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host
 
 /// What both layouts do first: the preset browser, which covers the whole editor while it is
 /// open (then `true`: paint nothing else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host) -> bool {
     if !st.init {
         st.init = true;
         st.fam.presets.category = "All".into();
@@ -260,7 +256,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) -> boo
     family::browser(app, ui, host, &PALETTE, &mut st.fam, &FAMILY, "")
 }
 
-fn header_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, header: Rect) {
+fn header_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, header: Rect) {
     let title_w = paint_title(ui.painter(), header, "Lull", "Gate", &PALETTE);
     let h = pill_height(PillStyle::Small);
     let mut right = header.right();
@@ -305,7 +301,7 @@ fn feed_history(st: &mut Editor, host: &Host) -> Option<Frame> {
 /// A drag of the threshold: `to_db` turns the pointer into a level. Returns whether it is hot.
 fn threshold_drag(
     st: &mut Editor,
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     hit: Rect,
@@ -341,7 +337,7 @@ fn threshold_drag(
 
 /// The curve: output level against input level, the threshold as a handle, the live level as a
 /// dot.
-fn curve_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, panel: Rect, now: Option<Frame>) {
+fn curve_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, panel: Rect, now: Option<Frame>) {
     let pal = &PALETTE;
     paint_panel(ui.painter(), panel, 10.0);
     let plot = panel.shrink(12.0);
@@ -389,7 +385,7 @@ fn curve_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, panel
 
 /// The scope: the detector's level and the output over the last seconds, the gain reduction
 /// from the top, and the threshold as a line to drag. `compact`: fewer labels (the slim layout).
-fn scope_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, panel: Rect, now: Option<Frame>, compact: bool) {
+fn scope_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, panel: Rect, now: Option<Frame>, compact: bool) {
     let pal = &PALETTE;
     paint_panel(ui.painter(), panel, 10.0);
     let plot = scope_plot(panel);
@@ -529,7 +525,7 @@ fn panels_of(row: Rect, widths: &[f32]) -> Vec<Rect> {
         .collect()
 }
 
-fn controls_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, row_a: Rect, row_b: Rect) {
+fn controls_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, row_a: Rect, row_b: Rect) {
     let pal = &PALETTE;
     let a = panels_of(row_a, &ROW_A_W);
     let b = panels_of(row_b, &ROW_B_W);
@@ -593,7 +589,7 @@ fn controls_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, ro
     note(ui, bd, "Link: how much each side follows the louder one");
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     // Scripts: `ui.mix.drawer {tab: "Presets"}` opens the browser (the full editor has no other tab).
     let _ = family::take_drawer_tab(app, host, &mut st.fam);
     if prelude(st, app, ui, host) {

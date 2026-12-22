@@ -17,22 +17,17 @@ mod slim;
 
 pub use slim::{slim_band_pos, slim_plot_rect};
 
-use crate::SoundApp;
 use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, pill_ex, pill_height, tip};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{CAPTION_SIZE, LABEL_SIZE, TINY_SIZE, paint_background, paint_panel, paint_title};
 use crate::editor_kit::palette::al;
 use crate::editor_kit::presets;
-use crate::editor_kit::{
-    Host, VstEditor, VstPalette, argb, consume_wheel, end_gesture, juce_wheel_delta_y, param, run_with, set_params, set_params_merged,
-};
+use crate::editor_kit::{Host, VstEditor, VstPalette, argb, consume_wheel, end_gesture, juce_wheel_delta_y, param, set_params, set_params_merged};
 use crate::module_graphs::{GraphKind, SPEC_FFT, freq_to_x, module_streams, x_to_freq};
 use crate::theme::{bold, regular};
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use soundcraft_dsp::plugins::rez::{self as dsp, BAND_GAIN_DB, BAND_IDS, BAND_Q, BANDS, Band, LIVE_CUT_A, LIVE_CUT_B, LIVE_POINTS};
-use soundcraft_mix::StripMeter;
-use soundcraft_model::{ModuleId, Track};
 
 // ============================================================================ layout
 
@@ -59,7 +54,7 @@ pub const PALETTE: VstPalette = VstPalette::engine_look(argb(ACCENT));
 const SIDE_B: Color32 = argb(0xFFFF_C46B);
 
 /// A/B and Undo walk every parameter.
-pub(crate) const FAMILY: Family = Family::new("Rez", &[]);
+pub const FAMILY: Family = Family::new("Rez", &[]);
 
 /// The widths of the four control groups (they fill the editor with [`GAP`] between them).
 const GROUP_W: [f32; 4] = [150.0, 296.0, 170.0, 154.0];
@@ -125,7 +120,7 @@ fn value_text(host: &Host, id: &str) -> String {
 // ============================================================================ the editor
 
 #[derive(Clone, Default)]
-pub(crate) struct Editor {
+pub struct Editor {
     init: bool,
     fam: FamilyState,
     /// The band last hovered or dragged: its numbers stay in the readout.
@@ -140,11 +135,11 @@ pub(crate) struct Editor {
     slim_more: bool,
 }
 
-pub(crate) fn draw(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    run_with::<Editor>(app, ui, track, module, meters, |st, app| st.slim = app.ui.slim_editors);
-}
-
 impl VstEditor for Editor {
+    fn set_slim(&mut self, slim: bool) {
+        self.slim = slim;
+    }
+
     const PLUGIN: &'static str = "rez";
 
     fn size(&self, _ins: &soundcraft_model::Insert) -> Vec2 {
@@ -152,7 +147,6 @@ impl VstEditor for Editor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -178,14 +172,14 @@ fn text_left(p: &egui::Painter, at: Pos2, text: &str, size: f32, c: Color32) {
 
 /// One dial bound to parameter `id`.
 #[allow(clippy::too_many_arguments)]
-fn dial_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, big: bool) {
+fn dial_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, big: bool) {
     let value_text = value_text(host, id);
     let o = DialOpts { label, value_text: &value_text, default: family::default01(host, id), small: !big, hero: big, ..DialOpts::default() };
     family::dial_param(app, ui, host, fam, &FAMILY, r, &PALETTE, id, &o);
 }
 
 /// A row of small dials centred in `r`.
-fn dial_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, dials: &[(&str, &str)]) {
+fn dial_row(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, dials: &[(&str, &str)]) {
     let cell_w = (r.width() / dials.len().max(1) as f32).trunc();
     for (i, (id, label)) in dials.iter().enumerate() {
         let cell = Rect::from_min_size(pos2(r.left() + cell_w * i as f32, r.top()), vec2(cell_w, r.height()));
@@ -200,7 +194,7 @@ fn group_label(p: &egui::Painter, panel: Rect, text: &str) {
 // ---------------------------------------------------------------------------- the header
 
 /// The header's pills in their rectangles: the editor's Undo, A and B, and Delta.
-fn header_pills(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, [undo, a, b, delta]: [Rect; 4]) {
+fn header_pills(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, [undo, a, b, delta]: [Rect; 4]) {
     let pal = &PALETTE;
     let plain = PillLook { tracked: false, ..PillLook::default() };
     let look = PillLook { dimmed: !st.fam.can_undo(), ..plain };
@@ -224,7 +218,7 @@ fn header_pills(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, [
 
 /// The preset strip (previous, the name, next) in its rectangles: the arrows step through the
 /// presets, the name opens the browser.
-fn preset_strip_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, [prev, name, next]: [Rect; 3]) {
+fn preset_strip_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, [prev, name, next]: [Rect; 3]) {
     let pal = &PALETTE;
     for (rect, left) in [(prev, true), (next, false)] {
         if family::arrow_pill(ui, rect, ("rez-preset-step", left), pal, left).clicked() {
@@ -243,7 +237,7 @@ fn preset_strip_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host
 
 /// What both layouts do first: the preset browser, which covers the whole editor while it is
 /// open (then `true`: paint nothing else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host) -> bool {
     if !st.init {
         st.init = true;
         st.fam.presets.category = "All".into();
@@ -251,7 +245,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) -> boo
     family::browser(app, ui, host, &PALETTE, &mut st.fam, &FAMILY, "")
 }
 
-fn header_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, header: Rect) {
+fn header_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, header: Rect) {
     let title_w = paint_title(ui.painter(), header, "Rez", "Resonance", &PALETTE);
     let h = pill_height(PillStyle::Small);
     let mut right = header.right();
@@ -330,7 +324,7 @@ fn cut_points(plot: Rect, cut: &[f32]) -> Vec<Pos2> {
 
 /// A vertical range handle (Low or High) at `x`: a drag sets `id`. Returns whether it is hot.
 #[allow(clippy::too_many_arguments)]
-fn range_handle(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, plot: Rect, id: &str, name: &str, x: f32) -> bool {
+fn range_handle(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, plot: Rect, id: &str, name: &str, x: f32) -> bool {
     let pal = &PALETTE;
     let hit = Rect::from_min_max(pos2(x - 6.0, plot.top()), pos2(x + 6.0, plot.bottom()));
     let resp = ui.interact(hit, ui.id().with(("rez-range", id)), Sense::click_and_drag());
@@ -365,7 +359,7 @@ fn range_handle(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, p
 }
 
 /// A band's dot at `at`: its gestures, then its face.
-fn band_node(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, plot: Rect, i: usize, band: &Band, at: Pos2) {
+fn band_node(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, plot: Rect, i: usize, band: &Band, at: Pos2) {
     let pal = &PALETTE;
     let [on_id, freq_id, gain_id, q_id] = BAND_IDS[i];
     let hit = Rect::from_center_size(at, Vec2::splat(NODE_R * 2.0 + 6.0));
@@ -439,7 +433,7 @@ pub fn band_pos(frame: Rect, freq: f32, gain: f32) -> Pos2 {
 
 /// The graph in `panel`, plotting in `plot`, with the line about the band in hand in `readout`.
 /// `compact` (the slim layout): fewer grid labels, no key, the line wrapped onto two rows.
-fn graph_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, (panel, plot, readout): (Rect, Rect, Rect), compact: bool) {
+fn graph_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, (panel, plot, readout): (Rect, Rect, Rect), compact: bool) {
     let pal = &PALETTE;
     paint_panel(ui.painter(), panel, 10.0);
     let p = ui.painter().with_clip_rect(panel.intersect(ui.clip_rect()));
@@ -568,7 +562,7 @@ fn graph_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, (pane
 
 // ---------------------------------------------------------------------------- the controls
 
-fn controls_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, row: Rect) {
+fn controls_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, row: Rect) {
     let pal = &PALETTE;
     let mut x = row.left();
     let panels: Vec<Rect> = GROUP_W
@@ -614,7 +608,7 @@ fn controls_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, ro
     tip(ui, ui.id().with(("vst-dial", "link")), "How much each side also listens to the other: 100 % cuts both the same");
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     // Scripts: `ui.mix.drawer {tab: "Presets"}` opens the browser (the full editor has no other tab).
     let _ = family::take_drawer_tab(app, host, &mut st.fam);
     if prelude(st, app, ui, host) {

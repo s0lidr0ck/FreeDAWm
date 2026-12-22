@@ -7,14 +7,8 @@
 pub mod autopitch;
 pub mod cleanq;
 pub mod copyq;
-pub mod heft;
-pub mod keel;
 pub mod levelup;
-pub mod lull;
-pub mod meters;
-pub mod rez;
 pub mod shale;
-pub mod sprawl;
 
 /// The editors drawn against [`crate::editor_kit::EditorHost`] (`soundcraft-editors`), each
 /// with the app's draw entry (`draw`) next to its re-exported module.
@@ -39,7 +33,35 @@ macro_rules! hosted {
     };
 }
 
-hosted!(amp, chamber, comp, delay, dist, filter, manners, mod_engine, pitch, reverb, sat, sift, swale, tape, transient, twine, vint);
+hosted!(
+    amp, chamber, comp, delay, dist, filter, heft, keel, lull, manners, mod_engine, pitch, reverb, rez, sat, sift, sprawl, swale, tape, transient,
+    twine, vint
+);
+
+/// The meters (Spectrum, Loudness, Phase, Tuner): four editors in one module.
+pub mod meters {
+    pub use soundcraft_editors::editors::meters::*;
+    use soundcraft_mix::StripMeter;
+    use soundcraft_model::{ModuleId, Track};
+
+    type App = crate::SoundApp;
+
+    pub(crate) fn draw_spectrum(app: &mut App, ui: &mut egui::Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
+        crate::editor_kit::run_hosted::<SpectrumEditor>(app, ui, track, module, meters);
+    }
+
+    pub(crate) fn draw_loudness(app: &mut App, ui: &mut egui::Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
+        crate::editor_kit::run_hosted::<LoudnessEditor>(app, ui, track, module, meters);
+    }
+
+    pub(crate) fn draw_phase(app: &mut App, ui: &mut egui::Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
+        crate::editor_kit::run_hosted::<PhaseEditor>(app, ui, track, module, meters);
+    }
+
+    pub(crate) fn draw_tuner(app: &mut App, ui: &mut egui::Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
+        crate::editor_kit::run_hosted::<TunerEditor>(app, ui, track, module, meters);
+    }
+}
 
 use crate::SoundApp;
 use egui::Ui;

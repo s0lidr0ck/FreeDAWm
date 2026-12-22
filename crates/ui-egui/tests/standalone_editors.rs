@@ -1,5 +1,5 @@
-//! The standalone editors ([`PLUGINS`]: the pilot Comp, Delay, Dist, Twine and Amp, then the
-//! FireStation engines with no session ties) drawn without the app, against a fake plug-in host,
+//! The standalone editors ([`PLUGINS`]: the pilot Comp, Delay, Dist, Twine and Amp, the
+//! FireStation engines with no session ties, then Rez, Lull, Sprawl, Keel, Heft and the meters) drawn without the app, against a fake plug-in host,
 //! as a VST3 / CLAP wrapper would draw them:
 //!
 //! - a drag on a dial reaches the host as begin, perform (several), end, with the end only after
@@ -155,11 +155,15 @@ fn preset(plugin: &str) -> &'static str {
         .flat_map(|(_, list)| list.iter())
         .map(|(n, _)| *n)
         .next()
-        .unwrap_or_else(|| panic!("{plugin}: no factory preset"))
+        // Our own plug-ins (Rez, Lull, the meters...) may have none: their defaults.
+        .unwrap_or("")
 }
 
 fn preset_params(info: &soundcraft_dsp::PluginInfo) -> Map<String, Value> {
     let name = preset(info.id);
+    if name.is_empty() {
+        return Map::new();
+    }
     soundcraft_ui_egui::fs_presets::factory_groups(info)
         .iter()
         .flat_map(|(_, list)| list.iter())
@@ -315,11 +319,51 @@ fn drag(h: &mut Harness<Plug>, at: Pos2) -> (Vec<GestureEvent>, Vec<GestureEvent
     (held, std::mem::take(&mut h.state_mut().host.events))
 }
 
+/// The meters have no dials: their controls are choice rows and toggles, a click a complete edit.
+const CLICK_ONLY: [&str; 4] = ["spectrum", "loudness", "phase_meter", "tuner"];
+
+/// A click at `at`: every event it gave the host.
+fn click(h: &mut Harness<Plug>, at: Pos2) -> Vec<GestureEvent> {
+    press(h, at, None);
+    press(h, at, Some(true));
+    press(h, at, Some(false));
+    press(h, pos2(1.0, 1.0), None);
+    h.run_steps(2);
+    std::mem::take(&mut h.state_mut().host.events)
+}
+
 /// A dial somewhere on the editor: a drag on it begins one parameter's edit, performs it while
-/// held, and ends it on the release.
+/// held, and ends it on the release. On the meters (no dials), a click on a control is one
+/// complete edit: begin, perform, end.
 #[test]
 fn a_drag_reaches_the_plug_in_host_as_begin_perform_end() {
-    for plugin in PLUGINS {
+    for plugin in CLICK_ONLY {
+        let info = soundcraft_dsp::plugin_info(plugin).unwrap_or_else(|| panic!("no plugin {plugin}"));
+        let mut ins = Insert::new(plugin);
+        ins.id = ModuleId(1);
+        let mut found = None;
+        'scan_click: for fy in [0.05f32, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] {
+            for fx in [0.05f32, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95] {
+                let mut h = plug_harness(plugin, ins.clone(), Some(feed(&ins)), pos2(10.0, 10.0), false);
+                h.run_steps(3);
+                let r = h.state().rect;
+                let at = pos2(r.left() + r.width() * fx, r.top() + r.height() * fy);
+                let ev = click(&mut h, at);
+                let (Some(GestureEvent::Begin(id)), Some(GestureEvent::End(end))) = (ev.first(), ev.last()) else { continue };
+                let Some(GestureEvent::Perform(p, v)) = ev.get(1) else { continue };
+                if p != id || end != id {
+                    continue;
+                }
+                assert_eq!(h.state().host.ins.params.get(id.as_str()).copied(), Some(*v), "{plugin}: the snapshot follows");
+                assert!(info.params.iter().any(|q| q.id == id.as_str()), "{plugin}: {id} is a parameter");
+                found = Some((id.clone(), at - r.min));
+                break 'scan_click;
+            }
+        }
+        let (id, at) = found.unwrap_or_else(|| panic!("{plugin}: no click found a control"));
+        eprintln!("{plugin}: click at {at:?} → begin {id}, perform, end");
+    }
+    for plugin in PLUGINS.into_iter().filter(|p| !CLICK_ONLY.contains(p)) {
         let info = soundcraft_dsp::plugin_info(plugin).unwrap_or_else(|| panic!("no plugin {plugin}"));
         let mut ins = Insert::new(plugin);
         ins.id = ModuleId(1);

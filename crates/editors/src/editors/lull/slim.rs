@@ -6,7 +6,7 @@
 //! are the full editor's own code.
 
 use super::{Editor, FAMILY, PALETTE, dial_ui, feed_history, header_pills, inactive, prelude, preset_strip_ui, scope_plot, scope_ui, summary};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::controls::{PillStyle, SelectionStyle, pill_height};
 use crate::editor_kit::family;
@@ -37,7 +37,7 @@ pub fn slim_scope_rect(frame: Rect) -> Rect {
     scope_plot(scope_panel(frame))
 }
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     // Scripts: `ui.mix.drawer {tab: "More"}` opens the More section ("Presets" opens the browser).
     if family::take_drawer_tab(app, host, &mut st.fam).as_deref() == Some("More") {
         st.slim_more = true;
@@ -102,7 +102,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
     y += MORE_H;
     if st.slim_more {
         y += 6.0;
-        let dials = |app: &mut SoundApp, ui: &mut Ui, st: &mut Editor, list: &[(&str, &str)], per_row: usize, y: f32| {
+        let dials = |app: &mut dyn EditorHost, ui: &mut Ui, st: &mut Editor, list: &[(&str, &str)], per_row: usize, y: f32| {
             let cell = vec2((w / per_row as f32).floor(), SMALL_KNOB + 32.0);
             let cells = kit::grid(x0, w, y, list.len(), per_row, cell, 2.0);
             for ((id, label), r) in list.iter().zip(&cells) {
