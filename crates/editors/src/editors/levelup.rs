@@ -10,7 +10,6 @@
 //! the preview gain (`levelup::LIVE_PREVIEW_GAIN`); references go through
 //! `mix.module_reference`, Deliver's Reset through `mix.module_action {reset_delivery}`.
 
-use crate::SoundApp;
 use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{
     DialOpts, PillLook, PillStyle, SelectionStyle, dial, pill_ex, pill_width, preset_name_button_ex, segmented_ex, segmented_id, tip,
@@ -22,10 +21,8 @@ use crate::editor_kit::{Host, VstEditor, VstPalette, action, argb, end_gesture, 
 use crate::levelup_ui::{self as lu, lufs_text, signed_db};
 use crate::theme::regular;
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
-use serde_json::json;
 use soundcraft_dsp::plugins::fs::levelup::{self as dsp, level_up_dsp as d};
-use soundcraft_mix::StripMeter;
-use soundcraft_model::{Insert, ModuleId, REFERENCE_KEYS, Track};
+use soundcraft_model::{Insert, REFERENCE_KEYS};
 
 mod slim;
 
@@ -78,7 +75,7 @@ const MOMENTARY_S: f64 = 0.15;
 
 /// LevelUp's editor: what the C++ editor holds that is not a parameter.
 #[derive(Clone, Default)]
-pub(crate) struct Editor {
+pub struct Editor {
     init: bool,
     /// `tab` (the processor keeps it in the VST; here the editor does).
     tab: usize,
@@ -95,13 +92,13 @@ pub(crate) struct Editor {
 
 /// Draws LevelUp's editor for `module` on `track`.
 /// What `getPresetParams` leaves out besides `bypass` (LevelUp's `Presets.h`).
-pub(crate) const NOT_IN_PRESETS: [&str; 6] = ["linkGroup", "reference", "refSlot", "preview", "normalize", "learn"];
-
-pub(crate) fn draw(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    crate::editor_kit::run_with::<Editor>(app, ui, track, module, meters, |st, app| st.slim = app.ui.slim_editors);
-}
+pub const NOT_IN_PRESETS: [&str; 6] = ["linkGroup", "reference", "refSlot", "preview", "normalize", "learn"];
 
 impl VstEditor for Editor {
+    fn set_slim(&mut self, slim: bool) {
+        self.slim = slim;
+    }
+
     const PLUGIN: &'static str = "fs_levelup";
 
     fn size(&self, _ins: &Insert) -> Vec2 {
@@ -109,7 +106,6 @@ impl VstEditor for Editor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -181,20 +177,20 @@ fn idx(host: &Host, id: &str) -> usize {
 }
 
 /// `setValueAsCompleteGesture` on a choice or toggle.
-fn set_one(app: &mut SoundApp, host: &Host, id: &str, v: f32) {
+fn set_one(app: &mut dyn EditorHost, host: &Host, id: &str, v: f32) {
     set_params(app, host, &[(id, v)]);
 }
 
 // ============================================================================ the editor
 /// What both layouts do before they paint: the scripted drawer tabs, the momentary presses, the
 /// readouts and the short-term history; `None` while the preset browser covers the editor.
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> Option<(Readings, std::sync::Arc<lu::LevelUpHistory>)> {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> Option<(Readings, std::sync::Arc<lu::LevelUpHistory>)> {
     let ed = host.rect;
     if !st.init {
         st.init = true;
         st.presets.category = "All".into();
     }
-    if let Some((_, _, tab)) = app.ui.drawer_tab.take_if(|(t, m, _)| *t == host.track && *m == host.ins.id) {
+    if let Some(tab) = app.take_script_tab(host) {
         match tab.as_str() {
             "Presets" => presets::open(app, host, &mut st.presets),
             "Level" => st.tab = 0,
@@ -214,7 +210,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
         ui.ctx().request_repaint();
     }
     let meter = host.meters.and_then(|m| m.modules.iter().find(|x| x.module == host.ins.id));
-    let chain_live = meter.map(soundcraft_editors::chain_view::live_values);
+    let chain_live = meter.map(crate::chain_view::live_values);
     let rd = Readings {
         r: meter.map_or([f32::NAN; 8], |m| m.readouts),
         preview_gain: crate::editor_kit::live(host).map_or(f32::NAN, |l| l.get(dsp::LIVE_PREVIEW_GAIN)),
@@ -236,7 +232,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
     Some((rd, history))
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let ed = host.rect;
     let Some((rd, history)) = prelude(st, app, ui, host) else { return };
 
@@ -270,7 +266,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
         let pair_r = Rect::from_center_size(pos2(status_area.right() - 66.0, status_area.center().y), vec2(132.0, 22.0));
         let role_r = Rect::from_center_size(pos2(pair_r.left() - 8.0 - 75.0, status_area.center().y), vec2(150.0, 22.0));
         pairing_ui(app, ui, host, role_r, pair_r);
-        let (text, colour) = status_line(host, &rd);
+        let (text, colour) = status_line(app, host, &rd);
         let sr = Rect::from_min_max(status_area.min, pos2(status_area.right() - 300.0, status_area.bottom()));
         p.with_clip_rect(sr.intersect(p.clip_rect())).text(pos2(sr.left(), sr.center().y), Align2::LEFT_CENTER, text, regular(11.5), colour);
     }
@@ -292,7 +288,7 @@ fn tabs_ui(st: &mut Editor, ui: &mut Ui, r: Rect) {
 }
 
 /// Bypass in `r`, lit red.
-fn bypass_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn bypass_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     let byp = param(host, "bypass") > 0.5;
     if pill(ui, r, "bypass", "Bypass", byp, Some(BAD)).clicked() {
         set_one(app, host, "bypass", if byp { 0.0 } else { 1.0 });
@@ -300,7 +296,7 @@ fn bypass_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
 }
 
 /// The preset name in `r`: a click opens the browser.
-fn name_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn name_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     let dirty = presets::is_dirty(app, host, &mut st.presets);
     if preset_name_button_ex(ui, r, "name", &PALETTE, presets::shown_name(host), dirty).clicked() {
         presets::open(app, host, &mut st.presets);
@@ -308,7 +304,17 @@ fn name_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rec
 }
 
 /// Role (Off / IN / OUT) and Pair (A..D).
-fn pairing_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, role_r: Rect, pair_r: Rect) {
+fn pairing_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, role_r: Rect, pair_r: Rect) {
+    if !app.links() {
+        // a plug-in host: no pair to join; drawn Off, inactive
+        ui.scope(|ui| {
+            ui.multiply_opacity(0.42);
+            ui.disable();
+            let _ = seg(ui, role_r, "role", &dsp::ROLES, 0);
+            let _ = seg(ui, pair_r, "pair", &dsp::PAIRS, idx(host, "linkGroup").min(3));
+        });
+        return;
+    }
     if let Some(i) = seg(ui, role_r, "role", &dsp::ROLES, idx(host, "link").min(2)) {
         set_one(app, host, "link", i as f32);
     }
@@ -319,8 +325,9 @@ fn pairing_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, role_r: Rect, pair_r
 
 /// The status line (`paint`): the C++'s words; the host's link group adds what the VST cannot be
 /// (not in a group, a group it cannot pair in), as `levelup_ui::status` says.
-fn status_line(host: &Host, rd: &Readings) -> (String, Color32) {
-    let role = idx(host, "link") as i32;
+fn status_line(app: &dyn EditorHost, host: &Host, rd: &Readings) -> (String, Color32) {
+    // a plug-in host links nothing: on its own whatever the role says
+    let role = if app.links() { idx(host, "link") as i32 } else { d::LINK_OFF };
     let pair = dsp::PAIRS.get(idx(host, "linkGroup").min(3)).copied().unwrap_or("A");
     if role == d::LINK_OFF {
         return ("Leveling on its own. Set IN before a chain and OUT after it to A/B the chain at equal loudness.".into(), DIM);
@@ -343,7 +350,7 @@ fn status_line(host: &Host, rd: &Readings) -> (String, Color32) {
 }
 
 /// `attachDial` (tracked labels, `formatParam` readouts; no undo push in LevelUp).
-fn knob(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, id: &'static str, label: &str) {
+fn knob(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, id: &'static str, label: &str) {
     let Some(info) = host.info.params.iter().find(|p| p.id == id) else { return };
     let value = param(host, id);
     let text = info.format(value);
@@ -364,7 +371,7 @@ fn knob(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, id: &'static str,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn level_tab(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, body: Rect, rd: &Readings, history: &lu::LevelUpHistory) {
+fn level_tab(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, body: Rect, rd: &Readings, history: &lu::LevelUpHistory) {
     let p = ui.painter().clone();
     let foot = Rect::from_min_max(pos2(body.left(), body.bottom() - 32.0), body.max);
     let dials = Rect::from_min_max(pos2(body.left(), foot.top() - 10.0 - 104.0), pos2(body.right(), foot.top() - 10.0));
@@ -461,7 +468,7 @@ fn paint_correction(p: &egui::Painter, delta: Rect, host: &Host, rd: &Readings, 
 }
 
 /// The foot's controls in `cells`: Learn, Auto / Static, Normalize, Freeze, Ceiling.
-fn foot_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, cells: [Rect; 5]) {
+fn foot_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, cells: [Rect; 5]) {
     let cell = |i: usize| cells[i.min(4)];
     for (i, id, text) in [(0, "learn", "Learn"), (2, "normalize", "Normalize")] {
         let on = st.held.is_some_and(|(h, _)| h == id);
@@ -502,17 +509,17 @@ fn ref_info(host: &Host, slot: usize) -> RefInfo {
     }
 }
 
-fn choose_reference(app: &mut SoundApp, host: &Host, slot: usize) {
-    let path = app.services.pick_open.as_ref().and_then(|open| open("mix.module_reference", &["wav", "wave", "aif", "aiff", "flac", "mp3"]));
+fn choose_reference(app: &mut dyn EditorHost, host: &Host, slot: usize) {
+    let path = app.pick_open("mix.module_reference", &["wav", "wave", "aif", "aiff", "flac", "mp3"]);
     if let Some(path) = path {
         load_reference(app, host, slot, &path);
     }
 }
 
-fn load_reference(app: &mut SoundApp, host: &Host, slot: usize, path: &str) {
-    match app.run("mix.module_reference", json!({"track": host.track.0, "module": host.ins.id.0, "slot": slot, "file": path})) {
-        Ok(_) => set_one(app, host, "refSlot", slot as f32),
-        Err(e) => app.ui.status = e,
+fn load_reference(app: &mut dyn EditorHost, host: &Host, slot: usize, path: &str) {
+    match app.load_reference(host, slot, Some(path)) {
+        Ok(()) => set_one(app, host, "refSlot", slot as f32),
+        Err(e) => app.status(e),
     }
 }
 
@@ -521,7 +528,7 @@ fn ref_rows(body: Rect) -> [Rect; 4] {
     std::array::from_fn(|s| Rect::from_min_size(pos2(body.left(), top + (58.0 + 8.0) * s as f32), vec2(body.width(), 58.0)))
 }
 
-fn reference_tab(app: &mut SoundApp, ui: &mut Ui, host: &Host, body: Rect, rd: &Readings) {
+fn reference_tab(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, body: Rect, rd: &Readings) {
     let p = ui.painter().clone();
     let listen_r = Rect::from_min_size(pos2(body.left(), body.top() + 4.0), vec2(220.0, 26.0));
     listen_ui(app, ui, host, listen_r);
@@ -538,7 +545,7 @@ fn reference_tab(app: &mut SoundApp, ui: &mut Ui, host: &Host, body: Rect, rd: &
 }
 
 /// Mix / Reference: what is heard.
-fn listen_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn listen_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     let listening = param(host, "reference") > 0.5;
     if let Some(i) = seg(ui, r, "listen", &["Mix", "Reference"], usize::from(listening)) {
         set_one(app, host, "reference", i as f32);
@@ -547,7 +554,7 @@ fn listen_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
 
 /// Reference slot `s` in `r`: its number, name and readings, Load and the clear button; a click
 /// selects it. `compact` (the slim layout) uses smaller type and a shorter readings line.
-fn ref_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, s: usize, compact: bool) {
+fn ref_row(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, s: usize, compact: bool) {
     let p = ui.painter().clone();
     let selected = idx(host, "refSlot").min(3);
     let r = &r;
@@ -604,8 +611,8 @@ fn ref_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, s: usize, comp
         if pill(ui, load_r, &format!("load-{s}"), "Load", false, None).clicked() {
             choose_reference(app, host, s);
         } else if pill(ui, clear_r, &format!("clear-{s}"), "\u{d7}", false, None).clicked() {
-            if let Err(e) = app.run("mix.module_reference", json!({"track": host.track.0, "module": host.ins.id.0, "slot": s, "file": null})) {
-                app.ui.status = e;
+            if let Err(e) = app.load_reference(host, s, None) {
+                app.status(e);
             }
         } else if resp.clicked() {
             set_one(app, host, "refSlot", s as f32);
@@ -633,7 +640,7 @@ fn ref_status(host: &Host, rd: &Readings) -> String {
     }
 }
 
-fn deliver_tab(app: &mut SoundApp, ui: &mut Ui, host: &Host, body: Rect, rd: &Readings) {
+fn deliver_tab(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, body: Rect, rd: &Readings) {
     let p = ui.painter().clone();
     let big_area = Rect::from_min_size(body.min, vec2(body.width(), 110.0));
     let (integ, tp, st_out) = (rd.or(3, -100.0), rd.or(4, -120.0), rd.or(2, -100.0));
@@ -738,7 +745,7 @@ fn platform_verdict(i: i32, integ: f32, tp: f32) -> (String, Color32) {
 }
 
 /// Platform `i`'s row `row`: a click picks it (or puts it back to none).
-fn platform_click(app: &mut SoundApp, ui: &mut Ui, host: &Host, row: Rect, i: i32) {
+fn platform_click(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, row: Rect, i: i32) {
     let chosen = idx(host, "platform") as i32;
     let resp = ui.interact(row, ui.id().with(("platform", i)), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, d::platform(i).name));
@@ -748,14 +755,14 @@ fn platform_click(app: &mut SoundApp, ui: &mut Ui, host: &Host, row: Rect, i: i3
 }
 
 /// Reset (`resetDelivery`) through `mix.module_action`.
-fn reset_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn reset_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     if pill(ui, r, "reset", "Reset", false, None).clicked() {
         action(app, host, "reset_delivery");
     }
 }
 
 /// The Deliver foot: Preview, Dither, Shaped.
-fn deliver_foot(app: &mut SoundApp, ui: &mut Ui, host: &Host, preview_r: Rect, dither_r: Rect, shaping_r: Rect) {
+fn deliver_foot(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, preview_r: Rect, dither_r: Rect, shaping_r: Rect) {
     for (r, id, text) in [(preview_r, "preview", "Preview"), (shaping_r, "shaping", "Shaped")] {
         let on = param(host, id) > 0.5;
         if pill(ui, r, id, text, on, None).clicked() {
@@ -769,7 +776,7 @@ fn deliver_foot(app: &mut SoundApp, ui: &mut Ui, host: &Host, preview_r: Rect, d
 
 /// `filesDropped`: an audio file onto a reference row loads that slot; anywhere else the first
 /// empty slot, then the selected one; then the Reference tab shows.
-fn file_drop(app: &mut SoundApp, ui: &Ui, host: &Host, st: &mut Editor, ed: Rect, rows: [Rect; 4]) {
+fn file_drop(app: &mut dyn EditorHost, ui: &Ui, host: &Host, st: &mut Editor, ed: Rect, rows: [Rect; 4]) {
     let (files, at) = ui.input(|i| (i.raw.dropped_files.clone(), i.pointer.hover_pos()));
     let Some(at) = at.filter(|p| ed.contains(*p)) else { return };
     let audio = |p: &std::path::Path| {

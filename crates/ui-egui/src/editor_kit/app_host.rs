@@ -136,6 +136,10 @@ impl EditorHost for SoundApp {
         self.services.pick_open.as_ref().and_then(|open| open(purpose, exts))
     }
 
+    fn load_reference(&mut self, host: &Host, slot: usize, path: Option<&str>) -> Result<(), String> {
+        self.run("mix.module_reference", with(host, &[("slot", json!(slot)), ("file", json!(path))])).map(|_| ())
+    }
+
     fn links(&self) -> bool {
         true
     }

@@ -11,6 +11,7 @@ pub mod dist;
 pub mod filter;
 pub mod heft;
 pub mod keel;
+pub mod levelup;
 pub mod lull;
 pub mod manners;
 pub mod meters;

@@ -51,6 +51,11 @@ pub trait EditorHost {
     fn set_bypass(&mut self, _host: &Host, _on: bool) {}
     /// Loads an impulse response file for amp `amp` (AmpEngine's cabinet).
     fn load_impulse(&mut self, host: &Host, amp: usize, path: &str);
+    /// Loads (`Some(path)`) or clears (`None`) reference track `slot` (LevelUp's Reference tab:
+    /// `mix.module_reference` in the app). The default: references need the app.
+    fn load_reference(&mut self, _host: &Host, _slot: usize, _path: Option<&str>) -> Result<(), String> {
+        Err("Reference tracks load inside FreeDAWm".into())
+    }
     /// The module as the host has it now (it may have changed since `host.ins` was taken this
     /// frame).
     fn live_module(&self, host: &Host) -> Option<Insert>;
