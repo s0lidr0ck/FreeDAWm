@@ -333,7 +333,11 @@ mod linux {
         let changed = drawn(ed.as_mut(), &what);
         // Where the picture changed: the dial, its value readout, or both (Sift's band controls
         // show their value away from the spot dragged).
-        let (cx, cy, r) = changed_box(&first, &changed).unwrap_or_else(|| panic!("{what}: the drag changed nothing on screen ({g:?})"));
+        let (cx, cy, r) = if differ(&first, &changed, at.0, at.1, 40) > 0.002 {
+            (at.0, at.1, 40)
+        } else {
+            changed_box(&first, &changed).unwrap_or_else(|| panic!("{what}: the drag changed nothing on screen ({g:?})"))
+        };
 
         // The audio from here on, then the engine with the dial's value from the start.
         let input = signal(FRAMES / 8);
