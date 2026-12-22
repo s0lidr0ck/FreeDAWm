@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 /// The plug-ins whose editors run standalone: the pilot, then the FireStation engines with no
 /// session ties.
-pub const PLUGINS: [&str; 17] = [
+pub const PLUGINS: [&str; 26] = [
     "fs_comp",
     "fs_delay",
     "fs_dist",
@@ -40,6 +40,15 @@ pub const PLUGINS: [&str; 17] = [
     "fs_sift",
     "fs_manners",
     "fs_vint",
+    "rez",
+    "lull",
+    "sprawl",
+    "keel",
+    "heft",
+    "spectrum",
+    "loudness",
+    "phase_meter",
+    "tuner",
 ];
 
 /// Installs the app's fonts and its dark theme in `ctx` (the editors' look). Fonts take effect
@@ -106,6 +115,15 @@ impl StandaloneEditor {
             "fs_sift" => Box::<editors::sift::Editor>::default(),
             "fs_manners" => Box::<editors::manners::Editor>::default(),
             "fs_vint" => Box::<editors::vint::Editor>::default(),
+            "rez" => Box::<editors::rez::Editor>::default(),
+            "lull" => Box::<editors::lull::Editor>::default(),
+            "sprawl" => Box::<editors::sprawl::Editor>::default(),
+            "keel" => Box::<editors::keel::Editor>::default(),
+            "heft" => Box::<editors::heft::Editor>::default(),
+            "spectrum" => Box::<editors::meters::SpectrumEditor>::default(),
+            "loudness" => Box::<editors::meters::LoudnessEditor>::default(),
+            "phase_meter" => Box::<editors::meters::PhaseEditor>::default(),
+            "tuner" => Box::<editors::meters::TunerEditor>::default(),
             _ => return None,
         };
         Some(Self { plugin: info.id, info, ed, opened: false, session: Arc::new(Session::default()) })

@@ -6,7 +6,7 @@
 //! are the full editor's own code.
 
 use super::{Editor, FAMILY, PALETTE, dial_ui, graph_ui, header_pills, prelude, preset_strip_ui, sens_y};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::controls::{PillStyle, SelectionStyle, pill_height};
 use crate::editor_kit::family;
@@ -44,7 +44,7 @@ pub fn slim_band_pos(frame: Rect, freq: f32, gain: f32) -> Pos2 {
     pos2(freq_to_x(plot, freq), sens_y(plot, gain))
 }
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     // Scripts: `ui.mix.drawer {tab: "More"}` opens the More section.
     if family::take_drawer_tab(app, host, &mut st.fam).as_deref() == Some("More") {
         st.slim_more = true;
