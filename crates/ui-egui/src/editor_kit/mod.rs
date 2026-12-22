@@ -300,7 +300,7 @@ pub(crate) fn recall_preset_merged(app: &mut dyn EditorHost, host: &Host, name: 
 /// The module's `uiState` (what the VST keeps beside its parameters and saves with the session,
 /// outside the undo history: a panel left open, a display span): a JSON object in the module's
 /// stored state. Empty when there is none or it is not JSON.
-pub(crate) fn ui_state(ins: &Insert) -> Map<String, Value> {
+pub fn ui_state(ins: &Insert) -> Map<String, Value> {
     ins.state_bytes().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
