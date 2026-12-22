@@ -11,6 +11,7 @@
 //! `mix.module_reference`, Deliver's Reset through `mix.module_action {reset_delivery}`.
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{
     DialOpts, PillLook, PillStyle, SelectionStyle, dial, pill_ex, pill_width, preset_name_button_ex, segmented_ex, segmented_id, tip,
 };
@@ -107,7 +108,8 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { SIZE }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
+        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -212,7 +214,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
         ui.ctx().request_repaint();
     }
     let meter = host.meters.and_then(|m| m.modules.iter().find(|x| x.module == host.ins.id));
-    let chain_live = meter.map(crate::chain_view::live_values);
+    let chain_live = meter.map(soundcraft_editors::chain_view::live_values);
     let rd = Readings {
         r: meter.map_or([f32::NAN; 8], |m| m.readouts),
         preview_gain: crate::editor_kit::live(host).map_or(f32::NAN, |l| l.get(dsp::LIVE_PREVIEW_GAIN)),

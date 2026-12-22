@@ -4,6 +4,7 @@
 //! from the module's streams and live values while the session plays.
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, dial, pill_ex, segmented_ex};
 use crate::editor_kit::look::{font, paint_background, paint_panel, paint_title};
 use crate::editor_kit::{Host, VstEditor, VstPalette, action, argb, end_gesture, live, param, set_params, set_params_merged};
@@ -100,7 +101,8 @@ impl VstEditor for SpectrumEditor {
         vec2(W, PAD * 2.0 + HEADER_H + 10.0 + 2.0 * (ROW_H + 8.0) + SPEC_H)
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
+        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         let body = frame(ui, host, "Spectrum", "Analyser");
         let row1 = Rect::from_min_size(body.min, vec2(body.width(), ROW_H));
         choice_row(app, ui, host, row1, "view");
@@ -230,7 +232,8 @@ impl VstEditor for LoudnessEditor {
         vec2(W, PAD * 2.0 + HEADER_H + 10.0 + ROW_H + 8.0 + 92.0 + 8.0 + HIST_H)
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
+        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         let body = frame(ui, host, "Loudness", "Meter");
         let row = Rect::from_min_size(body.min, vec2(body.width() - 90.0, ROW_H));
         choice_row(app, ui, host, row, "target");
@@ -326,7 +329,8 @@ impl VstEditor for PhaseEditor {
         vec2(W, PAD * 2.0 + HEADER_H + 10.0 + ROW_H + 8.0 + SCOPE + 8.0 + 60.0)
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
+        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         let body = frame(ui, host, "Phase", "Meter");
         choice_row(app, ui, host, Rect::from_min_size(body.min, vec2(200.0, ROW_H)), "scope");
         if button(ui, Rect::from_min_size(pos2(body.right() - 110.0, body.top()), vec2(110.0, ROW_H)), "reset", "Reset hold") {
@@ -419,7 +423,8 @@ impl VstEditor for TunerEditor {
         vec2(W, PAD * 2.0 + HEADER_H + 10.0 + 70.0 + 8.0 + TUNER_H)
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
+        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         let body = frame(ui, host, "Tuner", "");
         let a4 = param(host, "reference");
         let knob = Rect::from_min_size(body.min, vec2(70.0, 70.0));

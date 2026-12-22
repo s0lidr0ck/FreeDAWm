@@ -1,0 +1,21 @@
+//! The VST-faithful plugin editors, one module per FireStation plugin, each a translation of that
+//! plugin's JUCE editor built on [`crate::editor_kit`]. The app registers each in its engine's
+//! hooks file; a plug-in wrapper opens one through [`crate::editor_kit::standalone`].
+
+pub mod amp;
+pub mod chamber;
+pub mod comp;
+pub mod delay;
+pub mod dist;
+pub mod filter;
+pub mod manners;
+pub mod mod_engine;
+pub mod pitch;
+pub mod reverb;
+pub mod sat;
+pub mod sift;
+pub mod swale;
+pub mod tape;
+pub mod transient;
+pub mod twine;
+pub mod vint;

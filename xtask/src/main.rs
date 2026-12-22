@@ -64,6 +64,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("asio-latency", 4),
     ("automation", 5),
     ("net", 5),
+    ("editors", 6),
     ("ui-egui", 6),
 ];
 /// Standalone format crates: no workspace dependencies at all (publishable on their own).

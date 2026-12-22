@@ -23,6 +23,7 @@ mod slim;
 
 use crate::SoundApp;
 use crate::cleanq_ceiling as cc;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{Btn, Edge, ValueBoxState, ValueSpec, card_button, h_slider, ink_of, pref_w};
 use crate::editor_kit::icons::{cross, tri_down, turn_arrow};
 use crate::editor_kit::presets::{self, PresetState, RECALL_GESTURE};
@@ -448,7 +449,8 @@ impl VstEditor for Editor {
             || m.command && matches!(key, Key::C | Key::V)
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
+        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         editor_ui(self, app, ui, host);
     }
 }
@@ -651,8 +653,8 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
         st.presets.extra_key = "cleanq";
         st.presets.category = "All".into();
     }
-    let streams = crate::chain_view::streams_for(ui, track, ins, host.meters);
-    let readouts = host.meters.and_then(|m| m.modules.iter().find(|x| x.module == module)).map(crate::chain_view::live_values);
+    let streams = soundcraft_editors::chain_view::streams_for(ui, track, ins, crate::module_graphs::graph_kind(&ins.plugin), host.meters);
+    let readouts = host.meters.and_then(|m| m.modules.iter().find(|x| x.module == module)).map(soundcraft_editors::chain_view::live_values);
     let mut pending_paste = None;
     if let Some((_, _, tab)) = app.ui.drawer_tab.take_if(|(t, m, _)| *t == track && *m == module) {
         if tab.trim_start().starts_with('{') {

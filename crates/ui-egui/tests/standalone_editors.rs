@@ -13,9 +13,12 @@ use serde_json::{Map, Value, json};
 use soundcraft_mix::{ModuleMeter, StripMeter};
 use soundcraft_model::{Insert, ModuleId, Session};
 use soundcraft_playback::MeterSnapshot;
-use soundcraft_ui_egui::editor_kit::presets::DirtyRef;
-use soundcraft_ui_egui::editor_kit::standalone::{PLUGINS, StandaloneEditor, fonts_and_theme};
-use soundcraft_ui_egui::editor_kit::{EditorHost, GestureEvent, Host, ParamGestures, frame_rect};
+// The standalone side comes from `soundcraft-editors` alone, as a plug-in wrapper links it.
+use soundcraft_editors::editor_kit::presets::DirtyRef;
+use soundcraft_editors::editor_kit::standalone::{PLUGINS, StandaloneEditor, fonts_and_theme};
+use soundcraft_editors::editor_kit::{EditorHost, GestureEvent, Host, ParamGestures};
+use soundcraft_editors::meters::Meters;
+use soundcraft_ui_egui::editor_kit::{editor_meters, frame_rect};
 use soundcraft_ui_egui::{Services, SoundApp};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -258,7 +261,7 @@ fn settle<S>(h: &mut Harness<S>) {
 struct Plug {
     ed: StandaloneEditor,
     host: FakeHost,
-    meters: Option<StripMeter>,
+    meters: Option<Meters>,
     at: Pos2,
     frame: usize,
     rect: Rect,
@@ -266,6 +269,8 @@ struct Plug {
 
 fn plug_harness(plugin: &str, ins: Insert, meters: Option<StripMeter>, at: Pos2, wgpu: bool) -> Harness<'static, Plug> {
     let ed = StandaloneEditor::new(plugin).unwrap_or_else(|| panic!("no standalone editor for {plugin}"));
+    // The app's view of the same strip meter (`editor_meters`), as a wrapper would fill its own.
+    let meters = meters.as_ref().map(editor_meters);
     let plug = Plug { ed, host: FakeHost::new(ins), meters, at, frame: 0, rect: Rect::NOTHING };
     let b = Harness::builder().with_size(SCREEN).with_pixels_per_point(1.0);
     let b = if wgpu { b.wgpu() } else { b };

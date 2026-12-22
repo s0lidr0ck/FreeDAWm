@@ -21,6 +21,7 @@ soundcraft-band = { path = "crates/band" }
 soundcraft-vocal = { path = "crates/vocal" }
 soundcraft-video = { path = "crates/video" }
 soundcraft-dsp = { path = "crates/dsp" }
+soundcraft-editors = { path = "crates/editors" }
 soundcraft-ml = { path = "crates/ml" }
 soundcraft-clap-host = { path = "crates/clap-host" }
 soundcraft-vst3-host = { path = "crates/vst3-host" }
