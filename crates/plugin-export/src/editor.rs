@@ -34,7 +34,25 @@ use std::time::{Duration, Instant};
 /// The plug-ins that open their FreeDAWm editor; every other one shows the host's generic
 /// parameter editor. Adding one is a line here, once its editor runs standalone
 /// (`soundcraft_ui_egui::editor_kit::standalone::PLUGINS`).
-pub const EDITORS: &[&str] = &["fs_comp", "fs_delay", "fs_dist", "fs_twine", "fs_amp"];
+pub const EDITORS: &[&str] = &[
+    "fs_comp",
+    "fs_delay",
+    "fs_dist",
+    "fs_twine",
+    "fs_amp",
+    "fs_sat",
+    "fs_tape",
+    "fs_filter",
+    "fs_reverb",
+    "fs_chamber",
+    "fs_mod",
+    "fs_pitch",
+    "fs_transient",
+    "fs_swale",
+    "fs_sift",
+    "fs_manners",
+    "fs_vint",
+];
 
 /// The module id the editor's snapshot carries (a plug-in has one module).
 const MODULE: ModuleId = ModuleId(1);

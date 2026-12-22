@@ -211,6 +211,19 @@ mod linux {
         d as f64 / n.max(1) as f64
     }
 
+    /// The square around the pixels that differ between two pictures (centre and half-size).
+    fn changed_box(a: &Picture, b: &Picture) -> Option<(i32, i32, i32)> {
+        let w = a.0 as usize;
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        for (i, (p, q)) in a.2.chunks_exact(4).zip(b.2.chunks_exact(4)).enumerate() {
+            if (0..3).any(|k| p[k].abs_diff(q[k]) > 2) {
+                let (x, y) = (i % w, i / w);
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+        }
+        (x0 <= x1).then(|| (((x0 + x1) / 2) as i32, ((y0 + y1) / 2) as i32, ((x1 - x0).max(y1 - y0) / 2 + 4) as i32))
+    }
+
     /// The editor's size in host pixels, as the editor itself asks for it.
     fn expected_size(e: &Export) -> (u32, u32) {
         editor::default_size(e.id, 1.0).expect("an editor")
@@ -298,8 +311,6 @@ mod linux {
         panic!("{}: no drag found a dial", e.id);
     }
 
-    const PILOT: [&str; 5] = ["fs_comp", "fs_delay", "fs_dist", "fs_twine", "fs_amp"];
-
     /// Opens, drags, checks audio and automation for one plug-in in one host. Returns the first
     /// settled picture (for the cross-format comparison).
     fn editor_in_host(x: &X, h: Host, e: &Export, at: (i32, i32)) -> Picture {
@@ -320,7 +331,9 @@ mod linux {
         drag(x, ed.as_mut(), win, at);
         let mut g = ed.take_gestures();
         let changed = drawn(ed.as_mut(), &what);
-        assert!(differ(&first, &changed, at.0, at.1, 40) > 0.002, "{what}: the dial did not move on screen");
+        // Where the picture changed: the dial, its value readout, or both (Sift's band controls
+        // show their value away from the spot dragged).
+        let (cx, cy, r) = changed_box(&first, &changed).unwrap_or_else(|| panic!("{what}: the drag changed nothing on screen ({g:?})"));
 
         // The audio from here on, then the engine with the dial's value from the start.
         let input = signal(FRAMES / 8);
@@ -352,11 +365,11 @@ mod linux {
         assert!(p.set_param(&host_id, other), "{what}: set_param");
         p.process(&mut block, BLOCK);
         let moved = drawn(ed.as_mut(), &what);
-        assert!(differ(&settled, &moved, at.0, at.1, 40) > 0.002, "{what}: automation of {param} to {other} did not redraw the dial");
+        assert!(differ(&settled, &moved, cx, cy, r) > 0.002, "{what}: automation of {param} to {other} did not redraw the dial");
         assert!(p.set_param(&host_id, last), "{what}: set_param back");
         p.process(&mut block, BLOCK);
         let back = drawn(ed.as_mut(), &what);
-        let d = differ(&settled, &back, at.0, at.1, 40);
+        let d = differ(&settled, &back, cx, cy, r);
         assert!(d < 0.01, "{what}: setting {param} back did not restore the dial ({d})");
 
         ed.close();
@@ -366,8 +379,10 @@ mod linux {
         first
     }
 
-    fn pilot_editors(x: &X) {
-        for id in PILOT {
+    fn every_editor(x: &X) {
+        // `EDITOR_TEST_ONLY=fs_sift,…` narrows the run (for debugging one editor).
+        let only = std::env::var("EDITOR_TEST_ONLY").unwrap_or_default();
+        for &id in editor::EDITORS.iter().filter(|id| only.is_empty() || only.split(',').any(|o| o == **id)) {
             let e = export(id);
             let at = find_dial(x, e);
             let v = editor_in_host(x, Host::Vst3, e, at);
@@ -464,7 +479,7 @@ mod linux {
     }
 
     fn others_have_no_editor(_x: &X) {
-        for e in EXPORTS.iter().filter(|e| !PILOT.contains(&e.id)) {
+        for e in EXPORTS.iter().filter(|e| !editor::has_editor(e.id)) {
             assert!(!editor::has_editor(e.id), "{}", e.id);
             for h in [Host::Vst3, Host::Clap] {
                 let mut p = host_plugin(h, e);
@@ -486,7 +501,7 @@ mod linux {
             }
         }
         let tests: &[(&str, fn(&X))] = &[
-            ("pilot_editors_draw_drag_play_and_follow_automation_in_both_hosts", pilot_editors),
+            ("editors_draw_drag_play_and_follow_automation_in_both_hosts", every_editor),
             ("open_close_20_times", open_close_20_times),
             ("two_editors_at_once", two_editors_at_once),
             ("others_have_no_editor", others_have_no_editor),
