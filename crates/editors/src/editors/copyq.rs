@@ -15,16 +15,15 @@
 //! is a parameter. [`slim`] is the same editor in the classic drawer's width.
 
 mod display;
-pub(crate) mod library;
+pub mod library;
 mod slim;
 
-use crate::SoundApp;
 use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{Btn, DialOpts, PillLook, PillStyle, SelectionStyle, card_button, h_slider, pill_height};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{CAPTION_SIZE, LABEL_SIZE, TINY_SIZE, paint_background, paint_panel, paint_title};
 use crate::editor_kit::palette::al;
-use crate::editor_kit::{Host, VstEditor, VstPalette, argb, end_gesture, param, run_with, set_params_merged};
+use crate::editor_kit::{Host, VstEditor, VstPalette, argb, end_gesture, param, set_params_merged};
 use crate::theme::{bold, regular};
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use serde_json::{Value, json};
@@ -35,8 +34,7 @@ use soundcraft_dsp::plugins::fs::copyq::{
     self as dsp, CopyQState, GRID_N, LIVE_COMP, LIVE_GROUP, LIVE_LEVEL, LIVE_LINKED, LIVE_MATCHING, LIVE_MEASURED, LIVE_REV, LIVE_SECONDS,
     LIVE_SENDERS, LIVE_SPLIT, LIVE_STEREO, Profile, live_shown,
 };
-use soundcraft_mix::StripMeter;
-use soundcraft_model::{Insert, ModuleId, Track};
+use soundcraft_model::Insert;
 use std::sync::Arc;
 
 // ============================================================================ constants
@@ -64,7 +62,7 @@ pub const SIZE: Vec2 = vec2(1040.0, K_HEIGHT);
 pub const PALETTE: VstPalette = VstPalette::engine_look(argb(0xFFC9_9BFF));
 
 /// The preset catalogue's key. Capture and Link are not a preset's business.
-pub(crate) const FAMILY: Family = Family::new("CopyQ", &["capture", "link"]);
+pub const FAMILY: Family = Family::new("CopyQ", &["capture", "link"]);
 
 const FOOT_NOTE: &str = "Capture a sound and save it as a profile \u{00B7} pick profiles to match to \u{00B7} drag the display's edges and its three splits to set where, and how much";
 
@@ -92,7 +90,7 @@ const AUDIO_EXTS: [&str; 9] = ["wav", "wave", "aif", "aiff", "flac", "mp3", "ogg
 
 // ============================================================================ formatting
 
-pub(crate) fn hz_text(hz: f32) -> String {
+pub fn hz_text(hz: f32) -> String {
     if hz >= 1000.0 { format!("{:.1} kHz", hz / 1000.0) } else { format!("{} Hz", hz.round() as i32) }
 }
 
@@ -116,7 +114,7 @@ fn value_text(host: &Host, id: &str) -> String {
 // ============================================================================ the editor
 
 #[derive(Clone, Default)]
-pub(crate) struct Editor {
+pub struct Editor {
     init: bool,
     fam: FamilyState,
     /// The display handle being dragged ([`display::EDGE_LO`] ..).
@@ -135,11 +133,11 @@ pub(crate) struct Editor {
     slim_more: bool,
 }
 
-pub(crate) fn draw(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    run_with::<Editor>(app, ui, track, module, meters, |st, app| st.slim = app.ui.slim_editors);
-}
-
 impl VstEditor for Editor {
+    fn set_slim(&mut self, slim: bool) {
+        self.slim = slim;
+    }
+
     const PLUGIN: &'static str = "fs_copyq";
 
     fn size(&self, _ins: &Insert) -> Vec2 {
@@ -147,7 +145,6 @@ impl VstEditor for Editor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -163,11 +160,21 @@ fn keep_centre(r: Rect, w: f32, h: f32) -> Rect {
 // ============================================================================ state and live values
 
 /// What the module matches to, read once per document revision.
-fn state_of(app: &SoundApp, ui: &Ui, host: &Host) -> Arc<CopyQState> {
+fn state_of(ui: &Ui, host: &Host) -> Arc<CopyQState> {
+    use std::hash::{Hash, Hasher};
     let id = egui::Id::new(("copyq-state", host.track.0, host.ins.id.0));
-    crate::sidechain_picker::cached(ui, id, app.engine.revision, || {
-        Arc::new(host.ins.state_bytes().and_then(|b| CopyQState::read(&b)).unwrap_or_default())
-    })
+    // Read again only when the stored state changes.
+    let mut h = std::hash::DefaultHasher::new();
+    host.ins.state.hash(&mut h);
+    let key = h.finish();
+    if let Some((k, v)) = ui.ctx().data(|d| d.get_temp::<(u64, Arc<CopyQState>)>(id))
+        && k == key
+    {
+        return v;
+    }
+    let v = Arc::new(host.ins.state_bytes().and_then(|b| CopyQState::read(&b)).unwrap_or_default());
+    ui.ctx().data_mut(|d| d.insert_temp(id, (key, Arc::clone(&v))));
+    v
 }
 
 /// A curve out of the live values.
@@ -182,7 +189,7 @@ fn live_curve(live: &soundcraft_dsp::analysis::LiveValues, at: usize) -> Curve {
 
 /// What the module has measured of its input, as a profile called `name` (`None` before it has
 /// heard [`MIN_SECONDS`] of sound, or while nothing plays).
-pub(crate) fn measured(host: &Host, name: &str) -> Option<Profile> {
+pub fn measured(host: &Host, name: &str) -> Option<Profile> {
     let live = crate::editor_kit::live(host)?;
     if live.len() < dsp::LIVE_LEN || live.get(LIVE_SECONDS).is_nan() || live.get(LIVE_SECONDS) < MIN_SECONDS {
         return None;
@@ -274,15 +281,15 @@ fn shown(host: &Host, state: &CopyQState) -> display::Shown {
 
 /// Runs an engine command for this module; an error goes to the status line. The result on
 /// success.
-fn run(app: &mut SoundApp, host: &Host, cmd: &str, mut p: Value) -> Option<Value> {
+fn run(app: &mut dyn EditorHost, host: &Host, cmd: &str, mut p: Value) -> Option<Value> {
     if let Some(o) = p.as_object_mut() {
         o.insert("track".into(), json!(host.track.0));
         o.insert("module".into(), json!(host.ins.id.0));
     }
-    match app.run(cmd, p) {
+    match app.command(host, cmd, p, None) {
         Ok(v) => Some(v),
         Err(e) => {
-            app.ui.status = e;
+            app.status(e);
             None
         }
     }
@@ -296,14 +303,14 @@ fn say(st: &mut Editor, ui: &Ui, text: impl Into<String>) {
     st.message = Some((text.into(), ui.input(|i| i.time)));
 }
 
-fn rescan(st: &mut Editor, app: &SoundApp) {
-    st.lib = Arc::new(library::scan(library::dir(app.preset_dir.as_deref()).as_deref()));
+fn rescan(st: &mut Editor, app: &dyn EditorHost) {
+    st.lib = Arc::new(library::scan(library::dir(app.preset_root().as_deref()).as_deref()));
     st.lib_scanned = true;
 }
 
 /// Matches to `profile`: alone, or (`add`) blended with what is there (a profile of the same
 /// name is replaced, and the oldest makes room when there are four).
-fn use_profile(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host, state: &CopyQState, profile: &Profile, add: bool) {
+fn use_profile(st: &mut Editor, app: &mut dyn EditorHost, ui: &Ui, host: &Host, state: &CopyQState, profile: &Profile, add: bool) {
     family::push_undo(&mut st.fam, host, &FAMILY);
     let mut list: Vec<(f32, Arc<Profile>)> = if add { state.targets.iter().map(|(w, p)| (*w, Arc::new(p.clone()))).collect() } else { Vec::new() };
     list.retain(|(_, p)| p.name != profile.name);
@@ -324,24 +331,24 @@ fn use_profile(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host, state:
     }
 }
 
-fn remove_target(app: &mut SoundApp, host: &Host, state: &CopyQState, index: usize) {
+fn remove_target(app: &mut dyn EditorHost, host: &Host, state: &CopyQState, index: usize) {
     let list: Vec<(f32, Arc<Profile>)> =
         state.targets.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, (w, p))| (*w, Arc::new(p.clone()))).collect();
     run(app, host, "mix.module_copyq", json!({"targets": targets_json(&list)}));
 }
 
 /// A target's weight while its slider is dragged: one undo step for the whole drag.
-fn set_weight(app: &mut SoundApp, host: &Host, state: &CopyQState, index: usize, weight: f32) {
+fn set_weight(app: &mut dyn EditorHost, host: &Host, state: &CopyQState, index: usize, weight: f32) {
     let list: Vec<(f32, Arc<Profile>)> =
         state.targets.iter().enumerate().map(|(i, (w, p))| (if i == index { weight.clamp(0.0, 1.0) } else { *w }, Arc::new(p.clone()))).collect();
     let p = json!({"track": host.track.0, "module": host.ins.id.0, "targets": targets_json(&list)});
-    if let Err(e) = app.engine.execute_merged("mix.module_copyq", &p, &host.key(&format!("weight-{index}"))) {
-        app.ui.status = e.to_string();
+    if let Err(e) = app.command(host, "mix.module_copyq", p, Some(&format!("weight-{index}"))) {
+        app.status(e);
     }
 }
 
 /// Saves what the module has measured to the library, under the name in the box.
-fn save_measured(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host) {
+fn save_measured(st: &mut Editor, app: &mut dyn EditorHost, ui: &Ui, host: &Host) {
     let name = if st.name.trim().is_empty() {
         host.session.track(host.track).map_or_else(|| "Profile".to_string(), |t| t.name.clone())
     } else {
@@ -354,8 +361,8 @@ fn save_measured(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host) {
 }
 
 /// A profile into the library; says what happened. The name it is listed under.
-fn save_to_library(st: &mut Editor, app: &mut SoundApp, ui: &Ui, profile: &Profile) -> Option<String> {
-    let Some(dir) = library::dir(app.preset_dir.as_deref()) else {
+fn save_to_library(st: &mut Editor, app: &mut dyn EditorHost, ui: &Ui, profile: &Profile) -> Option<String> {
+    let Some(dir) = library::dir(app.preset_root().as_deref()) else {
         say(st, ui, "Profiles are not saved here (no preset folder)");
         return None;
     };
@@ -374,8 +381,8 @@ fn save_to_library(st: &mut Editor, app: &mut SoundApp, ui: &Ui, profile: &Profi
 
 /// A profile measured by the engine (`mix.copyq_measure` with `params`): saved to the library
 /// and matched to.
-fn measure_and_use(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host, state: &CopyQState, params: Value) {
-    let result = match app.run("mix.copyq_measure", params) {
+fn measure_and_use(st: &mut Editor, app: &mut dyn EditorHost, ui: &Ui, host: &Host, state: &CopyQState, params: Value) {
+    let result = match app.command(host, "mix.copyq_measure", params, None) {
         Ok(v) => v,
         Err(e) => return say(st, ui, e),
     };
@@ -388,36 +395,34 @@ fn measure_and_use(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host, st
 
 /// Freeze: this track's own sound, as measured so far, becomes the module's stored source and
 /// Follow goes off, so the match holds still. One undo step.
-fn freeze(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host) {
+fn freeze(st: &mut Editor, app: &mut dyn EditorHost, ui: &Ui, host: &Host) {
     let name = host.session.track(host.track).map_or_else(|| "This track".to_string(), |t| t.name.clone());
     let Some(profile) = measured(host, &name) else {
         return say(st, ui, "Nothing measured yet: play the track with Follow on first");
     };
     family::push_undo(&mut st.fam, host, &FAMILY);
-    let key = host.key("freeze");
     crate::editor_kit::one_step(app, |app| {
         let p = json!({"track": host.track.0, "module": host.ins.id.0, "source": profile.to_value()});
-        let r = app.engine.execute_merged("mix.module_copyq", &p, &key).map(|_| ());
+        let r = app.command(host, "mix.module_copyq", p, Some("freeze")).map(|_| ());
         let q = json!({"track": host.track.0, "module": host.ins.id.0, "params": {"follow": 0.0}});
-        let r = r.and_then(|()| app.engine.execute_merged("mix.module_params", &q, &key).map(|_| ()));
+        let r = r.and_then(|()| app.command(host, "mix.module_params", q, Some("freeze")).map(|_| ()));
         if let Err(e) = r {
-            app.ui.status = e.to_string();
+            app.status(e);
         }
     });
     say(st, ui, "Frozen: the match now holds still");
 }
 
 /// Unfreeze: the stored source goes and Follow comes back on. One undo step.
-fn unfreeze(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host) {
+fn unfreeze(st: &mut Editor, app: &mut dyn EditorHost, ui: &Ui, host: &Host) {
     family::push_undo(&mut st.fam, host, &FAMILY);
-    let key = host.key("unfreeze");
     crate::editor_kit::one_step(app, |app| {
         let p = json!({"track": host.track.0, "module": host.ins.id.0, "source": null});
-        let r = app.engine.execute_merged("mix.module_copyq", &p, &key).map(|_| ());
+        let r = app.command(host, "mix.module_copyq", p, Some("unfreeze")).map(|_| ());
         let q = json!({"track": host.track.0, "module": host.ins.id.0, "params": {"follow": 1.0}});
-        let r = r.and_then(|()| app.engine.execute_merged("mix.module_params", &q, &key).map(|_| ()));
+        let r = r.and_then(|()| app.command(host, "mix.module_params", q, Some("unfreeze")).map(|_| ()));
         if let Err(e) = r {
-            app.ui.status = e.to_string();
+            app.status(e);
         }
     });
     say(st, ui, "Following this track again");
@@ -425,7 +430,7 @@ fn unfreeze(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host) {
 
 /// The CleanQ parameters that make `curves` (one per place): up to 24 bells, shared out evenly.
 /// `places` are CleanQ's Place choices (0 Stereo, 1 Left, 2 Right, 3 Mid, 4 Side).
-pub(crate) fn cleanq_params(curves: &[(&Curve, usize)], out_db: f32) -> serde_json::Map<String, Value> {
+pub fn cleanq_params(curves: &[(&Curve, usize)], out_db: f32) -> serde_json::Map<String, Value> {
     let mut m = serde_json::Map::new();
     let per = (cleanq::NUM_BANDS / curves.len().max(1)).min(16);
     let mut slot = 0usize;
@@ -452,7 +457,7 @@ pub(crate) fn cleanq_params(curves: &[(&Curve, usize)], out_db: f32) -> serde_js
 
 /// Send to CleanQ: the response being applied right now becomes a CleanQ after this module, as
 /// bells that can be edited, and this module is bypassed. One undo step.
-fn send_to_cleanq(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host) {
+fn send_to_cleanq(st: &mut Editor, app: &mut dyn EditorHost, ui: &Ui, host: &Host) {
     let live = crate::editor_kit::live(host).filter(|l| l.len() >= dsp::LIVE_LEN && l.get(LIVE_MATCHING) > 0.5);
     let Some(live) = live else {
         return say(st, ui, "Nothing is being matched yet: play the track with a target first");
@@ -471,15 +476,14 @@ fn send_to_cleanq(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host) {
         return say(st, ui, "The match is flat: there is nothing to send");
     }
     let at = host.session.track(host.track).and_then(|t| t.mixer.inserts.iter().position(|i| i.id == host.ins.id)).map(|i| i + 1);
-    let key = host.key("to-cleanq");
     let mut ok = true;
     crate::editor_kit::one_step(app, |app| {
         let add = json!({"track": host.track.0, "plugin": "fs_cleanq", "at": at, "params": params});
-        let r = app.engine.execute_merged("mix.module_add", &add, &key).map(|_| ());
+        let r = app.command(host, "mix.module_add", add, Some("to-cleanq")).map(|_| ());
         let off = json!({"track": host.track.0, "module": host.ins.id.0, "value": true});
-        let r = r.and_then(|()| app.engine.execute_merged("mix.module_bypass", &off, &key).map(|_| ()));
+        let r = r.and_then(|()| app.command(host, "mix.module_bypass", off, Some("to-cleanq")).map(|_| ()));
         if let Err(e) = r {
-            app.ui.status = e.to_string();
+            app.status(e);
             ok = false;
         }
     });
@@ -493,7 +497,7 @@ fn send_to_cleanq(st: &mut Editor, app: &mut SoundApp, ui: &Ui, host: &Host) {
 /// What both layouts do first: the scripted drawer tab ("More" opens the slim layout's section),
 /// the library's first scan, and the preset browser, which covers the whole editor while it is
 /// open (then `true`: paint nothing else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> bool {
     if !st.init {
         st.init = true;
         st.fam.presets.category = "All".into();
@@ -508,7 +512,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
 }
 
 /// The display in `r` and its handles' gestures (a drag is one undo step).
-fn display_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>, state: &CopyQState, r: Rect, compact: bool) {
+fn display_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>, state: &CopyQState, r: Rect, compact: bool) {
     let knobs = display::Knobs {
         range: (param(host, "rangeLo"), param(host, "rangeHi")),
         splits: [param(host, "split1"), param(host, "split2"), param(host, "split3")],
@@ -537,14 +541,14 @@ fn display_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>,
 }
 
 /// One dial in `r`.
-fn dial_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, small: bool) {
+fn dial_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, small: bool) {
     let value_text = value_text(host, id);
     let o = DialOpts { label, value_text: &value_text, default: family::default01(host, id), small, ..DialOpts::default() };
     family::dial_param(app, ui, host, fam, &FAMILY, r, &PALETTE, id, &o);
 }
 
 /// A small switch for toggle `id` in `r`.
-fn pill_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, text: &str) -> egui::Response {
+fn pill_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, text: &str) -> egui::Response {
     family::pill_param(app, ui, host, fam, &FAMILY, r, &PALETTE, id, text, PillLook { tracked: false, ..PillLook::default() })
 }
 
@@ -554,7 +558,7 @@ fn pill_w(ui: &Ui, text: &str) -> f32 {
 
 /// The Match To list in `r`: one row per target (its name, its weight in the blend when there is
 /// more than one, a button to drop it). Returns the y under it.
-fn targets_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, state: &CopyQState, r: Rect) -> f32 {
+fn targets_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, state: &CopyQState, r: Rect) -> f32 {
     let pal = &PALETTE;
     let p = ui.painter().clone();
     p.text(r.left_top(), Align2::LEFT_TOP, "MATCH TO", bold(TINY_SIZE), pal.text_faint);
@@ -599,7 +603,7 @@ fn targets_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, sta
 
 /// The library in `r`: every profile, scrolling. A click matches to it alone; its `+` blends it
 /// in; a user profile's `×` deletes its file.
-fn library_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, state: &CopyQState, r: Rect) {
+fn library_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, state: &CopyQState, r: Rect) {
     let pal = &PALETTE;
     ui.painter().text(r.left_top(), Align2::LEFT_TOP, "LIBRARY", bold(TINY_SIZE), pal.text_faint);
     let list_r = Rect::from_min_max(pos2(r.left(), r.top() + 16.0), r.max);
@@ -669,7 +673,7 @@ fn library_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, sta
         use_profile(st, app, ui, host, state, &e.profile, add);
     }
     if let Some(e) = delete.and_then(|i| lib.get(i))
-        && let Some(dir) = library::dir(app.preset_dir.as_deref())
+        && let Some(dir) = library::dir(app.preset_root().as_deref())
     {
         library::delete(&dir, &e.name);
         rescan(st, app);
@@ -709,14 +713,14 @@ fn frozen(state: &CopyQState) -> bool {
 
 // ============================================================================ the wide layout
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }
     let pal = &PALETTE;
     let p = ui.painter().clone();
     paint_background(&p, host.rect);
-    let state = state_of(app, ui, host);
+    let state = state_of(ui, host);
 
     // ---- layout
     let mut b = host.rect.shrink2(vec2(K_PAD_X, K_PAD_Y));
@@ -767,10 +771,9 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
     }
     // (a little room before the profiles from elsewhere)
     place(4.0, 0.0);
-    let can_pick = app.services.pick_open.is_some();
+    let can_pick = app.can_pick_open();
     if button(ui, place(82.0, 22.0), "file", "From File\u{2026}", can_pick, "Measure an audio file as a profile and match to it")
-        && let Some(open) = &app.services.pick_open
-        && let Some(path) = open("mix.copyq_measure", &AUDIO_EXTS)
+        && let Some(path) = app.pick_open("mix.copyq_measure", &AUDIO_EXTS)
     {
         measure_and_use(st, app, ui, host, &state, json!({"path": path}));
     }
@@ -850,12 +853,20 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
     pill_ui(app, ui, host, &mut st.fam, place(pill_w(ui, "Delta"), btn_h, 14.0), "delta", "Delta").on_hover_text("Play only what the match changes");
     let link_label = place(26.0, 22.0, 2.0);
     p.text(pos2(link_label.left(), cy), Align2::LEFT_CENTER, "Link", regular(LABEL_SIZE), pal.text_body);
-    family::segmented_param(app, ui, host, &mut st.fam, &FAMILY, place(190.0, 22.0, 6.0), pal, "link", None, 1, SelectionStyle::Filled, false);
-    let group_r = place(78.0, 22.0, 8.0);
-    let group_text = host.ins.link_group.map_or_else(|| "No group".to_string(), |g| format!("Group {g}"));
-    let resp = card_button(ui, group_r, "copyq-group", pal, Btn::new(&group_text).on(host.ins.link_group.is_some()), Sense::click())
-        .on_hover_text("The link group this module is in: modules in one group (on any track) share what they measure");
-    egui::Popup::menu(&resp).show(|ui| crate::link_picker::link_menu(app, ui, host.track, host.ins, true));
+    // A plug-in host links nothing: drawn, inactive.
+    let links = app.links();
+    ui.scope(|ui| {
+        if !links {
+            ui.multiply_opacity(0.42);
+            ui.disable();
+        }
+        family::segmented_param(app, ui, host, &mut st.fam, &FAMILY, place(190.0, 22.0, 6.0), pal, "link", None, 1, SelectionStyle::Filled, false);
+        let group_r = place(78.0, 22.0, 8.0);
+        let group_text = host.ins.link_group.map_or_else(|| "No group".to_string(), |g| format!("Group {g}"));
+        let resp = card_button(ui, group_r, "copyq-group", pal, Btn::new(&group_text).on(host.ins.link_group.is_some()), Sense::click())
+            .on_hover_text("The link group this module is in: modules in one group (on any track) share what they measure");
+        egui::Popup::menu(&resp).show(|ui| app.link_menu(ui, host));
+    });
     let send_r = Rect::from_min_size(pos2(switch_row.right() - 112.0, cy - 11.0), vec2(112.0, 22.0));
     if button(
         ui,

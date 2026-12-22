@@ -51,6 +51,25 @@ pub trait EditorHost {
     fn set_bypass(&mut self, _host: &Host, _on: bool) {}
     /// Loads an impulse response file for amp `amp` (AmpEngine's cabinet).
     fn load_impulse(&mut self, host: &Host, amp: usize, path: &str);
+    /// Loads (`Some(path)`) or clears (`None`) reference track `slot` (LevelUp's Reference tab:
+    /// `mix.module_reference` in the app). The default: references need the app.
+    fn load_reference(&mut self, _host: &Host, _slot: usize, _path: Option<&str>) -> Result<(), String> {
+        Err("Reference tracks load inside FreeDAWm".into())
+    }
+    /// Runs one of the DAW's own commands (`id` with `params`, as the editor built them; merged
+    /// into `merge`'s undo step if given): CopyQ's targets and its measuring, sending a match on
+    /// to a new CleanQ. The default: such commands need the app.
+    fn command(&mut self, _host: &Host, id: &str, _params: Value, _merge: Option<&str>) -> Result<Value, String> {
+        Err(format!("{} works inside FreeDAWm", command_name(id)))
+    }
+    /// Whether [`Self::pick_open`] can show a dialog (the button that needs one is drawn off
+    /// otherwise).
+    fn can_pick_open(&self) -> bool {
+        false
+    }
+    /// The link group menu of a module that links across tracks (the app's link picker), drawn
+    /// in `ui`; nothing by default (see [`Self::links`]).
+    fn link_menu(&mut self, _ui: &mut egui::Ui, _host: &Host) {}
     /// The module as the host has it now (it may have changed since `host.ins` was taken this
     /// frame).
     fn live_module(&self, host: &Host) -> Option<Insert>;
@@ -148,6 +167,16 @@ impl ParamGestures {
     /// The events since the last drain.
     pub fn drain(&mut self) -> Vec<GestureEvent> {
         std::mem::take(&mut self.events)
+    }
+}
+
+/// What a DAW command is called for the user ("Measuring" for `mix.copyq_measure`).
+fn command_name(id: &str) -> &str {
+    match id {
+        "mix.copyq_measure" => "Measuring a profile",
+        "mix.module_copyq" => "Matching to a profile",
+        "mix.module_add" => "Adding a module",
+        _ => "This",
     }
 }
 
