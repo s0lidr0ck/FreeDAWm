@@ -8,6 +8,7 @@ use crate::Services;
 use egui::{Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use serde_json::json;
+use soundcraft_model::TrackId;
 
 /// A test editor: one dial on CleanQ's `outGain` at (50, 20), 100 x 130.
 #[derive(Clone, Default)]
@@ -24,7 +25,8 @@ impl VstEditor for DialEditor {
     fn size(&self, _ins: &Insert) -> Vec2 {
         vec2(300.0, 200.0)
     }
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
+        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         let r = Rect::from_min_size(host.rect.min + DIAL_AT, vec2(100.0, 130.0));
         let o = DialOpts { label: "Out", value_text: "x", default: 0.5, ..DialOpts::default() };
         dial_param(app, ui, host, &mut self.fam, &FAM, r, &VstPalette::THEME_DEFAULTS, "outGain", &o);
@@ -158,4 +160,50 @@ fn juce_wheel_units() {
     let mut out = ctx.run_ui(raw, |ui| got = juce_wheel_delta_y(ui));
     out.textures_delta.clear();
     assert!((got - 2.0 * JUCE_NOTCH_DELTA_Y).abs() < 1e-6);
+}
+
+mod presets_parity {
+    use crate::editor_kit::presets;
+
+    /// Built-in effects parity, bug 3: the narrow drawer's Save wrote no name or tags, every stored
+    /// parameter (Bypass and what the editor keeps out of presets too), no CleanQ guides, and
+    /// took a factory preset's name. Both views now write through `user_preset_body`, and the
+    /// drawer refuses a factory name (`is_factory_name`).
+    #[test]
+    fn one_body_for_every_save_path() {
+        let info = soundcraft_dsp::plugin_info("fs_levelup").unwrap();
+        let skip = crate::editors::not_in_presets(info.id);
+        assert!(skip.contains(&"reference") && skip.contains(&"learn"));
+        let extra = Some(("x", serde_json::json!({"k": 1})));
+        let body = presets::user_preset_body(info, skip, |id| info.param(id).map_or(0.0, |p| p.default), "Mine", "loud", extra);
+        assert_eq!(body["name"], "Mine");
+        assert_eq!(body["tags"], "loud");
+        assert_eq!(body["format"], "soundcraft-plugin-preset");
+        assert_eq!(body["x"], serde_json::json!({"k": 1}));
+        let params = body["params"].as_object().unwrap();
+        for id in skip.iter().chain(&["bypass"]) {
+            assert!(!params.contains_key(*id), "{id}");
+        }
+        assert_eq!(params.len(), info.params.iter().filter(|p| p.id != "bypass" && !skip.contains(&p.id)).count());
+        // The drawer and the wide editor agree on what is left out.
+        assert_eq!(crate::editors::not_in_presets("fs_chamber"), &["mix", "level"]);
+        let sat = soundcraft_dsp::plugin_info("fs_sat").unwrap();
+        let factory = crate::fs_presets::factory_groups(sat)[0].1[0].0;
+        assert!(presets::is_factory_name(sat, factory));
+        assert!(!presets::is_factory_name(sat, "My Own Sat"));
+    }
+}
+
+/// What `soundcraft-editors` keeps of the app's tables stays equal to them: each engine's preset
+/// folder name, file-name sanitizing, Shale's scope ring.
+#[test]
+fn the_editors_crate_agrees_with_the_app() {
+    for u in crate::engine_ui::engine_uis() {
+        assert_eq!(soundcraft_editors::fs_presets::user_preset_key(u.id), u.user_presets.unwrap_or(u.id), "{}", u.id);
+    }
+    for n in ["Mine", " .hidden", "a/b:c*d", "", "ünï cödé", &"x".repeat(150)] {
+        assert_eq!(soundcraft_editors::sanitize_name(n), soundcraft_engine::io::sanitize_name(n), "{n:?}");
+    }
+    use soundcraft_editors::module_graphs::shale_scope;
+    assert_eq!((shale_scope::SCOPE_BINS, shale_scope::SCOPE_VALUES), (crate::shale_ui::SCOPE_BINS, crate::shale_ui::SCOPE_VALUES));
 }

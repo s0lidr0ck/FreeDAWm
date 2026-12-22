@@ -35,15 +35,7 @@ pub fn write_user(app: &SoundApp, plugin: &str, name: &str, body: &Value) -> Res
     write_user_in(app.preset_dir.as_deref(), plugin, name, body)
 }
 
-/// [`write_user`] under the preset folder `root` (`None`: no user presets).
-pub fn write_user_in(root: Option<&std::path::Path>, plugin: &str, name: &str, body: &Value) -> Result<String, String> {
-    let dir = root.map(|d| d.join(crate::preset_folder_name(plugin))).ok_or("User presets need the desktop app")?;
-    let clean = soundcraft_engine::io::sanitize_name(name.trim());
-    let clean = if clean.is_empty() { "Preset".to_string() } else { clean };
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(format!("{clean}.json")), body.to_string()).map_err(|e| e.to_string())?;
-    Ok(clean)
-}
+pub use soundcraft_editors::preset_house::write_user_in;
 
 /// The names of a plug-in's user presets, sorted.
 pub fn user_names(app: &SoundApp, plugin: &str) -> Vec<String> {

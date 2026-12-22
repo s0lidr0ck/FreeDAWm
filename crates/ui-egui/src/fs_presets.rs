@@ -2,53 +2,20 @@
 //! preset menu) and the import of the owner's FireStation user presets
 //! (`presets.import_firestation`, File › Import › FireStation User Presets).
 
+#[cfg(test)]
+use soundcraft_dsp::plugins::fs::factory_presets;
+pub use soundcraft_editors::fs_presets::*;
+
 use crate::SoundApp;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use soundcraft_dsp::PluginInfo;
-use soundcraft_dsp::plugins::fs::{FsPreset, factory_presets};
-use std::collections::HashMap;
+use soundcraft_dsp::plugins::fs::FsPreset;
 use std::path::Path;
-use std::sync::OnceLock;
 
 /// FireStation's per-engine folder (under `FireStation` in `data_root`: `%APPDATA%` on Windows) and the SoundCraft plugin it
 /// is, for every engine with one (`EngineUi::user_presets`).
 pub fn engine_folders() -> Vec<(&'static str, &'static str)> {
     crate::engine_ui::engine_uis().iter().filter_map(|u| u.user_presets.map(|f| (f, u.id))).collect()
-}
-
-/// A preset's values as `mix.module_params` takes them. As FireStation loads a preset, only the
-/// values it lists are set (`loadPreset` sets each of `preset.values`), with the exceptions of
-/// [`fill_missing`].
-fn params_of(info: &PluginInfo, p: &FsPreset) -> Map<String, Value> {
-    let mut m = p.values.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    fill_missing(info, &mut m);
-    m
-}
-
-/// Parameters a preset that does not list them still sets, to their defaults, per plugin: Comp's
-/// presets from before Multiband load in Parallel at the default crossovers, not in whatever split
-/// the module was in. Every recall path (the editor, the drawer's menu, the browser) goes through
-/// here, so a preset sounds the same wherever it is loaded.
-const FILLED: &[(&str, &[&str])] = &[("fs_comp", &["split", "xoverLo", "xoverHi"])];
-
-/// Adds [`FILLED`]'s parameters of `info`'s plugin that `params` does not list, at their defaults.
-pub fn fill_missing(info: &PluginInfo, params: &mut Map<String, Value>) {
-    let Some((_, ids)) = FILLED.iter().find(|(id, _)| *id == info.id) else { return };
-    for id in *ids {
-        if !params.contains_key(*id)
-            && let Some(p) = info.param(id)
-        {
-            params.insert((*id).to_string(), json!(p.default));
-        }
-    }
-}
-
-/// A factory preset of `info`'s plugin: its name and the parameters to set. `None` if the JSON
-/// is not a preset.
-pub fn factory_recall(info: &PluginInfo, list_name: &str, json: &str) -> Option<(String, Map<String, Value>)> {
-    let p = FsPreset::parse(json, info)?;
-    let name = if p.name.trim().is_empty() { list_name.to_string() } else { p.name.clone() };
-    Some((name, params_of(info, &p)))
 }
 
 /// A factory preset's modulation patch (`"modulation"` beside its values: a built-in synth's
@@ -86,31 +53,6 @@ pub(crate) fn tiered_rows(ui: &mut egui::Ui, list: &[(&'static str, &'static str
         last = tier;
         row(ui, name, json);
     }
-}
-
-/// A plugin's factory presets in one group: `(group, [(name, json)])`.
-pub type FactoryGroup = (String, Vec<(&'static str, &'static str)>);
-
-/// The factory presets of a plugin by group, in the order the groups first appear. A preset
-/// without a group goes under "Other". Parsed once per process for every built-in (the preset
-/// menu asks every frame while it is open); empty for a plugin without factory presets.
-pub fn factory_groups(info: &PluginInfo) -> &'static [FactoryGroup] {
-    static GROUPS: OnceLock<HashMap<&'static str, Vec<FactoryGroup>>> = OnceLock::new();
-    let all = GROUPS
-        .get_or_init(|| soundcraft_dsp::plugins().iter().filter(|p| !factory_presets(p.id).is_empty()).map(|p| (p.id, group_presets(p))).collect());
-    all.get(info.id).map_or(&[], Vec::as_slice)
-}
-
-fn group_presets(info: &PluginInfo) -> Vec<FactoryGroup> {
-    let mut out: Vec<FactoryGroup> = Vec::new();
-    for (name, json) in factory_presets(info.id) {
-        let group = FsPreset::parse(json, info).map(|p| p.group).filter(|g| !g.trim().is_empty()).unwrap_or_else(|| "Other".to_string());
-        match out.iter_mut().find(|(g, _)| *g == group) {
-            Some((_, list)) => list.push((name, json)),
-            None => out.push((group, vec![(name, json)])),
-        }
-    }
-    out
 }
 
 /// The factory section of a module's preset menu: a "Factory" header and a submenu per group.

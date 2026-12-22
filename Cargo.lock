@@ -6200,6 +6200,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "soundcraft-editors"
+version = "0.12.0"
+dependencies = [
+ "egui",
+ "log",
+ "serde",
+ "serde_json",
+ "soundcraft-dsp",
+ "soundcraft-model",
+]
+
+[[package]]
 name = "soundcraft-engine"
 version = "0.12.0"
 dependencies = [
@@ -6504,6 +6516,7 @@ dependencies = [
  "soundcraft-band",
  "soundcraft-clap-host",
  "soundcraft-dsp",
+ "soundcraft-editors",
  "soundcraft-engine",
  "soundcraft-midi",
  "soundcraft-mix",

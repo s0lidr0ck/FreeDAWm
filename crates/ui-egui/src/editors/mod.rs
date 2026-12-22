@@ -4,34 +4,42 @@
 //! one without opens the narrow drawer. This module list is written once; each plugin's task
 //! fills only its own module.
 
-pub mod amp;
 pub mod autopitch;
-pub mod chamber;
 pub mod cleanq;
-pub mod comp;
 pub mod copyq;
-pub mod delay;
-pub mod dist;
-pub mod filter;
 pub mod heft;
 pub mod keel;
 pub mod levelup;
 pub mod lull;
-pub mod manners;
 pub mod meters;
-pub mod mod_engine;
-pub mod pitch;
-pub mod reverb;
 pub mod rez;
-pub mod sat;
 pub mod shale;
-pub mod sift;
 pub mod sprawl;
-pub mod swale;
-pub mod tape;
-pub mod transient;
-pub mod twine;
-pub mod vint;
+
+/// The editors drawn against [`crate::editor_kit::EditorHost`] (`soundcraft-editors`), each
+/// with the app's draw entry (`draw`) next to its re-exported module.
+macro_rules! hosted {
+    ($($m:ident),* $(,)?) => {
+        $(
+            pub mod $m {
+                pub use soundcraft_editors::editors::$m::*;
+
+                /// The wide editor in the Mix window (`EngineUi::wide_editor`).
+                pub(crate) fn draw(
+                    app: &mut crate::SoundApp,
+                    ui: &mut egui::Ui,
+                    track: &soundcraft_model::Track,
+                    module: soundcraft_model::ModuleId,
+                    meters: Option<&soundcraft_mix::StripMeter>,
+                ) {
+                    crate::editor_kit::run_hosted::<Editor>(app, ui, track, module, meters);
+                }
+            }
+        )*
+    };
+}
+
+hosted!(amp, chamber, comp, delay, dist, filter, manners, mod_engine, pitch, reverb, sat, sift, swale, tape, transient, twine, vint);
 
 use crate::SoundApp;
 use egui::Ui;

@@ -67,6 +67,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("asio-latency", 4),
     ("automation", 5),
     ("net", 5),
+    ("editors", 6),
     ("ui-egui", 6),
     ("plugin-window", 6),
 ];
