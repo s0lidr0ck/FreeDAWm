@@ -10,6 +10,7 @@
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillStyle, SelectionStyle, pill_height, segmented_ex};
 use crate::editor_kit::family::{self, Family, FamilyState, HeaderRects};
 use crate::editor_kit::look::{self, BLURB_SIZE, CAPTION_SIZE, font, tracked_width};
@@ -93,7 +94,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { vec2(DEFAULT_WIDTH, required_height(style_of(ins), pv(ins, d::P_FIFTH))) }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -116,7 +117,7 @@ fn take_top(b: &mut Rect, h: f32) -> Rect {
 
 /// What both layouts do first: the scripted drawer tabs and the preset browser, which covers the
 /// whole editor while it is open (then `true`: paint nothing else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> bool {
     // "Style", "Interval" (the menus) and "More" are the slim layout's.
     match family::take_drawer_tab(app, host, &mut st.fam).as_deref() {
         Some("Style") if st.slim => st.style_open = true,
@@ -185,7 +186,7 @@ fn foot_text(ins: &Insert, style: i32, lamp: f32) -> String {
 }
 
 /// The 5th's Mode switch in `r`.
-fn fifth_mode_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Editor, r: Rect) {
+fn fifth_mode_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut Editor, r: Rect) {
     let sel = pv(host.ins, d::P_FIFTH_MODE).round() as usize;
     if let Some(i) = segmented_ex(ui, r, "fifthMode", &PALETTE, PITCH_PARAMS[d::P_FIFTH_MODE].choices, 1, Some(sel), SelectionStyle::Filled, false) {
         family::set(app, host, &mut st.fam, &FAMILY, "fifthMode", i as f32);
@@ -199,7 +200,7 @@ fn timer(ui: &Ui, host: &Host, style: i32) {
     }
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }
@@ -317,7 +318,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
 /// One `fs::Dial` (`look::styleDial`: the family's knob, mixed-case labels), named per style
 /// (`knobLabel`) and printed by `formatValue`.
 #[allow(clippy::too_many_arguments)]
-fn dial(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Editor, r: Rect, i: usize, style: i32, small: bool) {
+fn dial(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut Editor, r: Rect, i: usize, style: i32, small: bool) {
     let pid = id(i);
     let label = cfg::knob_label(style, i).unwrap_or_else(|| PITCH_PARAMS.get(i).map_or("", |p| p.name));
     let text = cfg::format_value(i, family::value01(host, pid));

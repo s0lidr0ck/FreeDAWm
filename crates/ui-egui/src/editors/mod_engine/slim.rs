@@ -10,7 +10,7 @@ use super::{
     Editor, FAMILY, PALETTE, ROW1_DIALS, ROW2_DIALS, SWITCH_ROWS, cal_spec, calibrate_ui, cfg, choices, d, dial_ui, lfo_text, link_text, link_ui,
     pick_circuit, prelude, switch_def, switch_seg,
 };
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::controls::{PillStyle, pill_height, segmented_id, tip};
 use crate::editor_kit::family;
@@ -23,7 +23,7 @@ const BIG_KNOB: f32 = 56.0;
 const SMALL_KNOB: f32 = 40.0;
 const LABEL_W: f32 = 46.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let Some((circuit, c, synced)) = prelude(st, app, ui, host) else { return };
     let ed = host.rect;
     let pal = &PALETTE;

@@ -9,6 +9,7 @@ mod scope;
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, SelectionStyle, segmented};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{CAPTION_SIZE, LABEL_SIZE, paint_background, paint_panel, paint_title};
@@ -109,7 +110,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { SIZE }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -134,7 +135,7 @@ fn index(host: &Host, id: &str) -> i32 {
 /// A Segmented bound to choice parameter `id`: a click is one undo step.
 #[allow(clippy::too_many_arguments)]
 fn seg_param(
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     st: &mut FamilyState,
@@ -153,7 +154,7 @@ fn seg_param(
 
 /// What both layouts do first: the scripted drawer tabs and the preset browser, which covers the
 /// whole editor while it is open (then `true`: paint nothing else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> bool {
     if !st.init {
         st.init = true;
         st.fam.presets.category = "All".into();
@@ -189,7 +190,7 @@ const SMALL_DIALS: [(&str, &str); 4] = [("attackTime", "Attack Time"), ("sustain
 
 /// One dial (`attachDial`) in `r`: its readout, its default, one undo step per gesture.
 #[allow(clippy::too_many_arguments)]
-fn dial_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, small: bool) {
+fn dial_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, small: bool) {
     let value_text = value_text(host, id);
     let default = host.info.param(id).map_or(0.5, |p| p.to_normalized(p.default));
     let o = DialOpts { label, value_text: &value_text, default, small, ..DialOpts::default() };
@@ -197,7 +198,7 @@ fn dial_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, 
 }
 
 /// A Focus selector (`attackFocus`, `sustainFocus`) in `r`.
-fn focus_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str) {
+fn focus_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str) {
     seg_param(app, ui, host, fam, r, &PALETTE, id, &FOCUS_NAMES, index(host, id).clamp(0, 3) as usize);
 }
 
@@ -208,7 +209,7 @@ fn scope_ui(ui: &Ui, host: &Host, r: Rect) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }

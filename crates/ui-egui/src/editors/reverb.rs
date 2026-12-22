@@ -11,6 +11,7 @@ mod slim;
 
 use super::delay::{columns, tempo_readout};
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::DialOpts;
 use crate::editor_kit::controls::{PillLook, SelectionStyle};
 use crate::editor_kit::family::{self, Family, FamilyState, dial_attached, pill_param, segmented_param};
@@ -120,7 +121,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { vec2(K_DEFAULT_WIDTH, required_height(ins)) }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -129,18 +130,18 @@ impl VstEditor for Editor {
     }
 }
 
-fn host_bpm(host: &Host) -> f32 {
-    let t = host.session.tempo.tempo_at_tick(0) as f32;
+fn host_bpm(app: &dyn EditorHost) -> f32 {
+    let t = app.tempo_bpm();
     if t.is_finite() { t } else { 0.0 }
 }
 
 /// `getEffectiveBpm()`: the engine's (readout `[3]`) while it plays, else the session's on Host
 /// (20 BPM or more), else the Manual BPM.
-fn effective_bpm(host: &Host, ro: Option<[f32; 8]>) -> f32 {
+fn effective_bpm(app: &dyn EditorHost, host: &Host, ro: Option<[f32; 8]>) -> f32 {
     if let Some(b) = ro.map(|r| r[3]).filter(|b| b.is_finite() && *b > 0.0) {
         return b;
     }
-    let hb = host_bpm(host);
+    let hb = host_bpm(app);
     if param(host, "tempoSrc") < 0.5 && hb >= 20.0 { hb } else { rd::knob_to_bpm(param(host, "tempo")) }
 }
 
@@ -225,7 +226,7 @@ fn tone_dials(a: &rc::Applicable) -> Vec<(&'static str, &'static str)> {
 
 /// What both layouts do first: the scripted drawer tabs and the preset browser, which covers
 /// the whole editor while it is open (then `true`: paint nothing else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host) -> bool {
     st.tab = st.tab.min(TABS.len() - 1);
     if let Some(tab) = family::take_drawer_tab(app, host, &mut st.fam) {
         if let Some(i) = TABS.iter().position(|t| t.eq_ignore_ascii_case(&tab)) {
@@ -243,18 +244,18 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) -> boo
 
 /// One of the editor's dials (`attachDial`), its readout at `bpm`.
 #[allow(clippy::too_many_arguments)]
-fn dial_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, small: bool, bpm: f32) {
+fn dial_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, small: bool, bpm: f32) {
     let text = value_text(host, id, param(host, id), bpm);
     let o = DialOpts { label, value_text: &text, small, ..DialOpts::default() };
     dial_attached(app, ui, host, fam, &FAM, rect, &PALETTE, id, &o);
 }
 
 /// The foot's Freeze pill.
-fn freeze_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect) {
+fn freeze_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect) {
     pill_param(app, ui, host, fam, &FAM, r, &PALETTE, "freeze", "Freeze", PLAIN);
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host) {
     let pal = &PALETTE;
     let r = host.rect;
     if prelude(st, app, ui, host) {
@@ -268,7 +269,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
     let machine = model(ins, "machine");
     let l = layout(r, a.color);
     let ro = readouts(host);
-    let bpm = effective_bpm(host, ro);
+    let bpm = effective_bpm(app, host, ro);
 
     // ---- paint()
     let blurb = rc::header_blurb(machine, model(ins, "color"));
@@ -287,7 +288,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
         segmented_param(app, ui, host, &mut st.fam, &FAM, cr, pal, "color", None, 1, SelectionStyle::Filled, false);
     }
 
-    let dial = |app: &mut SoundApp, ui: &mut Ui, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, small: bool| {
+    let dial = |app: &mut dyn EditorHost, ui: &mut Ui, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, small: bool| {
         dial_ui(app, ui, host, fam, rect, id, label, small, bpm);
     };
     let cols = columns(l.main, 4);
@@ -356,7 +357,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
     let fr = Rect::from_min_size(pos2(f.right() - 62.0, f.center().y - pill_h * 0.5), vec2(62.0, pill_h));
     freeze_ui(app, ui, host, &mut st.fam, fr);
     let readout = Rect::from_min_max(f.min, pos2(fr.left() - 12.0, f.bottom()));
-    let text = tempo_readout(param(host, "tempoSrc") < 0.5, host_bpm(host), bpm);
+    let text = tempo_readout(param(host, "tempoSrc") < 0.5, host_bpm(app), bpm);
     p.with_clip_rect(readout).text(pos2(readout.left(), readout.center().y), Align2::LEFT_CENTER, text, font(CAPTION_SIZE, false), pal.text_faint);
 
     if ro.is_some() || st.fam.presets.message.is_some() {

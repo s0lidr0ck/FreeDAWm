@@ -5,7 +5,7 @@
 //! (Attack Time, Sustain Time, Mix, Output). The gestures are the full editor's own code.
 
 use super::{Editor, FAMILY, FOCUS_NOTE, PALETTE, SMALL_DIALS, SOURCES, dial_ui, focus_ui, prelude, scope_ui, source_of};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::family;
 use crate::editor_kit::look::{CAPTION_SIZE, paint_background, paint_panel};
@@ -16,7 +16,7 @@ const SCOPE_H: f32 = 150.0;
 const BIG_KNOB: f32 = 70.0;
 const SMALL_KNOB: f32 = 44.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }

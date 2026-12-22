@@ -7,7 +7,7 @@
 
 use super::config::{CircuitDef, Column, Control, Face, Glyph, Kind, PanelLine, PanelText, Placed, ToggleStyle};
 use super::{Editor, FAMILY, PALETTE, circuit, face_bounds, face_controls, knob, paint_face, pv, scope};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, dial, pill_ex, pill_height, segmented};
 use crate::editor_kit::family::{self, FamilyState, HeaderRects, small_pill_w};
@@ -234,7 +234,7 @@ fn fit_scale(f: &Face, w: f32) -> f32 {
 
 // ============================================================================ the editor
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if !st.init {
         st.init = true;
         st.fam.presets.category = "All".into();
@@ -443,7 +443,7 @@ fn run_h(r: &Run) -> f32 {
 
 /// The flavour circuits' panel turned as the EQs' faces are: each column of the full editor a row
 /// here (its title, then its controls left to right). `r`: the top. Returns the bottom.
-fn rows(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut FamilyState, r: Rect, c: i32) -> f32 {
+fn rows(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut FamilyState, r: Rect, c: i32) -> f32 {
     let pal = &PALETTE;
     let enh_type = (pv(host, d::P_ENH_TYPE).round() as i32).clamp(0, 2);
     let cols = super::columns_for(c, enh_type);

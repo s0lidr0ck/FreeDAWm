@@ -164,6 +164,8 @@ const GB_R3: f32 = 3300000.0;
 
 // 33609: how far the other side of zero the recovery reference sits, in dB of gain reduction
 const NV_REF: f32 = 14.2;
+/// 33609 diode bridge: the least gain its solver works with (-600 dB), so `1 / g` stays finite.
+const BR_G_MIN: f32 = 1.0e-30;
 
 // 670: dB of gain reduction per 100 % of output overshoot past the DC threshold, rectifier softness,
 // grid signal relative to the tubes' exponential constant, push-pull imbalance
@@ -1129,10 +1131,16 @@ impl LaneModel {
             // diode bridge, voltage-driven: per leg (x - v) / 47k = v / 2k8 + 2 Id sinh (v / nVt). With z = v / nVt and
             // k = what sets the small-signal gain 1 / (1 + k): solve z + k sinh z = X. Newton from the linear answer
             // (always from above, so it cannot overshoot).
+            //
+            // Rust: the gain is floored at -600 dB first. A keyed (or look-ahead) lane measures
+            // feed-forward with this style's feedback slope (up to 120), so a loud key can ask
+            // for thousands of dB of reduction; `g_lin` then underflows to 0, `k` to infinity,
+            // and `inf * 0` turned the output into NaN. Above the floor nothing changes.
+            let g = cmax(c.g_lin, BR_G_MIN);
             let m = self.br_s * self.sat_m;
-            let k = 1.0 / c.g_lin - 1.0;
+            let k = 1.0 / g - 1.0;
             let x = clamp_t(v * m, -12.0, 12.0);
-            let mut z = x * c.g_lin;
+            let mut z = x * g;
             for _ in 0..4 {
                 let e = z.exp();
                 let sh = 0.5 * (e - 1.0 / e);
