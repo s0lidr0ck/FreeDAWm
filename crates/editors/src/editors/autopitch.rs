@@ -16,20 +16,16 @@
 //!
 //! Every change goes through `mix.module_params` (one undo step per gesture).
 
-use crate::SoundApp;
 use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, dial, pill_ex, pill_height, segmented_ex, segmented_id, tip};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{CAPTION_SIZE, LABEL_SIZE, TINY_SIZE, paint_background, paint_panel, paint_title};
 use crate::editor_kit::palette::al;
 use crate::editor_kit::presets;
-use crate::editor_kit::{Host, VstEditor, VstPalette, argb, end_gesture, param, readouts, run_with, set_params, set_params_merged};
+use crate::editor_kit::{Host, VstEditor, VstPalette, argb, end_gesture, param, readouts, set_params, set_params_merged};
 use crate::theme::regular;
 use egui::{Align2, Color32, Rect, Response, Stroke, Ui, Vec2, pos2, vec2};
-use serde_json::json;
 use soundcraft_dsp::plugins::autopitch::{NOTE_NAMES, SCALE_CUSTOM, SCALES, STYLE_CUSTOM, STYLE_HARD, STYLE_NATURAL, STYLE_VALUES, rotate};
-use soundcraft_mix::StripMeter;
-use soundcraft_model::{ModuleId, Track};
 use std::collections::VecDeque;
 
 const PAD_X: f32 = 22.0;
@@ -54,7 +50,7 @@ pub const PALETTE: VstPalette = VstPalette::engine_look(argb(ACCENT));
 
 /// A/B and Undo walk every parameter but the key, the scale, the notes, the mode and the voice
 /// range, which presets leave alone too: recalling Hard never changes the key or the mode.
-pub(crate) const FAMILY: Family = Family::new(
+pub const FAMILY: Family = Family::new(
     "AutoPitch",
     &["key", "scale", "note0", "note1", "note2", "note3", "note4", "note5", "note6", "note7", "note8", "note9", "note10", "note11", "mode", "range"],
 );
@@ -126,17 +122,13 @@ fn note_name(cents: f32, mask: u16) -> String {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Editor {
+pub struct Editor {
     init: bool,
     fam: FamilyState,
     /// (time, sung, corrected) as the readouts gave them, newest last.
     hist: VecDeque<(f64, f32, f32)>,
     /// The display's centre (MIDI cents), following the voice slowly.
     centre: f32,
-}
-
-pub(crate) fn draw(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    run_with::<Editor>(app, ui, track, module, meters, |_, _| {});
 }
 
 impl VstEditor for Editor {
@@ -147,7 +139,6 @@ impl VstEditor for Editor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         editor_ui(self, app, ui, host);
     }
 }
@@ -179,7 +170,7 @@ fn with_custom(host: &Host, id: &str, v: f32) -> Vec<(&'static str, f32)> {
     list
 }
 
-fn dial_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, dials: &[(&str, &str)]) {
+fn dial_row(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, dials: &[(&str, &str)]) {
     let cell_w = (r.width() / dials.len().max(1) as f32).trunc();
     for (i, (id, label)) in dials.iter().enumerate() {
         let cell = Rect::from_min_size(pos2(r.left() + cell_w * i as f32, r.top()), vec2(cell_w, r.height()));
@@ -220,7 +211,7 @@ fn plain() -> PillLook {
     PillLook { tracked: false, ..PillLook::default() }
 }
 
-fn header_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, header: Rect) {
+fn header_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, header: Rect) {
     let pal = &PALETTE;
     let title_w = paint_title(ui.painter(), header, "Plumb", "Pitch Correction", pal);
     let h = pill_height(PillStyle::Small);
@@ -243,10 +234,7 @@ fn header_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, head
     let resp = pill_ex(ui, bypass, "ap-bypass", pal, "Bypass", on, PillStyle::Small, look);
     if resp.clicked() {
         end_gesture(app);
-        let r = app.run("mix.module_bypass", json!({"track": host.track.0, "module": host.ins.id.0, "value": !on})).map(|_| ());
-        if let Err(e) = r {
-            app.ui.status = e;
-        }
+        app.set_bypass(host, !on);
     }
     let _ = resp.on_hover_text("Take Plumb out of the signal (the voice still comes out delayed alike, so nothing moves in time).");
     let free = Rect::from_min_max(pos2(header.left() + title_w + 16.0, header.top()), pos2(undo.left() - 16.0, header.bottom()));
@@ -272,7 +260,7 @@ fn header_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, head
 }
 
 /// The character switch (Natural / Hard tune; neither lit under Custom) and the mode's line.
-fn character_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, row: Rect) {
+fn character_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, row: Rect) {
     let pal = &PALETTE;
     let seg = Rect::from_min_size(pos2(row.left(), row.top() + 2.0), vec2(300.0, row.height() - 4.0));
     let s = style(host);
@@ -334,7 +322,7 @@ fn delay_ms(host: &Host) -> f32 {
 }
 
 /// The key, the scale and the twelve notes.
-fn key_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, panel: Rect) {
+fn key_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, panel: Rect) {
     let pal = &PALETTE;
     paint_panel(ui.painter(), panel, 10.0);
     group_label(ui.painter(), panel, "Key");
@@ -544,7 +532,7 @@ fn display_ui(st: &mut Editor, ui: &mut Ui, host: &Host, panel: Rect) {
     }
 }
 
-fn controls_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, row: Rect) {
+fn controls_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, row: Rect) {
     let pal = &PALETTE;
     let widths = [row.width() * 0.62 - GAP / 2.0, row.width() * 0.38 - GAP / 2.0];
     let left = Rect::from_min_size(row.min, vec2(widths[0], row.height()));
@@ -590,7 +578,7 @@ fn controls_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, ro
     }
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let _ = family::take_drawer_tab(app, host, &mut st.fam);
     if !st.init {
         st.init = true;
