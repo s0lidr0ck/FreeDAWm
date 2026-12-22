@@ -13,7 +13,7 @@ use super::{
     paint_correction, paint_scope, pairing_ui, panel_sel, platform_click, platform_target, platform_verdict, prelude, preview_text, ref_row,
     ref_status, reset_ui, status_line, tabs_ui,
 };
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{PillStyle, pill_width};
 use crate::editor_kit::look::{tracked_text, tracked_width};
 use crate::editor_kit::palette::al;
@@ -28,7 +28,7 @@ const ROW_H: f32 = 24.0;
 const SCOPE_H: f32 = 150.0;
 const KNOB: f32 = 50.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let ed = host.rect;
     let Some((rd, history)) = prelude(st, app, ui, host) else { return };
     let p = ui.painter().clone();
@@ -57,7 +57,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
     let pair_r = Rect::from_min_max(pos2(role_r.right() + 8.0, y), pos2(x0 + w, y + 22.0));
     pairing_ui(app, ui, host, role_r, pair_r);
     y += 22.0 + 4.0;
-    let (text, colour) = status_line(host, &rd);
+    let (text, colour) = status_line(app, host, &rd);
     y += sk::wrapped(ui, row(y, 50.0), &text, 10.5, colour, 3) + GAP;
 
     // ---- 3. the open tab
@@ -75,7 +75,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
 /// The Level tab from `r`'s top; returns its bottom.
 fn level_tab(
     st: &mut Editor,
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     r: Rect,
@@ -109,7 +109,7 @@ fn level_tab(
 }
 
 /// The Reference tab from `r`'s top; returns its bottom.
-fn reference_tab(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, rd: &super::Readings) -> f32 {
+fn reference_tab(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, rd: &super::Readings) -> f32 {
     let (x0, w) = (r.left(), r.width());
     let mut y = r.top();
     listen_ui(app, ui, host, Rect::from_min_size(pos2(x0, y), vec2(w, 26.0)));
@@ -126,7 +126,7 @@ fn reference_tab(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, 
 }
 
 /// The Deliver tab from `r`'s top; returns its bottom.
-fn deliver_tab(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, rd: &super::Readings) -> f32 {
+fn deliver_tab(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, rd: &super::Readings) -> f32 {
     let p = ui.painter().clone();
     let (x0, w) = (r.left(), r.width());
     let mut y = r.top();

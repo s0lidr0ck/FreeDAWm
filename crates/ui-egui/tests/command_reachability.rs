@@ -167,7 +167,10 @@ fn ui_source() -> String {
         }
     }
     let mut s = String::new();
-    walk(&Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())).join("src"), &mut s);
+    let here = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())).to_path_buf();
+    walk(&here.join("src"), &mut s);
+    // The editors the app draws live in `soundcraft-editors`.
+    walk(&here.join("../editors/src"), &mut s);
     s
 }
 

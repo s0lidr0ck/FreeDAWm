@@ -20,13 +20,13 @@ const MIN_SPAN_OCT: f32 = 0.5;
 /// The sounds' scale: this many dB from the top of the plot to its bottom.
 const SOUND_SPAN_DB: f32 = 60.0;
 /// The handles: the range's low and high edges, then the three splits.
-pub(crate) const EDGE_LO: usize = 0;
-pub(crate) const EDGE_HI: usize = 1;
-pub(crate) const SPLIT: usize = 2;
+pub const EDGE_LO: usize = 0;
+pub const EDGE_HI: usize = 1;
+pub const SPLIT: usize = 2;
 
 /// What is drawn. A curve that is `None` is not known (nothing playing and nothing stored).
 #[derive(Clone, Default)]
-pub(crate) struct Shown {
+pub struct Shown {
     /// This track's sound and the target's, for curve A and curve B.
     pub source: Option<[Curve; 2]>,
     pub target: Option<[Curve; 2]>,
@@ -42,7 +42,7 @@ pub(crate) struct Shown {
 
 /// The knobs the display draws and moves.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Knobs {
+pub struct Knobs {
     pub range: (f32, f32),
     pub splits: [f32; 3],
     pub amounts: [f32; 4],
@@ -52,7 +52,7 @@ pub(crate) struct Knobs {
 
 /// What the pointer did this frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub(crate) struct Out {
+pub struct Out {
     /// A drag began (push undo).
     pub started: bool,
     /// A handle moved: (which, the new frequency).
@@ -62,12 +62,12 @@ pub(crate) struct Out {
 }
 
 /// The colour of a cut.
-pub(crate) fn cut_colour() -> Color32 {
+pub fn cut_colour() -> Color32 {
     argb(0xFFE8_9A5B)
 }
 
 /// The plot area inside the display `r` (under the legend, above the frequency labels).
-pub(crate) fn plot_rect(r: Rect, compact: bool) -> Rect {
+pub fn plot_rect(r: Rect, compact: bool) -> Rect {
     if compact {
         let b = r.shrink2(vec2(8.0, 8.0));
         Rect::from_min_max(pos2(b.left(), b.top() + 18.0), pos2(b.right(), b.bottom() - 13.0))
@@ -105,7 +105,7 @@ fn gain_points(plot: Rect, c: &Curve, scale: f32) -> Vec<Pos2> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw(ui: &mut Ui, r: Rect, pal: &VstPalette, shown: &Shown, knobs: Knobs, dragging: &mut Option<usize>, compact: bool) -> Out {
+pub fn draw(ui: &mut Ui, r: Rect, pal: &VstPalette, shown: &Shown, knobs: Knobs, dragging: &mut Option<usize>, compact: bool) -> Out {
     let p = ui.painter().clone();
     paint_panel(&p, r, 10.0);
     let b = r.shrink2(if compact { vec2(8.0, 8.0) } else { vec2(12.0, 10.0) });

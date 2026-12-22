@@ -8,7 +8,7 @@ use super::{
     AUDIO_EXTS, Editor, FAMILY, PALETTE, button, dial_ui, display_ui, freeze, frozen, library_ui, measure_and_use, measured, name_box, pill_ui,
     pill_w, prelude, save_measured, send_to_cleanq, state_of, targets_ui, unfreeze,
 };
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{Btn, PillStyle, SelectionStyle, card_button, pill_height};
 use crate::editor_kit::family;
 use crate::editor_kit::look::{CAPTION_SIZE, LABEL_SIZE, paint_background, paint_panel};
@@ -37,14 +37,14 @@ const MORE_DIALS: [(&str, &str); 8] = [
     ("amtHigh", "High"),
 ];
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }
     let ed = host.rect;
     let pal = &PALETTE;
     paint_background(ui.painter(), ed);
-    let state = state_of(app, ui, host);
+    let state = state_of(ui, host);
     let x0 = ed.left() + PAD_X;
     let w = ed.width() - 2.0 * PAD_X;
     let row = |y: f32, h: f32| Rect::from_min_size(pos2(x0, y), vec2(w, h));
@@ -144,25 +144,33 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
         // Link and its group
         ui.painter().text(pos2(x0, y + ROW_H / 2.0), Align2::LEFT_CENTER, "Link", regular(LABEL_SIZE), pal.text_body);
         let group_w = 70.0;
-        family::segmented_param(
-            app,
-            ui,
-            host,
-            &mut st.fam,
-            &FAMILY,
-            Rect::from_min_max(pos2(x0 + 30.0, y), pos2(x0 + w - group_w - 6.0, y + ROW_H)),
-            pal,
-            "link",
-            None,
-            1,
-            SelectionStyle::Filled,
-            false,
-        );
-        let group_text = host.ins.link_group.map_or_else(|| "No group".to_string(), |g| format!("Group {g}"));
-        let group_r = Rect::from_min_size(pos2(x0 + w - group_w, y), vec2(group_w, ROW_H));
-        let resp = card_button(ui, group_r, "copyq-group", pal, Btn::new(&group_text).on(host.ins.link_group.is_some()), Sense::click())
-            .on_hover_text("The link group this module is in: modules in one group (on any track) share what they measure");
-        egui::Popup::menu(&resp).show(|ui| crate::link_picker::link_menu(app, ui, host.track, host.ins, true));
+        // A plug-in host links nothing: drawn, inactive.
+        let links = app.links();
+        ui.scope(|ui| {
+            if !links {
+                ui.multiply_opacity(0.42);
+                ui.disable();
+            }
+            family::segmented_param(
+                app,
+                ui,
+                host,
+                &mut st.fam,
+                &FAMILY,
+                Rect::from_min_max(pos2(x0 + 30.0, y), pos2(x0 + w - group_w - 6.0, y + ROW_H)),
+                pal,
+                "link",
+                None,
+                1,
+                SelectionStyle::Filled,
+                false,
+            );
+            let group_text = host.ins.link_group.map_or_else(|| "No group".to_string(), |g| format!("Group {g}"));
+            let group_r = Rect::from_min_size(pos2(x0 + w - group_w, y), vec2(group_w, ROW_H));
+            let resp = card_button(ui, group_r, "copyq-group", pal, Btn::new(&group_text).on(host.ins.link_group.is_some()), Sense::click())
+                .on_hover_text("The link group this module is in: modules in one group (on any track) share what they measure");
+            egui::Popup::menu(&resp).show(|ui| app.link_menu(ui, host));
+        });
         y += ROW_H + 6.0;
         // Freeze / Unfreeze, Reset
         let half = ((w - 6.0) / 2.0).floor();
@@ -180,10 +188,9 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
         y += ROW_H + 6.0;
         // A profile from elsewhere
         let (left, right) = (Rect::from_min_size(pos2(x0, y), vec2(half, ROW_H)), Rect::from_min_size(pos2(x0 + half + 6.0, y), vec2(half, ROW_H)));
-        let can_pick = app.services.pick_open.is_some();
+        let can_pick = app.can_pick_open();
         if button(ui, left, "file", "From File\u{2026}", can_pick, "Measure an audio file as a profile and match to it")
-            && let Some(open) = &app.services.pick_open
-            && let Some(path) = open("mix.copyq_measure", &AUDIO_EXTS)
+            && let Some(path) = app.pick_open("mix.copyq_measure", &AUDIO_EXTS)
         {
             measure_and_use(st, app, ui, host, &state, json!({"path": path}));
         }

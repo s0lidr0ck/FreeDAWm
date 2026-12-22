@@ -15,6 +15,7 @@ pub mod editors;
 pub mod fonts;
 pub mod fs_presets;
 pub mod hardware_credit;
+pub mod levelup_ui;
 pub mod meters;
 pub mod module_drawer;
 pub mod module_graphs;
