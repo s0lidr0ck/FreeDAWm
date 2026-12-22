@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The folder under the user preset folder.
-pub(crate) const FOLDER: &str = "CopyQ Profiles";
+pub const FOLDER: &str = "CopyQ Profiles";
 /// Most user profiles listed.
 const MAX_LISTED: usize = 500;
 
 /// One profile in the library.
 #[derive(Clone, Debug)]
-pub(crate) struct Entry {
+pub struct Entry {
     pub name: String,
     /// Made up in code (always there, never deleted).
     pub factory: bool,
@@ -22,13 +22,13 @@ pub(crate) struct Entry {
 }
 
 /// The library folder (`None` where there is no preset folder).
-pub(crate) fn dir(preset_dir: Option<&Path>) -> Option<PathBuf> {
+pub fn dir(preset_dir: Option<&Path>) -> Option<PathBuf> {
     preset_dir.map(|d| d.join(FOLDER))
 }
 
 /// A profile's file name without its extension: the name with anything a file system could
 /// trip on turned into `_`, at most 60 characters, never empty or all dots.
-pub(crate) fn file_stem(name: &str) -> String {
+pub fn file_stem(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '(' | ')' | '+' | ',' | '&' | '.' | '\'') { c } else { '_' })
@@ -39,7 +39,7 @@ pub(crate) fn file_stem(name: &str) -> String {
 }
 
 /// Every profile: the factory ones, then the user's by name.
-pub(crate) fn scan(dir: Option<&Path>) -> Vec<Entry> {
+pub fn scan(dir: Option<&Path>) -> Vec<Entry> {
     let mut out: Vec<Entry> = factory_profiles().into_iter().map(|p| Entry { name: p.name.clone(), factory: true, profile: Arc::new(p) }).collect();
     let mut user: Vec<Entry> = dir
         .map(disk::json_files)
@@ -63,7 +63,7 @@ pub(crate) fn scan(dir: Option<&Path>) -> Vec<Entry> {
 
 /// Saves `profile` under its name (replacing a profile of that name). Returns the name it is
 /// listed under.
-pub(crate) fn save(dir: &Path, profile: &Profile) -> Result<String, String> {
+pub fn save(dir: &Path, profile: &Profile) -> Result<String, String> {
     if !profile.is_measured() {
         return Err("nothing was measured yet: switch Capture on and play".into());
     }
@@ -78,7 +78,7 @@ pub(crate) fn save(dir: &Path, profile: &Profile) -> Result<String, String> {
 }
 
 /// Removes the user profile `name`.
-pub(crate) fn delete(dir: &Path, name: &str) {
+pub fn delete(dir: &Path, name: &str) {
     disk::remove(&dir.join(format!("{}.json", file_stem(name))));
 }
 

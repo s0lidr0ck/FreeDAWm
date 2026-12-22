@@ -140,6 +140,21 @@ impl EditorHost for SoundApp {
         self.run("mix.module_reference", with(host, &[("slot", json!(slot)), ("file", json!(path))])).map(|_| ())
     }
 
+    fn command(&mut self, host: &Host, id: &str, params: Value, merge: Option<&str>) -> Result<Value, String> {
+        match merge {
+            Some(g) => self.engine.execute_merged(id, &params, &host.key(g)).map_err(|e| e.to_string()),
+            None => self.run(id, params),
+        }
+    }
+
+    fn can_pick_open(&self) -> bool {
+        self.services.pick_open.is_some()
+    }
+
+    fn link_menu(&mut self, ui: &mut egui::Ui, host: &Host) {
+        crate::link_picker::link_menu(self, ui, host.track, host.ins, true);
+    }
+
     fn links(&self) -> bool {
         true
     }
