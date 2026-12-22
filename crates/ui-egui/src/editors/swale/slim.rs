@@ -9,7 +9,7 @@
 use super::{
     Editor, FAM, Header, K_ROW_LABEL, PALETTE, dial_ctl, effective_bpm, header_controls, screen_settings, tempo_runs, toggle_more, tracked_look,
 };
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::controls::{DialOpts, LabelLayout, PillStyle, SelectionStyle, pill_height, pill_width};
 use crate::editor_kit::family::{pill_param, segmented_param};
@@ -26,12 +26,12 @@ const STAGE_KNOB: f32 = 48.0;
 const SMALL_KNOB: f32 = 36.0;
 const SYNC_H: f32 = 19.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host) {
     let pal = &PALETTE;
     let ed = host.rect;
     let p = ui.painter().clone();
     p.rect_filled(ed, CornerRadius::ZERO, super::K_ROOT_BACK);
-    if let Some((_, _, tab)) = app.ui.drawer_tab.take_if(|(t, m, _)| *t == host.track && *m == host.ins.id) {
+    if let Some(tab) = app.take_script_tab(host) {
         match tab.as_str() {
             "Presets" => crate::editor_kit::presets::open(app, host, &mut st.fam.presets),
             "More" if !st.more => toggle_more(st, app, host),
@@ -47,7 +47,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
     let row = |y: f32, h: f32| Rect::from_min_size(pos2(x0, y), vec2(w, h));
     let mut y = ed.top() + PAD_Y;
     let ro = readouts(host);
-    let bpm = effective_bpm(host, ro);
+    let bpm = effective_bpm(app, host, ro);
     let manual = param(host, "tempoSrc") > 0.5;
     let a = sc::what_applies(
         param(host, "mode").round() as i32,

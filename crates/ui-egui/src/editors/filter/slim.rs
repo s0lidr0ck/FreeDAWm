@@ -10,7 +10,7 @@ use super::{
     Editor, FAMILY, Frame, MANUAL_NOTE, PALETTE, SETUP_DIALS, cfg, depth_ui, dial, env_src_ui, lfo_shape_ui, lfo_sync_ui, main_dials, mod_src_ui,
     panel_dials, panel_label, pick_circuit, prelude, steps_ui, switch_description, switch_seg, tempo_line, tempo_src_ui,
 };
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::controls::{LabelLayout, segmented_id, tip};
 use crate::editor_kit::look::{self, CAPTION_SIZE, LABEL_SIZE, font};
@@ -22,7 +22,7 @@ const SMALL_KNOB: f32 = 36.0;
 const LABEL_W: f32 = 50.0;
 const DEPTH_W: f32 = 70.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let Some(Frame { circuit, c, mod_src, lfo_sync, a, bpm, host_bpm, live }) = prelude(st, app, ui, host) else { return };
     let ed = host.rect;
     let pal = &PALETTE;

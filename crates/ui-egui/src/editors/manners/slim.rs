@@ -5,7 +5,7 @@
 //! own code.
 
 use super::{Editor, FAMILY, PALETTE, delta_ui, dial_ui, display_ui, hz_text, prelude};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::look::{CAPTION_SIZE, paint_background, paint_panel};
 use crate::editor_kit::slim::{self as kit, GAP, MORE_H, PAD_X, PAD_Y};
 use crate::editor_kit::{Host, param};
@@ -22,7 +22,7 @@ const DELTA_H: f32 = 22.0;
 /// The dials in More: (parameter, label).
 const MORE_DIALS: [(&str, &str); 3] = [("bias", "Bias"), ("brighten", "Brighten"), ("boost", "Boost")];
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }

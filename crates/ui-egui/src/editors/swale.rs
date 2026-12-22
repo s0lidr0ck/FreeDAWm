@@ -16,6 +16,7 @@ mod display;
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, LabelLayout, PillLook, PillStyle, SelectionStyle, pill_ex, pill_height, pill_width};
 use crate::editor_kit::end_gesture;
 use crate::editor_kit::family::{self, Family, FamilyState, arrow_pill, dial_attached, pill_param, preset_name, segmented_param};
@@ -139,7 +140,7 @@ impl VstEditor for Editor {
         self.more = crate::editor_kit::ui_state(ins).get("more").and_then(serde_json::Value::as_bool).unwrap_or(false);
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -159,7 +160,7 @@ fn value_text(id: &str, v: f32) -> String {
 
 /// `getEffectiveBpm()`: the engine's (readout `[5]`) while it plays, else the knob on Manual, else
 /// the session's.
-fn effective_bpm(host: &Host, ro: Option<[f32; 8]>) -> f32 {
+fn effective_bpm(app: &dyn EditorHost, host: &Host, ro: Option<[f32; 8]>) -> f32 {
     if let Some(b) = ro.map(|r| r[5]).filter(|b| b.is_finite() && *b >= 20.0) {
         return b;
     }
@@ -167,7 +168,7 @@ fn effective_bpm(host: &Host, ro: Option<[f32; 8]>) -> f32 {
     if param(host, "tempoSrc") > 0.5 {
         return knob;
     }
-    let t = host.session.tempo.tempo_at_tick(0) as f32;
+    let t = app.tempo_bpm();
     if t.is_finite() && t >= 20.0 { t } else { knob }
 }
 
@@ -279,17 +280,17 @@ fn tracked_look(active: Option<Color32>) -> PillLook {
 }
 
 /// `moreButton.onClick`: [`Editor::toggle_more`], and `processor.setMorePanelOpen (showMore)`.
-fn toggle_more(st: &mut Editor, app: &mut SoundApp, host: &Host) {
+fn toggle_more(st: &mut Editor, app: &mut dyn EditorHost, host: &Host) {
     st.toggle_more();
     crate::editor_kit::set_ui_state(app, host, &[("more", serde_json::json!(st.more))]);
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host) {
     let pal = &PALETTE;
     let r = host.rect;
     let p = ui.painter().clone();
     p.rect_filled(r, CornerRadius::ZERO, K_ROOT_BACK);
-    if let Some((_, _, tab)) = app.ui.drawer_tab.take_if(|(t, m, _)| *t == host.track && *m == host.ins.id) {
+    if let Some(tab) = app.take_script_tab(host) {
         match tab.as_str() {
             "Presets" => presets::open(app, host, &mut st.fam.presets),
             "More" => toggle_more(st, app, host),
@@ -304,7 +305,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
     let hd = header_layout(ui, r);
     let l = body_layout(r, st.more);
     let ro = readouts(host);
-    let bpm = effective_bpm(host, ro);
+    let bpm = effective_bpm(app, host, ro);
     let manual = param(host, "tempoSrc") > 0.5;
     let a = sc::what_applies(
         param(host, "mode").round() as i32,
@@ -352,7 +353,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
     display::paint(&p, l.screen, pal, &settings, &hist, now < st.led_until, &mut st.scratch);
 
     // ---- the stages
-    let dial = |app: &mut SoundApp, ui: &mut Ui, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, o: DialOpts| {
+    let dial = |app: &mut dyn EditorHost, ui: &mut Ui, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, o: DialOpts| {
         dial_ctl(app, ui, host, fam, rect, id, label, o);
     };
     let stage_rows = [
@@ -504,7 +505,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
 
 /// The header's gestures: the arrows step the presets, the name opens the browser, Undo, A/B,
 /// More (where shown) and Bypass.
-fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, hd: &Header) {
+fn header_controls(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, hd: &Header) {
     let pal = &PALETTE;
     let mut out = presets::BrowserOut::default();
     if arrow_pill(ui, hd.prev, "prev", pal, true).clicked() {
@@ -566,7 +567,7 @@ fn screen_settings(st: &mut Editor, host: &Host, ro: Option<[f32; 8]>, bpm: f32,
 
 /// A dial bound to `id` with Swale's readout and letter-spaced name.
 #[allow(clippy::too_many_arguments)]
-fn dial_ctl(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, o: DialOpts) {
+fn dial_ctl(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, o: DialOpts) {
     let text = value_text(id, param(host, id));
     let o = DialOpts { label, value_text: &text, tracked: true, ..o };
     dial_attached(app, ui, host, fam, &FAM, rect, &PALETTE, id, &o);

@@ -14,7 +14,7 @@
 use super::config::{FaceStyle, Mark};
 use super::draw::{Fill, Jc, fill_ellipse, fill_round_rect, line, round_rect, stroke_closed, text_c};
 use super::{FAMILY, PALETTE, apply_knob, choices, id_of, knob, pv, text_left};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::controls::{SelectionStyle, segmented};
 use crate::editor_kit::family::{self, FamilyState};
@@ -265,7 +265,15 @@ fn hz(f: f64) -> String {
 
 /// The Enhancer's Type selector for a unit that has the panel to itself (`current`: its type),
 /// in `seg`, with "Type" printed in `label` when there is room for it.
-pub(super) fn type_selector(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut FamilyState, label: Option<Rect>, seg: Rect, current: usize) {
+pub(super) fn type_selector(
+    app: &mut dyn EditorHost,
+    ui: &mut Ui,
+    host: &Host,
+    st: &mut FamilyState,
+    label: Option<Rect>,
+    seg: Rect,
+    current: usize,
+) {
     let pal = &PALETTE;
     if let Some(label) = label {
         text_left(ui.painter(), label, "Type", regular(LABEL_SIZE), pal.text_body);
@@ -288,7 +296,7 @@ pub(super) fn wide_type_rects(panel: Rect) -> (Option<Rect>, Rect) {
 }
 
 /// The unit's controls: the two pots, TUNE and the FUNCTION button.
-pub(super) fn controls(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut FamilyState, lay: &Lay) {
+pub(super) fn controls(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut FamilyState, lay: &Lay) {
     let scale_marks = zero_to_ten();
     // TUNE reads the filter's upper crossover: 3.2 kHz with the 882's own capacitors.
     let tune_marks = [
@@ -336,7 +344,7 @@ pub(super) fn controls(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Fa
 
 /// The slim editor's section: the Type selector, then the unit turned on its side, in a column
 /// `w` wide from `top_left`. Returns its bottom.
-pub(super) fn slim(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut FamilyState, top_left: Pos2, w: f32, level_dbu: f32) -> f32 {
+pub(super) fn slim(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut FamilyState, top_left: Pos2, w: f32, level_dbu: f32) -> f32 {
     type_selector(app, ui, host, st, None, Rect::from_min_size(top_left, vec2(w, SLIM_TYPE_H)), 1);
     let lay = Lay::slim(top_left + vec2(0.0, SLIM_TYPE_H + 8.0), w);
     paint(&ui.painter().clone(), host, &lay, level_dbu);

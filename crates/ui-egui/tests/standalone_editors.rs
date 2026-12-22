@@ -1,5 +1,6 @@
-//! The five standalone editors (Comp, Delay, Dist, Twine, Amp) drawn without the app, against a
-//! fake plug-in host, as a VST3 / CLAP wrapper would draw them:
+//! The standalone editors ([`PLUGINS`]: the pilot Comp, Delay, Dist, Twine and Amp, then the
+//! FireStation engines with no session ties) drawn without the app, against a fake plug-in host,
+//! as a VST3 / CLAP wrapper would draw them:
 //!
 //! - a drag on a dial reaches the host as begin, perform (several), end, with the end only after
 //!   the release, and the host's snapshot follows;
@@ -122,15 +123,36 @@ impl EditorHost for FakeHost {
     }
 }
 
-/// The factory preset each editor is shown in (the browser cards' settings).
+/// The factory preset each editor is shown in (the browser cards' settings; else its first).
 fn preset(plugin: &str) -> &'static str {
-    match plugin {
+    let named = match plugin {
         "fs_comp" => "Punchy VCA",
         "fs_delay" => "Dotted Eighth",
         "fs_dist" => "Klon Noon",
         "fs_twine" => "Loud Master",
-        _ => "AC30 Top Boost Chime",
+        "fs_amp" => "AC30 Top Boost Chime",
+        "fs_sat" => "Tube Warmth",
+        "fs_tape" => "Cassette Deck",
+        "fs_vint" => "Pultec Low End",
+        "fs_pitch" => "Octave Up",
+        "fs_mod" => "Uni-Vibe",
+        "fs_transient" => "Punch",
+        "fs_filter" => "Cry Baby Pedal",
+        "fs_reverb" => "Big Hall",
+        "fs_swale" => "Slow Gear",
+        "fs_chamber" => "Hollywood Seven",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return named;
     }
+    let info = soundcraft_dsp::plugin_info(plugin).unwrap_or_else(|| panic!("no plugin {plugin}"));
+    soundcraft_ui_egui::fs_presets::factory_groups(info)
+        .iter()
+        .flat_map(|(_, list)| list.iter())
+        .map(|(n, _)| *n)
+        .next()
+        .unwrap_or_else(|| panic!("{plugin}: no factory preset"))
 }
 
 fn preset_params(info: &soundcraft_dsp::PluginInfo) -> Map<String, Value> {
@@ -219,6 +241,18 @@ fn app_with(plugin: &str) -> (SoundApp, Insert, StripMeter) {
 
 const SCREEN: Vec2 = vec2(2000.0, 1400.0);
 const STEPS: usize = 12;
+
+/// The frames each render gets: [`STEPS`], then a few more with time for the curve workers
+/// (SatEngine's harmonics, TapeEngine's scope measure off the UI thread) to answer.
+fn settle<S>(h: &mut Harness<S>) {
+    for _ in 0..STEPS {
+        h.step();
+    }
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        h.step();
+    }
+}
 
 /// The standalone editor's harness state: the editor, its host, its meters and where it draws.
 struct Plug {
@@ -364,9 +398,7 @@ fn standalone_editors_draw_as_in_the_app() {
             app,
         );
         ha.input_mut().max_texture_side = Some(8192);
-        for _ in 0..STEPS {
-            ha.step();
-        }
+        settle(&mut ha);
         let rect = frame_rect(&ha.ctx, t, m).unwrap_or_else(|| panic!("{plugin}: the app drew no wide editor"));
         let in_app = ha.render().unwrap_or_else(|e| panic!("{plugin}: {e}"));
         let ins_now = ha.state().engine.session().track(t).and_then(|tr| tr.module(m)).cloned().unwrap_or(ins);
@@ -378,9 +410,7 @@ fn standalone_editors_draw_as_in_the_app() {
         assert_eq!(fresh.modules.first().map(|m| m.readouts.map(f32::to_bits)), strip.modules.first().map(|m| m.readouts.map(f32::to_bits)));
         let mut hs = plug_harness(plugin, ins_now, Some(fresh), rect.min, true);
         hs.input_mut().max_texture_side = Some(8192);
-        for _ in 0..STEPS {
-            hs.step();
-        }
+        settle(&mut hs);
         let srect = hs.state().rect;
         assert_eq!(srect, rect, "{plugin}: same place and size");
         let alone = hs.render().unwrap_or_else(|e| panic!("{plugin}: {e}"));

@@ -7,6 +7,7 @@
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, SelectionStyle};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{CAPTION_SIZE, LABEL_SIZE, paint_background, paint_panel, paint_title};
@@ -105,7 +106,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { SIZE }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -121,7 +122,7 @@ fn keep_centre(r: Rect, w: f32, h: f32) -> Rect {
 /// What both layouts do first: the scripted drawer tab ("More" opens the slim layout's section)
 /// and the preset browser, which covers the whole editor while it is open (then `true`: paint
 /// nothing else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> bool {
     if !st.init {
         st.init = true;
         st.fam.presets.category = "All".into();
@@ -167,21 +168,30 @@ fn display_ui(ui: &Ui, host: &Host<'_>, r: Rect, compact: bool) {
 
 /// One dial in `r`.
 #[allow(clippy::too_many_arguments)]
-fn dial_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, small: bool) {
+fn dial_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, small: bool) {
     let value_text = value_text(host, id);
     let o = DialOpts { label, value_text: &value_text, default: family::default01(host, id), small, ..DialOpts::default() };
     family::dial_param(app, ui, host, fam, &FAMILY, r, &PALETTE, id, &o);
 }
 
 /// A choice parameter as a row of segments in `r` (a pick is one undo step).
-fn seg_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str) {
+fn seg_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str) {
     family::segmented_param(app, ui, host, fam, &FAMILY, r, &PALETTE, id, None, 1, SelectionStyle::Filled, false);
 }
 
 /// A section: its panel, its heading in `colour`, and its dials (the big one first, the small
 /// ones sharing what is left).
 #[allow(clippy::too_many_arguments)]
-fn section(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, title: &str, colour: Color32, dials: &[(&str, &str, bool)]) {
+fn section(
+    app: &mut dyn EditorHost,
+    ui: &mut Ui,
+    host: &Host,
+    fam: &mut FamilyState,
+    r: Rect,
+    title: &str,
+    colour: Color32,
+    dials: &[(&str, &str, bool)],
+) {
     let p = ui.painter().clone();
     paint_panel(&p, r, 10.0);
     let k = r.shrink(K_PANEL_PAD);
@@ -202,7 +212,7 @@ fn section(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, 
     }
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }

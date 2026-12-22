@@ -6,7 +6,7 @@
 //! full editor. The gestures are the full editor's own code.
 
 use super::{Editor, FAMILY, PALETTE, dial, fifth_mode_ui, foot_text, lamp_of, main_ids, prelude, pv, shape_ids, style_of, timer};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::look::{CAPTION_SIZE, paint_background};
 use crate::editor_kit::slim::{self as kit, GAP, MODEL_H, MORE_H, MenuEntry, MenuLook, PAD_X, PAD_Y, ROW_H};
 use crate::editor_kit::{Host, controls, family};
@@ -18,7 +18,7 @@ use soundcraft_dsp::plugins::fs::pitch::{INTERVALS, PITCH_PARAMS};
 const MAIN_KNOB: f32 = 56.0;
 const SHAPE_KNOB: f32 = 38.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }

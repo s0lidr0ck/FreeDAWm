@@ -20,8 +20,27 @@ use soundcraft_mix::StripMeter;
 use soundcraft_model::{Insert, Session, TrackId};
 use std::sync::Arc;
 
-/// The plug-ins whose editors run standalone.
-pub const PLUGINS: [&str; 5] = ["fs_comp", "fs_delay", "fs_dist", "fs_twine", "fs_amp"];
+/// The plug-ins whose editors run standalone: the pilot, then the FireStation engines with no
+/// session ties.
+pub const PLUGINS: [&str; 17] = [
+    "fs_comp",
+    "fs_delay",
+    "fs_dist",
+    "fs_twine",
+    "fs_amp",
+    "fs_sat",
+    "fs_tape",
+    "fs_filter",
+    "fs_reverb",
+    "fs_chamber",
+    "fs_mod",
+    "fs_pitch",
+    "fs_transient",
+    "fs_swale",
+    "fs_sift",
+    "fs_manners",
+    "fs_vint",
+];
 
 /// Installs the app's fonts and its dark theme in `ctx` (the editors' look). Fonts take effect
 /// from the next frame: draw from then on.
@@ -75,6 +94,18 @@ impl StandaloneEditor {
             "fs_dist" => Box::<editors::dist::Editor>::default(),
             "fs_twine" => Box::<editors::twine::Editor>::default(),
             "fs_amp" => Box::<editors::amp::Editor>::default(),
+            "fs_sat" => Box::<editors::sat::Editor>::default(),
+            "fs_tape" => Box::<editors::tape::Editor>::default(),
+            "fs_filter" => Box::<editors::filter::Editor>::default(),
+            "fs_reverb" => Box::<editors::reverb::Editor>::default(),
+            "fs_chamber" => Box::<editors::chamber::Editor>::default(),
+            "fs_mod" => Box::<editors::mod_engine::Editor>::default(),
+            "fs_pitch" => Box::<editors::pitch::Editor>::default(),
+            "fs_transient" => Box::<editors::transient::Editor>::default(),
+            "fs_swale" => Box::<editors::swale::Editor>::default(),
+            "fs_sift" => Box::<editors::sift::Editor>::default(),
+            "fs_manners" => Box::<editors::manners::Editor>::default(),
+            "fs_vint" => Box::<editors::vint::Editor>::default(),
             _ => return None,
         };
         Some(Self { plugin: info.id, info, ed, opened: false, session: Arc::new(Session::default()) })

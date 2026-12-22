@@ -13,7 +13,7 @@
 use super::config::{FaceStyle, Mark, format_knob_for};
 use super::draw::{Fill, Jc, fill_ellipse, fill_round_rect, line, round_rect, stroke_closed, text_c};
 use super::{FAMILY, apply_knob, id_of, knob, maximizer, pv};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::family::{self, FamilyState};
 use egui::{Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
@@ -303,7 +303,7 @@ pub(super) fn paint(g: &egui::Painter, host: &Host, lay: &Lay, lit: (bool, bool)
 }
 
 /// The unit's controls: the eight knobs and the ON button.
-pub(super) fn controls(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut FamilyState, lay: &Lay) {
+pub(super) fn controls(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut FamilyState, lay: &Lay) {
     for (i, (param, _, _, _)) in KNOBS.into_iter().enumerate() {
         let v = pv(host, param);
         // the panel prints the name and the scale itself (`paint`): the knob is only the knob
@@ -334,7 +334,7 @@ pub(super) fn controls(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Fa
 
 /// The slim editor's section: the Type selector, then the unit turned on its side, in a column
 /// `w` wide from `top_left`. Returns its bottom.
-pub(super) fn slim(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut FamilyState, top_left: Pos2, w: f32, lit: (bool, bool)) -> f32 {
+pub(super) fn slim(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut FamilyState, top_left: Pos2, w: f32, lit: (bool, bool)) -> f32 {
     maximizer::type_selector(app, ui, host, st, None, Rect::from_min_size(top_left, vec2(w, SLIM_TYPE_H)), 2);
     let lay = Lay::slim(top_left + vec2(0.0, SLIM_TYPE_H + 8.0), w);
     paint(&ui.painter().clone(), host, &lay, lit);

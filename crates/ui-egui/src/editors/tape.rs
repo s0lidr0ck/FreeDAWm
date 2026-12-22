@@ -9,6 +9,7 @@ mod scope;
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, LabelLayout, PillLook, PillStyle, SelectionStyle, pill_ex, pill_height, pill_width_ex, segmented};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{CAPTION_SIZE, LABEL_SIZE, TINY_SIZE, paint_background, paint_panel, paint_title};
@@ -159,7 +160,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { SIZE }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -186,7 +187,7 @@ fn index(host: &Host, id: &str) -> i32 {
 /// A Segmented bound to choice parameter `id`: a click is one undo step.
 #[allow(clippy::too_many_arguments)]
 fn seg_param(
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     st: &mut FamilyState,
@@ -205,7 +206,7 @@ fn seg_param(
 
 /// What both layouts do first: the scripted drawer tabs and the preset browser, which covers
 /// the whole editor while it is open (then `true`: paint nothing else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> bool {
     if !st.init {
         st.init = true;
         st.fam.presets.category = "All".into();
@@ -223,7 +224,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
     family::browser(app, ui, host, &PALETTE, &mut st.fam, &FAMILY, machine(index(host, "machine")).name)
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }
@@ -362,7 +363,7 @@ fn quality_note(host: &Host) -> String {
 }
 
 /// The Tape switch: the machine's three tapes.
-fn formula_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect) {
+fn formula_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect) {
     let m = machine(index(host, "machine"));
     let formulas: Vec<&str> = m.formulas.iter().map(|f| f.0).collect();
     seg_param(app, ui, host, fam, r, &PALETTE, "formula", &formulas, index(host, "formula").clamp(0, 2) as usize);
@@ -370,7 +371,7 @@ fn formula_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyStat
 
 /// The Speed switch. Cassette runs at 1 7/8 ips only: the switch keeps its position but is
 /// disabled at 35 %.
-fn speed_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect) {
+fn speed_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect) {
     let speed = index(host, "speed").clamp(0, 2) as usize;
     const SPEEDS: [&str; 3] = ["7.5 ips", "15 ips", "30 ips"];
     if index(host, "machine") == M_CASSETTE {
@@ -384,7 +385,7 @@ fn speed_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState,
 }
 
 /// The Quality switch (Eco, Normal, Insane).
-fn quality_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect) {
+fn quality_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect) {
     seg_param(app, ui, host, fam, r, &PALETTE, "quality", &["Eco", "Normal", "Insane"], index(host, "quality").clamp(0, 2) as usize);
 }
 
@@ -403,7 +404,17 @@ fn dial_text(host: &Host, id: &str) -> String {
 
 /// One of the six dials (`attachDial`).
 #[allow(clippy::too_many_arguments)]
-fn dial_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, small: bool, layout: LabelLayout) {
+fn dial_ui(
+    app: &mut dyn EditorHost,
+    ui: &mut Ui,
+    host: &Host,
+    fam: &mut FamilyState,
+    r: Rect,
+    id: &str,
+    label: &str,
+    small: bool,
+    layout: LabelLayout,
+) {
     let value_text = dial_text(host, id);
     let default = host.info.param(id).map_or(0.5, |p| p.to_normalized(p.default));
     let o = DialOpts { label, value_text: &value_text, default, small, layout, ..DialOpts::default() };
@@ -434,7 +445,7 @@ fn tick_meters(st: &mut Editor, ui: &Ui, host: &Host) {
 }
 
 /// The Auto Gain pill.
-fn auto_gain_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect) {
+fn auto_gain_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect) {
     let auto_gain = param(host, "autoGain") > 0.5;
     let plain = PillLook { tracked: false, ..PillLook::default() };
     if pill_ex(ui, r, "tape-autogain", &PALETTE, "Auto Gain", auto_gain, PillStyle::Small, plain).clicked() {

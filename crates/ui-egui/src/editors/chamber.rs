@@ -15,6 +15,7 @@ mod plan;
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::{Host, VstEditor, VstPalette, end_gesture, param, presets, set_params, set_params_merged};
 use controls::{ButtonLook, KnobOpts, chamber_button, chamber_knob, cm, dropdown, fitted_text, led, preset_field, tri_side, ui_font};
@@ -189,7 +190,7 @@ fn read_ui_state(ins: &Insert) -> UiState {
 }
 
 /// `uiState.setProperty`: kept in the module's state, outside the undo history (as the C++).
-fn write_ui_state(app: &mut SoundApp, host: &Host, s: UiState) {
+fn write_ui_state(app: &mut dyn EditorHost, host: &Host, s: UiState) {
     let entries = [("more", json!(s.more)), ("rays", json!(s.rays)), ("metric", json!(s.metric)), ("inspect", json!(s.inspect))];
     crate::editor_kit::set_ui_state(app, host, &entries);
 }
@@ -222,7 +223,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { SIZE }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -249,7 +250,7 @@ fn push_undo(st: &mut Editor, host: &Host) {
 }
 
 /// `undo` / `restore`: one change.
-fn undo(st: &mut Editor, app: &mut SoundApp, host: &Host) {
+fn undo(st: &mut Editor, app: &mut dyn EditorHost, host: &Host) {
     if let Some(v) = st.undo.pop() {
         let list: Vec<(&str, f32)> = v.iter().enumerate().map(|(i, x)| (id_of(i), *x)).collect();
         end_gesture(app);
@@ -258,7 +259,7 @@ fn undo(st: &mut Editor, app: &mut SoundApp, host: &Host) {
 }
 
 /// `setInspectorTarget` + `plan->setSelected`.
-fn select(app: &mut SoundApp, host: &Host, ui_state: &mut UiState, t: i32) {
+fn select(app: &mut dyn EditorHost, host: &Host, ui_state: &mut UiState, t: i32) {
     if ui_state.inspect != t {
         ui_state.inspect = t;
         write_ui_state(app, host, *ui_state);
@@ -274,7 +275,7 @@ fn valid_target(host: &Host, t: i32) -> i32 {
 /// What both layouts do first: the scripted drawer tabs, Cmd+Z, and the preset browser, which
 /// covers the whole editor while it is open (then `None`: paint nothing else). Returns the
 /// editor's UI state.
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> Option<UiState> {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> Option<UiState> {
     if !st.init {
         st.init = true;
         st.fam.presets.category = "All".into();
@@ -301,7 +302,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
         let before = values(host);
         let preset_before = host.ins.preset.clone();
         let _ = family::browser(app, ui, host, &PALETTE, &mut st.fam, &FAMILY, "");
-        if app.engine.session().track(host.track).and_then(|t| t.module(host.ins.id)).is_some_and(|i| i.preset != preset_before) {
+        if app.live_module(host).is_some_and(|i| i.preset != preset_before) {
             st.undo.push(before);
         }
         return None;
@@ -309,7 +310,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
     Some(ui_state)
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let Some(mut ui_state) = prelude(st, app, ui, host) else { return };
     let full = host.rect;
     let o = full.min;
@@ -392,7 +393,7 @@ struct HeaderRects {
 /// The header's controls and their gestures: the preset steppers and field, More, the LED and
 /// Bypass (`font_h`: the buttons' type).
 #[allow(clippy::too_many_arguments)]
-fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: &HeaderRects, ui_state: &mut UiState, font_h: f32) {
+fn header_controls(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: &HeaderRects, ui_state: &mut UiState, font_h: f32) {
     let p = ui.painter().clone();
     for (rect, left) in [(r.prev, true), (r.next, false)] {
         let resp = chamber_button(ui, rect, ("chamber-step", left, host.ins.id.0), "", ButtonLook { font_h, ..ButtonLook::default() });
@@ -430,7 +431,7 @@ fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host
 }
 
 /// More opens or closes (`uiState`).
-fn toggle_more(app: &mut SoundApp, host: &Host, ui_state: &mut UiState) {
+fn toggle_more(app: &mut dyn EditorHost, host: &Host, ui_state: &mut UiState) {
     ui_state.more = !ui_state.more;
     write_ui_state(app, host, *ui_state);
 }
@@ -439,7 +440,7 @@ fn toggle_more(app: &mut SoundApp, host: &Host, ui_state: &mut UiState) {
 #[allow(clippy::too_many_arguments)]
 fn plan_ui(
     st: &mut Editor,
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     ch: &Chamber,
@@ -492,7 +493,7 @@ fn plan_ui(
 
 /// Mix and Decay, the large knobs under the inspector.
 #[allow(clippy::too_many_arguments)]
-fn mix_decay(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, ch: &Chamber, metric: bool, mix_r: Rect, decay_r: Rect) {
+fn mix_decay(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, ch: &Chamber, metric: bool, mix_r: Rect, decay_r: Rect) {
     for (r, i, label) in [(mix_r, d::P_MIX, "Mix"), (decay_r, d::P_DECAY, "Decay")] {
         knob_param(
             st,
@@ -510,7 +511,7 @@ fn mix_decay(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, ch: 
 
 /// `addObject`: the first free slot, a small offset per slot so new things do not stack; all
 /// eight in use: the counter flashes.
-fn add_object(st: &mut Editor, app: &mut SoundApp, host: &Host, ui_state: &mut UiState, ty: i32, now: f64) {
+fn add_object(st: &mut Editor, app: &mut dyn EditorHost, host: &Host, ui_state: &mut UiState, ty: i32, now: f64) {
     let Some(k) = (0..NUM_OBJECTS).find(|o| param(host, id_of(obj_type_param(*o))) < 0.5) else {
         st.add_warn_until = now + 18.0 / 20.0;
         return;
@@ -533,7 +534,7 @@ fn add_object(st: &mut Editor, app: &mut SoundApp, host: &Host, ui_state: &mut U
 
 /// An attached `ChamberKnob`: a drag one change, pushed on the undo stack as it starts.
 #[allow(clippy::too_many_arguments)]
-fn knob_param(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, i: usize, ch: &Chamber, metric: bool, o: KnobOpts) {
+fn knob_param(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, i: usize, ch: &Chamber, metric: bool, o: KnobOpts) {
     let id = id_of(i);
     let v = param(host, id);
     let text = format_param(i, v, ch, metric);
@@ -601,7 +602,7 @@ fn knob_row(a: &mut Rect, n: usize, cell_h: f32) -> (Vec<Rect>, f32) {
 #[allow(clippy::too_many_arguments)]
 fn inspector(
     st: &mut Editor,
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     ch: &Chamber,
@@ -644,7 +645,7 @@ fn inspector(
     p.text(pos2(area.left() + m.inset, area.top() + m.title_h / 2.0 + 2.0), Align2::LEFT_CENTER, title, ui_font(m.title_font, true), cm::TEXT);
 
     // a dropdown row, its label in the column on the left
-    let row = |st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, a: &mut Rect, label: &str, i: usize, swatch: Option<fn(usize) -> Color32>| {
+    let row = |st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, a: &mut Rect, label: &str, i: usize, swatch: Option<fn(usize) -> Color32>| {
         let line = Rect::from_min_size(a.min, vec2(a.width(), m.row_h));
         a.min.y += m.row_pitch;
         let bx = Rect::from_min_max(pos2(line.left() + m.label_w, line.top()), line.max);
@@ -745,7 +746,7 @@ fn inspector(
 /// The More card (`MoreCard` and its children): Sound paths, ft / m, Close, the echogram and
 /// the four groups of knobs. It swallows clicks so they never reach the plan.
 #[allow(clippy::too_many_arguments)]
-fn more_card(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, ch: &Chamber, body: Rect, ui_state: &mut UiState, metric: bool) {
+fn more_card(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, ch: &Chamber, body: Rect, ui_state: &mut UiState, metric: bool) {
     let mut cui = ui.new_child(egui::UiBuilder::new().id_salt(("chamber-more", host.ins.id.0)).max_rect(body));
     let ui = &mut cui;
     let _ = ui.interact(body, ui.id().with("swallow"), egui::Sense::click_and_drag());
@@ -816,7 +817,7 @@ const MORE_GROUPS: [(&str, &[(usize, &str, f32)]); 4] = [
 
 /// More's Sound paths and ft / m buttons (`uiState`).
 #[allow(clippy::too_many_arguments)]
-fn more_toggles(app: &mut SoundApp, ui: &mut Ui, host: &Host, ui_state: &mut UiState, rays_r: Rect, ft_r: Rect, m_r: Rect, look: ButtonLook) {
+fn more_toggles(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, ui_state: &mut UiState, rays_r: Rect, ft_r: Rect, m_r: Rect, look: ButtonLook) {
     let metric = ui_state.metric;
     if chamber_button(ui, rays_r, ("chamber-rays", host.ins.id.0), "Sound paths", ButtonLook { active: ui_state.rays, ..look }).clicked() {
         ui_state.rays = !ui_state.rays;
