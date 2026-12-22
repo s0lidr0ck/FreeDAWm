@@ -825,6 +825,9 @@ pub(crate) struct HostContext {
     pub restart_flags: AtomicU32,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
+    /// Every `beginEdit` / `performEdit` / `endEdit` in order (kind, id, normalized value),
+    /// bounded by `EDIT_CAP`: the editor's gestures.
+    pub gestures: Mutex<Vec<(GestureKind, u32, f64)>>,
     /// The plug-in said its state changed (`IComponentHandler2::setDirty`).
     pub dirty: AtomicBool,
     /// The plug-in this context belongs to (for the breadcrumbs; set once it is known).
@@ -837,10 +840,19 @@ impl Default for HostContext {
             latency_changed: AtomicBool::new(false),
             restart_flags: AtomicU32::new(0),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+            gestures: Mutex::new(Vec::with_capacity(EDIT_CAP)),
             dirty: AtomicBool::new(false),
             tag: OnceLock::new(),
         }
     }
+}
+
+/// Which `IComponentHandler` call a recorded gesture step was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GestureKind {
+    Begin,
+    Perform,
+    End,
 }
 
 /// Breadcrumb kinds of the host callbacks (see `soundcraft_plugin_scan::crumbs`).
@@ -890,6 +902,19 @@ pub(crate) mod kind {
 }
 
 impl HostContext {
+    /// Records a gesture step (dropped when the log is full).
+    fn gesture(&self, kind: GestureKind, id: u32, value: f64) {
+        let mut g = self.gestures.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.len() < EDIT_CAP {
+            g.push((kind, id, value));
+        }
+    }
+
+    /// Takes the recorded gesture steps.
+    pub fn take_gestures(&self) -> Vec<(GestureKind, u32, f64)> {
+        std::mem::take(&mut *self.gestures.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Takes the queued editor edits.
     pub fn take_edits(&self) -> Vec<(u32, f64)> {
         let mut e = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
@@ -950,13 +975,15 @@ impl IHostApplicationTrait for HostContext {
 }
 
 impl IComponentHandlerTrait for HostContext {
-    unsafe fn beginEdit(&self, _id: sv::ParamID) -> sb::tresult {
+    unsafe fn beginEdit(&self, id: sv::ParamID) -> sb::tresult {
         self.crumb(kind::BEGIN_EDIT);
+        self.gesture(GestureKind::Begin, id, 0.0);
         sb::kResultOk
     }
     unsafe fn performEdit(&self, id: sv::ParamID, value: sv::ParamValue) -> sb::tresult {
         self.crumb(kind::PERFORM_EDIT);
         if value.is_finite() {
+            self.gesture(GestureKind::Perform, id, value.clamp(0.0, 1.0));
             let mut e = self.edits.lock().unwrap_or_else(PoisonError::into_inner);
             let v = value.clamp(0.0, 1.0);
             if let Some(x) = e.iter_mut().find(|(i, _)| *i == id) {
@@ -967,8 +994,9 @@ impl IComponentHandlerTrait for HostContext {
         }
         sb::kResultOk
     }
-    unsafe fn endEdit(&self, _id: sv::ParamID) -> sb::tresult {
+    unsafe fn endEdit(&self, id: sv::ParamID) -> sb::tresult {
         self.crumb(kind::END_EDIT);
+        self.gesture(GestureKind::End, id, 0.0);
         sb::kResultOk
     }
     /// Records the flags for the UI thread (see the type's docs): nothing is done to the
@@ -2754,16 +2782,166 @@ pub(crate) struct PlugFrame {
     /// with another `resizeView` (some do, each time with a size a pixel off on scaled
     /// displays) would otherwise recurse until the stack overflows.
     resizing: AtomicBool,
+    /// Linux: the `IRunLoop` the view's timers and fds are registered with (fired from `idle`).
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    run_loop: run_loop::RunLoop,
 }
 
 impl PlugFrame {
     pub(crate) fn new(window: *mut c_void, tag: Option<Arc<Tag>>) -> PlugFrame {
-        PlugFrame { window: std::sync::atomic::AtomicPtr::new(window), tag, resizing: AtomicBool::new(false) }
+        PlugFrame {
+            window: std::sync::atomic::AtomicPtr::new(window),
+            tag,
+            resizing: AtomicBool::new(false),
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            run_loop: run_loop::RunLoop::default(),
+        }
+    }
+
+    /// Fires the view's due timers and the handlers of its readable fds (Linux; main thread,
+    /// outside the editor lock).
+    fn service(&self) {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        self.run_loop.service();
+    }
+
+    /// Drops whatever the view left registered (after `removed`).
+    fn clear(&self) {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        self.run_loop.clear();
     }
 }
 
+#[cfg(not(all(unix, not(target_vendor = "apple"))))]
 impl Class for PlugFrame {
     type Interfaces = (sb::IPlugFrame,);
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+impl Class for PlugFrame {
+    type Interfaces = (sb::IPlugFrame, sb::Linux::IRunLoop);
+}
+
+/// `Linux::IRunLoop`: the views' timers and fd handlers, fired from the editor's `idle` on the
+/// main thread (the app's UI frame), never from inside a registration call.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod run_loop {
+    use super::*;
+    use std::time::Instant;
+    use vst3::Steinberg::Linux::{IEventHandler, IEventHandlerTrait, IRunLoopTrait, ITimerHandler, ITimerHandlerTrait};
+
+    /// Most timers or fd handlers one view may register.
+    const MAX: usize = 32;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+    const POLLIN: i16 = 0x001;
+
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: c_int) -> c_int;
+    }
+
+    struct Timer {
+        handler: ComPtr<ITimerHandler>,
+        every: Duration,
+        next: Instant,
+    }
+
+    #[derive(Default)]
+    pub(super) struct RunLoop {
+        timers: Mutex<Vec<Timer>>,
+        fds: Mutex<Vec<(ComPtr<IEventHandler>, c_int)>>,
+    }
+
+    impl RunLoop {
+        /// One round: due timers, then the handlers of readable fds. The lists are unlocked
+        /// while the plug-in runs (it may register or unregister from inside its callback).
+        pub(super) fn service(&self) {
+            let now = Instant::now();
+            let due: Vec<ComPtr<ITimerHandler>> = {
+                let mut t = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+                t.iter_mut()
+                    .filter(|t| t.next <= now)
+                    .map(|t| {
+                        t.next = now + t.every;
+                        t.handler.clone()
+                    })
+                    .collect()
+            };
+            for h in due {
+                // SAFETY: a timer handler the plug-in registered (we hold a reference), main thread.
+                unsafe { h.onTimer() };
+            }
+            let fds: Vec<(ComPtr<IEventHandler>, c_int)> = self.fds.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            for (h, fd) in fds {
+                let mut p = PollFd { fd, events: POLLIN, revents: 0 };
+                // SAFETY: one pollfd on this stack frame; a zero timeout never blocks.
+                if unsafe { poll(&mut p, 1, 0) } > 0 && p.revents != 0 {
+                    // SAFETY: a handler the plug-in registered (we hold a reference), main thread.
+                    unsafe { h.onFDIsSet(fd) };
+                }
+            }
+        }
+
+        pub(super) fn clear(&self) {
+            let t = std::mem::take(&mut *self.timers.lock().unwrap_or_else(PoisonError::into_inner));
+            let f = std::mem::take(&mut *self.fds.lock().unwrap_or_else(PoisonError::into_inner));
+            drop((t, f));
+        }
+    }
+
+    impl IRunLoopTrait for PlugFrame {
+        unsafe fn registerEventHandler(&self, handler: *mut IEventHandler, fd: sb::Linux::FileDescriptor) -> sb::tresult {
+            // SAFETY: the plug-in's handler (or null): we add our own reference.
+            let Some(h) = (unsafe { vst3::ComRef::from_raw(handler) }).map(|r| r.to_com_ptr()) else { return sb::kInvalidArgument };
+            if fd < 0 {
+                return sb::kInvalidArgument;
+            }
+            let mut f = self.run_loop.fds.lock().unwrap_or_else(PoisonError::into_inner);
+            if f.len() >= MAX {
+                return sb::kResultFalse;
+            }
+            f.push((h, fd));
+            sb::kResultOk
+        }
+
+        unsafe fn unregisterEventHandler(&self, handler: *mut IEventHandler) -> sb::tresult {
+            let removed = {
+                let mut f = self.run_loop.fds.lock().unwrap_or_else(PoisonError::into_inner);
+                let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *f).into_iter().partition(|(h, _)| h.as_ptr() == handler);
+                *f = keep;
+                gone
+            };
+            // References are released outside the lock.
+            if removed.is_empty() { sb::kResultFalse } else { sb::kResultOk }
+        }
+
+        unsafe fn registerTimer(&self, handler: *mut ITimerHandler, milliseconds: sb::Linux::TimerInterval) -> sb::tresult {
+            // SAFETY: the plug-in's handler (or null): we add our own reference.
+            let Some(h) = (unsafe { vst3::ComRef::from_raw(handler) }).map(|r| r.to_com_ptr()) else { return sb::kInvalidArgument };
+            let every = Duration::from_millis(milliseconds.clamp(1, 60_000));
+            let mut t = self.run_loop.timers.lock().unwrap_or_else(PoisonError::into_inner);
+            if t.len() >= MAX {
+                return sb::kResultFalse;
+            }
+            t.push(Timer { handler: h, every, next: Instant::now() + every });
+            sb::kResultOk
+        }
+
+        unsafe fn unregisterTimer(&self, handler: *mut ITimerHandler) -> sb::tresult {
+            let removed = {
+                let mut t = self.run_loop.timers.lock().unwrap_or_else(PoisonError::into_inner);
+                let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *t).into_iter().partition(|t| t.handler.as_ptr() == handler);
+                *t = keep;
+                gone
+            };
+            if removed.is_empty() { sb::kResultFalse } else { sb::kResultOk }
+        }
+    }
 }
 
 impl IPlugFrameTrait for PlugFrame {
@@ -2934,7 +3112,9 @@ impl EditorLink {
                 view.setFrame(std::ptr::null_mut());
             }
         }
-        g.frame = None;
+        if let Some(f) = g.frame.take() {
+            f.clear();
+        }
         if let Some(w) = g.window.take() {
             w.close();
         }
@@ -3053,12 +3233,15 @@ impl EditorLink {
             if let Some(m) = &g.to_component {
                 m.deliver();
             }
-            g.view.as_ref().and(g.window.as_ref()).map(window::HostWindow::raw)
+            g.view.as_ref().and(g.window.as_ref()).map(window::HostWindow::raw).map(|raw| (raw, g.frame.clone()))
         };
         // The lock is released before the plugin's timers and paints run (as in `capture`): a
         // plugin calling back into the host from them (a resize, an edit) cannot deadlock.
-        if let Some(raw) = raw {
+        if let Some((raw, frame)) = raw {
             window::service(raw);
+            if let Some(f) = frame {
+                f.service();
+            }
         }
     }
 
@@ -4026,7 +4209,178 @@ mod window {
 }
 
 /// Other platforms: no editor windows yet (opening reports "unsupported").
-#[cfg(not(any(target_os = "macos", windows)))]
+/// The Linux (and BSD) host window: a top-level X11 window on the host's own connection to
+/// `$DISPLAY`, its id the plugin view's parent (`X11EmbedWindowID`). The view's timers and fds go
+/// through the frame's `IRunLoop`, fired from `idle`.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod window {
+    pub const PLATFORM_TYPE: Option<*const std::ffi::c_char> = Some(vst3::Steinberg::kPlatformTypeX11EmbedWindowID);
+
+    pub fn on_main_thread() -> bool {
+        true
+    }
+
+    use std::ffi::c_void;
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, ImageFormat, PropMode, StackMode, WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    /// The host's own X connection (to `$DISPLAY`), opened on first use.
+    struct X {
+        conn: RustConnection,
+        root: u32,
+        wm_protocols: u32,
+        wm_delete: u32,
+        /// Windows the user closed (the window manager's close button) and not yet destroyed.
+        closed: Vec<u32>,
+    }
+
+    fn x() -> Option<MutexGuard<'static, X>> {
+        static X: OnceLock<Option<Mutex<X>>> = OnceLock::new();
+        X.get_or_init(|| {
+            let (conn, screen) = x11rb::connect(None).ok()?;
+            let root = conn.setup().roots.get(screen)?.root;
+            let atom = |name: &[u8]| conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom);
+            let (wm_protocols, wm_delete) = (atom(b"WM_PROTOCOLS")?, atom(b"WM_DELETE_WINDOW")?);
+            Some(Mutex::new(X { conn, root, wm_protocols, wm_delete, closed: Vec::new() }))
+        })
+        .as_ref()
+        .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    impl X {
+        /// Reads the pending events: notes the windows the user closed.
+        fn pump(&mut self) {
+            while let Ok(Some(ev)) = self.conn.poll_for_event() {
+                match ev {
+                    Event::ClientMessage(m) if m.format == 32 && m.data.as_data32().first() == Some(&self.wm_delete) => {
+                        if !self.closed.contains(&m.window) {
+                            self.closed.push(m.window);
+                        }
+                    }
+                    Event::DestroyNotify(d) => {
+                        if !self.closed.contains(&d.window) {
+                            self.closed.push(d.window);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A top-level X11 window whose id is the plug-in editor's parent. Closing it (the window
+    /// manager's close button) only marks it closed; the editor link notices in `idle`, detaches
+    /// the editor, then destroys the window.
+    pub struct HostWindow {
+        id: u32,
+    }
+
+    impl HostWindow {
+        pub fn create(title: &str, w: f64, h: f64) -> Result<HostWindow, String> {
+            let x = x().ok_or_else(|| "no X display (is DISPLAY set?)".to_string())?;
+            let id = x.conn.generate_id().map_err(|e| e.to_string())?;
+            let (w, h) = (w.clamp(1.0, 16_384.0) as u16, h.clamp(1.0, 16_384.0) as u16);
+            let aux = CreateWindowAux::new().background_pixel(0).event_mask(EventMask::STRUCTURE_NOTIFY);
+            x.conn
+                .create_window(x11rb::COPY_DEPTH_FROM_PARENT, id, x.root, 120, 120, w, h, 0, WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT, &aux)
+                .map_err(|e| e.to_string())?
+                .check()
+                .map_err(|e| format!("the editor window could not be made: {e}"))?;
+            let _ = x.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes());
+            let _ = x.conn.change_property32(PropMode::REPLACE, id, x.wm_protocols, AtomEnum::ATOM, &[x.wm_delete]);
+            let _ = x.conn.flush();
+            Ok(HostWindow { id })
+        }
+
+        /// The window id as the "pointer" the plug-in formats pass for X11.
+        pub fn raw(&self) -> *mut c_void {
+            self.id as usize as *mut c_void
+        }
+
+        pub fn raise(&self) {
+            if let Some(x) = x() {
+                let _ = x.conn.map_window(self.id);
+                let _ = x.conn.configure_window(self.id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+                let _ = x.conn.flush();
+            }
+        }
+
+        pub fn is_visible(&self) -> bool {
+            let Some(mut x) = x() else { return false };
+            x.pump();
+            !x.closed.contains(&self.id)
+        }
+
+        pub fn close(self) {
+            if let Some(mut x) = x() {
+                let _ = x.conn.destroy_window(self.id);
+                let _ = x.conn.flush();
+                x.pump();
+                x.closed.retain(|w| *w != self.id);
+            }
+        }
+    }
+
+    /// Resizes a host window (`window` from [`HostWindow::raw`]).
+    pub fn resize(window: *mut c_void, w: f64, h: f64) {
+        let (Some(x), Ok(id)) = (x(), u32::try_from(window as usize)) else { return };
+        let aux = ConfigureWindowAux::new().width(w.clamp(1.0, 16_384.0) as u32).height(h.clamp(1.0, 16_384.0) as u32);
+        let _ = x.conn.configure_window(id, &aux);
+        let _ = x.conn.flush();
+    }
+
+    /// A picture of the window and the editor in it (`GetImage`), as RGBA rows from the top.
+    pub fn capture(window: *mut c_void) -> Option<(u32, u32, Vec<u8>)> {
+        let x = x()?;
+        let id = u32::try_from(window as usize).ok()?;
+        let g = x.conn.get_geometry(id).ok()?.reply().ok()?;
+        let img = x.conn.get_image(ImageFormat::Z_PIXMAP, id, 0, 0, g.width, g.height, !0).ok()?.reply().ok()?;
+        let (w, h) = (u32::from(g.width), u32::from(g.height));
+        // 24/32-bit TrueColor: B, G, R, pad per pixel.
+        if img.data.len() < (w * h * 4) as usize {
+            return None;
+        }
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for px in img.data.chunks_exact(4).take((w * h) as usize) {
+            out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        Some((w, h, out))
+    }
+
+    /// Reads the X connection's events (closed windows).
+    pub fn service(_window: *mut c_void) {
+        if let Some(mut x) = x() {
+            x.pump();
+        }
+    }
+
+    impl HostWindow {
+        pub fn new(title: &str, w: f64, h: f64, _tag: Option<std::sync::Arc<soundcraft_plugin_scan::crumbs::Tag>>) -> Result<HostWindow, String> {
+            HostWindow::create(title, w, h)
+        }
+
+        /// The parent the view attaches to (the window itself).
+        pub fn parent(&self) -> *mut c_void {
+            self.raw()
+        }
+
+        /// Nothing to guard here (no window-procedure loops of this kind).
+        pub fn guard_children(&self) {}
+    }
+
+    /// No messages to dispatch here (the editor's own connection is serviced by its run loop).
+    pub fn pump(time: std::time::Duration) {
+        std::thread::sleep(time);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows, all(unix, not(target_vendor = "apple")))))]
 mod window {
     use std::ffi::{c_char, c_void};
 

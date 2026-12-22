@@ -6170,6 +6170,7 @@ dependencies = [
  "soundcraft-sysmem",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]
@@ -6372,10 +6373,16 @@ name = "soundcraft-plugin-export"
 version = "0.12.0"
 dependencies = [
  "clap-sys",
+ "egui",
+ "serde_json",
  "soundcraft-audio-io",
  "soundcraft-clap-host",
  "soundcraft-dsp",
+ "soundcraft-mix",
+ "soundcraft-model",
+ "soundcraft-plugin-window",
  "soundcraft-sysmem",
+ "soundcraft-ui-egui",
  "soundcraft-vst3-host",
 ]
 
@@ -6560,6 +6567,7 @@ dependencies = [
  "thiserror 2.0.21",
  "vst3",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]

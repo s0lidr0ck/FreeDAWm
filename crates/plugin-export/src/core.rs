@@ -245,6 +245,8 @@ pub struct Shared {
     active: AtomicBool,
     /// Channels the engine runs (1 or 2), set at activation.
     channels: AtomicU32,
+    /// The sample rate of the last activation (f32 bits).
+    sample_rate: AtomicU32,
     /// The live values for the editor.
     pub meters: Meters,
     /// The engine's analysis streams (spectrum, scope, live values), replaced at activation.
@@ -277,6 +279,7 @@ impl Shared {
             tail: AtomicU32::new(0),
             active: AtomicBool::new(false),
             channels: AtomicU32::new(2),
+            sample_rate: AtomicU32::new(48_000f32.to_bits()),
             meters: Meters::default(),
             analysis: Mutex::new(None),
             ui: Mutex::new(UiMemory::default()),
@@ -345,6 +348,11 @@ impl Shared {
     /// The channels the engine runs (2 before the first activation).
     pub fn channels(&self) -> usize {
         self.channels.load(Ordering::Relaxed) as usize
+    }
+
+    /// The sample rate of the last activation (48 kHz before the first).
+    pub fn sample_rate(&self) -> f32 {
+        f32::from_bits(self.sample_rate.load(Ordering::Relaxed))
     }
 
     /// The engine's analysis streams, if it has any (from its last activation).
@@ -525,9 +533,10 @@ impl Shared {
         v.is_finite().then(|| p.clamp(v))
     }
 
-    /// Every parameter's current value and the engine's own state as the versioned blob.
-    pub fn save_state(&self, engine_state: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + self.count() * 24 + engine_state.len());
+    /// The start of [`Shared::save_state`]'s blob: the header and every parameter's value (a
+    /// blob that starts with it holds the current values).
+    pub fn values_part(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.count() * 24);
         out.extend_from_slice(STATE_MAGIC);
         out.extend_from_slice(&STATE_VERSION.to_le_bytes());
         push_str(&mut out, self.export.id);
@@ -536,6 +545,13 @@ impl Shared {
             push_str(&mut out, p.id);
             out.extend_from_slice(&self.value(i).to_le_bytes());
         }
+        out
+    }
+
+    /// Every parameter's current value and the engine's own state as the versioned blob.
+    pub fn save_state(&self, engine_state: &[u8]) -> Vec<u8> {
+        let mut out = self.values_part();
+        out.reserve(engine_state.len() + 64);
         out.extend_from_slice(&u32::try_from(engine_state.len()).unwrap_or(0).to_le_bytes());
         out.extend_from_slice(engine_state);
         let ui = self.ui_memory();
@@ -808,6 +824,7 @@ impl Engine {
         self.shared.latency.store(u32::try_from(dsp.latency()).unwrap_or(u32::MAX), Ordering::Relaxed);
         self.shared.tail.store(u32::try_from(dsp.tail_samples()).unwrap_or(u32::MAX), Ordering::Relaxed);
         self.shared.channels.store(ch as u32, Ordering::Relaxed);
+        self.shared.sample_rate.store((sr as f32).to_bits(), Ordering::Relaxed);
         *self.shared.analysis.lock().unwrap_or_else(PoisonError::into_inner) = dsp.analysis();
         self.dsp = Some(dsp);
         self.shared.active.store(true, Ordering::Release);

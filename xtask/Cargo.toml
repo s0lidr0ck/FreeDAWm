@@ -11,7 +11,8 @@ serde_json.workspace = true
 soundcraft-audio-io.workspace = true
 soundcraft-dsp.workspace = true
 # plugins: the exported plug-ins' names and ids (moduleinfo.json, Info.plist).
-soundcraft-plugin-export.workspace = true
+# Only the export table (names, ids): not the editors, which would build the whole UI into xtask.
+soundcraft-plugin-export = { path = "../crates/plugin-export", default-features = false }
 sha2 = "0.10"
 # ml-publish: the model zips (stored entries).
 zip.workspace = true

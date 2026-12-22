@@ -13,15 +13,38 @@ publish = false
 # bundles); the rlib lets the tests reach the ids and the shared core.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# The plug-ins' own editors (FreeDAWm's FireStation editors, drawn with egui in the host's
+# window). Without it every plug-in shows the host's generic parameter editor; `xtask` builds
+# without it (it reads only the export table).
+default = ["editor"]
+editor = ["dep:soundcraft-ui-egui", "dep:soundcraft-plugin-window", "dep:soundcraft-model", "dep:soundcraft-mix", "dep:serde_json", "dep:egui"]
+
 [dependencies]
 soundcraft-dsp.workspace = true
 soundcraft-sysmem.workspace = true
 clap-sys = "0.5"
+soundcraft-ui-egui = { workspace = true, optional = true }
+soundcraft-plugin-window = { workspace = true, optional = true }
+soundcraft-model = { workspace = true, optional = true }
+soundcraft-mix = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+egui = { workspace = true, optional = true }
 
 [dev-dependencies]
 soundcraft-vst3-host.workspace = true
 soundcraft-clap-host.workspace = true
 soundcraft-audio-io.workspace = true
+
+# The editor test drives the editors with XTEST and reads their pictures back.
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dev-dependencies]
+x11rb = { version = "0.13", features = ["xtest"] }
+
+# The plug-ins' editors in both hosts on an X server (starts an Xvfb when DISPLAY is unset).
+[[test]]
+name = "editors"
+harness = false
+required-features = ["editor"]
 
 # The isolated unsafe helper crate (craftrules never-crash), like soundcraft-vst3-host: this crate
 # opts out of the workspace `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere

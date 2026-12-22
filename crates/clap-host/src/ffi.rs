@@ -15,19 +15,20 @@ use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
     CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_MIDI_SYSEX, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
-    CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
-    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, clap_event_header, clap_event_midi,
-    clap_event_midi_sysex, clap_event_note, clap_event_note_expression, clap_event_param_value, clap_event_transport, clap_input_events,
-    clap_output_events,
+    CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_TRANSPORT_HAS_BEATS_TIMELINE,
+    CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING,
+    CLAP_TRANSPORT_IS_RECORDING, clap_event_header, clap_event_midi, clap_event_midi_sysex, clap_event_note, clap_event_note_expression,
+    clap_event_param_gesture, clap_event_param_value, clap_event_transport, clap_input_events, clap_output_events,
 };
 use clap_sys::ext::audio_ports::{CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports};
-use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui, clap_plugin_gui, clap_window, clap_window_handle};
+use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui, clap_plugin_gui, clap_window};
 use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_host_latency, clap_plugin_latency};
 use clap_sys::ext::log::{CLAP_EXT_LOG, CLAP_LOG_ERROR, CLAP_LOG_FATAL, CLAP_LOG_WARNING, clap_host_log, clap_log_severity};
 use clap_sys::ext::note_ports::{CLAP_EXT_NOTE_PORTS, clap_note_port_info, clap_plugin_note_ports};
 use clap_sys::ext::params::{
     CLAP_EXT_PARAMS, clap_host_params, clap_param_clear_flags, clap_param_info, clap_param_rescan_flags, clap_plugin_params,
 };
+use clap_sys::ext::posix_fd_support::{CLAP_EXT_POSIX_FD_SUPPORT, clap_host_posix_fd_support, clap_plugin_posix_fd_support};
 use clap_sys::ext::preset_load::{CLAP_EXT_PRESET_LOAD, CLAP_EXT_PRESET_LOAD_COMPAT, clap_plugin_preset_load};
 use clap_sys::ext::render::{CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_host_state, clap_plugin_state};
@@ -354,7 +355,7 @@ impl Bundle {
             gui: Arc::new(GuiLink::default()),
             raw: Vec::with_capacity(EVENT_CAP),
             sysex: Vec::with_capacity(SYSEX_ARENA),
-            out_params: Vec::with_capacity(EVENT_CAP),
+            out_params: OutParams { values: Vec::with_capacity(EVENT_CAP), gestures: Vec::with_capacity(EVENT_CAP) },
             active: false,
             processing: false,
             max_frames: 0,
@@ -382,8 +383,9 @@ impl Bundle {
         inst.state_ext = inst.extension::<clap_plugin_state>(CLAP_EXT_STATE);
         let gui = inst.extension::<clap_plugin_gui>(CLAP_EXT_GUI);
         let timer = inst.extension::<clap_plugin_timer_support>(CLAP_EXT_TIMER_SUPPORT);
+        let fd = inst.extension::<clap_plugin_posix_fd_support>(CLAP_EXT_POSIX_FD_SUPPORT);
         inst.gui = Arc::new(GuiLink {
-            inner: Mutex::new(GuiInner { plugin, gui, timer, state: inst.state_ext, alive: true, created: false, visible: false, window: None }),
+            inner: Mutex::new(GuiInner { plugin, gui, timer, fd, state: inst.state_ext, alive: true, created: false, visible: false, window: None }),
             host: Arc::clone(&inst.state),
         });
         // A plug-in may have put its own crash handler in front of ours while it started.
@@ -449,6 +451,11 @@ pub(crate) struct HostState {
     /// Parameter changes the plugin reported (output events: typically edits in its GUI),
     /// waiting for the UI. Bounded by `EDIT_CAP`; the audio thread only `try_lock`s it.
     pub edits: Mutex<Vec<(u32, f64)>>,
+    /// Every gesture begin / value / gesture end the plugin reported, in order (kind, id,
+    /// value), bounded by `EDIT_CAP`; the audio thread only `try_lock`s it.
+    pub gestures: Mutex<Vec<(GestureKind, u32, f64)>>,
+    /// `clap_host_posix_fd_support` fds (fd, flags), at most `MAX_TIMERS`; polled from `idle`.
+    pub fds: Mutex<Vec<(i32, u32)>>,
     /// `clap_host_timer_support` timers (main thread: registered and fired there), at most
     /// `MAX_TIMERS`.
     pub timers: Mutex<Vec<HostTimer>>,
@@ -456,6 +463,21 @@ pub(crate) struct HostState {
     timer_ids: AtomicU32,
     /// The plug-in (breadcrumbs; set once it is known).
     pub tag: std::sync::OnceLock<Arc<Tag>>,
+}
+
+/// Which step of a parameter gesture a plugin reported (CLAP gesture begin / value / end).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureKind {
+    Begin,
+    Perform,
+    End,
+}
+
+/// The plugin's output parameter events of one `process` call (preallocated, never grown on
+/// the audio thread).
+pub(crate) struct OutParams {
+    pub values: Vec<(u32, f64)>,
+    pub gestures: Vec<(GestureKind, u32, f64)>,
 }
 
 /// Breadcrumb kinds of the host callbacks (see `soundcraft_plugin_scan::crumbs`).
@@ -530,6 +552,58 @@ impl HostState {
 
     /// The timers due now, each re-armed one period from now (a missed period is not made up).
     /// Empty without an allocation.
+    /// The registered fds that are ready now, with the flags that are ready (`poll`, no wait).
+    #[cfg(unix)]
+    fn ready_fds(&self) -> Vec<(i32, u32)> {
+        use clap_sys::ext::posix_fd_support::{CLAP_POSIX_FD_ERROR, CLAP_POSIX_FD_READ, CLAP_POSIX_FD_WRITE};
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        unsafe extern "C" {
+            fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        }
+        let fds: Vec<(i32, u32)> = self.fds.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut out = Vec::new();
+        for (fd, flags) in fds {
+            let mut events = 0i16;
+            if flags & CLAP_POSIX_FD_READ != 0 {
+                events |= 0x001;
+            }
+            if flags & CLAP_POSIX_FD_WRITE != 0 {
+                events |= 0x004;
+            }
+            let mut p = PollFd { fd, events, revents: 0 };
+            // SAFETY: one pollfd on this stack frame; a zero timeout never blocks.
+            if unsafe { poll(&mut p, 1, 0) } > 0 && p.revents != 0 {
+                let mut ready = 0;
+                if p.revents & 0x001 != 0 {
+                    ready |= CLAP_POSIX_FD_READ;
+                }
+                if p.revents & 0x004 != 0 {
+                    ready |= CLAP_POSIX_FD_WRITE;
+                }
+                if p.revents & 0x038 != 0 {
+                    ready |= CLAP_POSIX_FD_ERROR;
+                }
+                out.push((fd, ready));
+            }
+        }
+        out
+    }
+
+    #[cfg(not(unix))]
+    fn ready_fds(&self) -> Vec<(i32, u32)> {
+        Vec::new()
+    }
+
+    /// Takes the recorded gesture steps.
+    pub fn take_gestures(&self) -> Vec<(GestureKind, u32, f64)> {
+        std::mem::take(&mut *self.gestures.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     fn due_timers(&self) -> Vec<clap_id> {
         let mut t = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
@@ -557,6 +631,8 @@ impl Default for HostState {
             gui_hide: AtomicBool::new(false),
             gui_resize: AtomicU64::new(0),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+            gestures: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+            fds: Mutex::new(Vec::new()),
             timers: Mutex::new(Vec::with_capacity(MAX_TIMERS)),
             timer_ids: AtomicU32::new(1),
             tag: std::sync::OnceLock::new(),
@@ -716,6 +792,42 @@ unsafe extern "C" fn host_timer_unregister(host: *const clap_host, timer_id: cla
     unsafe { state(host) }.is_some_and(|s| s.unregister_timer(timer_id))
 }
 
+unsafe extern "C" fn host_fd_register(host: *const clap_host, fd: i32, flags: u32) -> bool {
+    // SAFETY: the plugin passes back the host pointer we gave it.
+    let Some(s) = (unsafe { state(host) }) else { return false };
+    let mut f = s.fds.lock().unwrap_or_else(PoisonError::into_inner);
+    if fd < 0 || f.len() >= MAX_TIMERS || f.iter().any(|x| x.0 == fd) {
+        return false;
+    }
+    f.push((fd, flags));
+    true
+}
+
+unsafe extern "C" fn host_fd_modify(host: *const clap_host, fd: i32, flags: u32) -> bool {
+    // SAFETY: the plugin passes back the host pointer we gave it.
+    let Some(s) = (unsafe { state(host) }) else { return false };
+    let mut f = s.fds.lock().unwrap_or_else(PoisonError::into_inner);
+    match f.iter_mut().find(|x| x.0 == fd) {
+        Some(x) => {
+            x.1 = flags;
+            true
+        }
+        None => false,
+    }
+}
+
+unsafe extern "C" fn host_fd_unregister(host: *const clap_host, fd: i32) -> bool {
+    // SAFETY: the plugin passes back the host pointer we gave it.
+    let Some(s) = (unsafe { state(host) }) else { return false };
+    let mut f = s.fds.lock().unwrap_or_else(PoisonError::into_inner);
+    let n = f.len();
+    f.retain(|x| x.0 != fd);
+    f.len() != n
+}
+
+static HOST_FD: clap_host_posix_fd_support =
+    clap_host_posix_fd_support { register_fd: Some(host_fd_register), modify_fd: Some(host_fd_modify), unregister_fd: Some(host_fd_unregister) };
+
 static HOST_STATE: clap_host_state = clap_host_state { mark_dirty: Some(host_state_mark_dirty) };
 static HOST_TIMER: clap_host_timer_support =
     clap_host_timer_support { register_timer: Some(host_timer_register), unregister_timer: Some(host_timer_unregister) };
@@ -749,8 +861,10 @@ unsafe extern "C" fn host_get_extension(_host: *const clap_host, id: *const c_ch
         (&HOST_GUI as *const clap_host_gui).cast()
     } else if id == CLAP_EXT_TIMER_SUPPORT {
         (&HOST_TIMER as *const clap_host_timer_support).cast()
+    } else if id == CLAP_EXT_POSIX_FD_SUPPORT && cfg!(unix) {
+        (&HOST_FD as *const clap_host_posix_fd_support).cast()
     } else {
-        // Everything else (thread-check, fd support, …) is unsupported: CLAP allows null.
+        // Everything else (thread-check, …) is unsupported: CLAP allows null.
         std::ptr::null()
     }
 }
@@ -1175,25 +1289,41 @@ unsafe extern "C" fn in_events_get(list: *const clap_input_events, index: u32) -
 
 unsafe extern "C" fn out_events_try_push(list: *const clap_output_events, event: *const clap_event_header) -> bool {
     // Plugin → host events are accepted. Parameter values (typically edits in the plugin's GUI)
-    // are kept, while there is room, so the UI can write them into the session; the rest is
-    // ignored.
+    // and gesture begin/end are kept, while there is room, so the UI can write them into the
+    // session; the rest is ignored.
     if list.is_null() || event.is_null() {
         return true;
     }
     // SAFETY: CLAP passes a valid event header for the duration of the call.
     let h = unsafe { &*event };
-    if h.space_id != CLAP_CORE_EVENT_SPACE_ID || h.type_ != CLAP_EVENT_PARAM_VALUE || (h.size as usize) < size_of::<clap_event_param_value>() {
+    if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
         return true;
     }
-    // SAFETY: the header says this is a complete `clap_event_param_value` (type and size checked).
-    let e = unsafe { &*event.cast::<clap_event_param_value>() };
-    // SAFETY: `ctx` is null or the instance's preallocated `out_params` Vec, which `process`
-    // borrows exclusively for the duration of the plugin call.
-    if let Some(v) = unsafe { ((*list).ctx as *mut Vec<(u32, f64)>).as_mut() }
-        && v.len() < v.capacity()
-        && e.value.is_finite()
-    {
-        v.push((e.param_id, e.value));
+    // SAFETY: `ctx` is null or the instance's preallocated `OutParams`, which `process` borrows
+    // exclusively for the duration of the plugin call.
+    let Some(out) = (unsafe { ((*list).ctx as *mut OutParams).as_mut() }) else { return true };
+    let step = match h.type_ {
+        CLAP_EVENT_PARAM_VALUE if (h.size as usize) >= size_of::<clap_event_param_value>() => {
+            // SAFETY: the header says this is a complete `clap_event_param_value` (type and size checked).
+            let e = unsafe { &*event.cast::<clap_event_param_value>() };
+            if !e.value.is_finite() {
+                return true;
+            }
+            if out.values.len() < out.values.capacity() {
+                out.values.push((e.param_id, e.value));
+            }
+            (GestureKind::Perform, e.param_id, e.value)
+        }
+        CLAP_EVENT_PARAM_GESTURE_BEGIN | CLAP_EVENT_PARAM_GESTURE_END if (h.size as usize) >= size_of::<clap_event_param_gesture>() => {
+            // SAFETY: the header says this is a complete `clap_event_param_gesture` (type and size checked).
+            let e = unsafe { &*event.cast::<clap_event_param_gesture>() };
+            let kind = if h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN { GestureKind::Begin } else { GestureKind::End };
+            (kind, e.param_id, 0.0)
+        }
+        _ => return true,
+    };
+    if out.gestures.len() < out.gestures.capacity() {
+        out.gestures.push(step);
     }
     true
 }
@@ -1274,6 +1404,8 @@ struct GuiInner {
     gui: *const clap_plugin_gui,
     /// The plugin's `clap.timer-support` (null without it): its timers fire from `idle`.
     timer: *const clap_plugin_timer_support,
+    /// The plugin's `clap.posix-fd-support` (null without it): its fds are polled from `idle`.
+    fd: *const clap_plugin_posix_fd_support,
     state: *const clap_plugin_state,
     /// The plugin instance exists (cleared by `Instance::drop` before it destroys the plugin).
     alive: bool,
@@ -1301,6 +1433,7 @@ impl Default for GuiLink {
                 plugin: std::ptr::null(),
                 gui: std::ptr::null(),
                 timer: std::ptr::null(),
+                fd: std::ptr::null(),
                 state: std::ptr::null(),
                 alive: false,
                 created: false,
@@ -1362,7 +1495,7 @@ impl GuiLink {
             if hostwin::SUPPORTED && unsafe { supported(g.plugin, api.as_ptr(), false) } {
                 return self.open_embedded(&mut g, vt, api, title);
             }
-            return Err("this plugin offers only an embedded editor, which FreeDAWm hosts on Windows only".into());
+            return Err("this plugin offers only an embedded editor, which FreeDAWm hosts on Windows and Linux only".into());
         }
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_destroyed.store(false, Ordering::Relaxed);
@@ -1424,7 +1557,7 @@ impl GuiLink {
                 return Err(e);
             }
         };
-        let parent = clap_window { api: api.as_ptr(), specific: clap_window_handle { win32: win.parent() } };
+        let parent = clap_window { api: api.as_ptr(), specific: win.handle() };
         // SAFETY: live plugin with a created embedded GUI; `parent` names our live window and
         // outlives the call.
         if !unsafe { set_parent(g.plugin, &parent) } {
@@ -1581,6 +1714,13 @@ impl GuiLink {
             for id in self.host.due_timers() {
                 // SAFETY: live plugin, main thread, a timer it registered.
                 unsafe { on_timer(g.plugin, id) };
+            }
+        }
+        // SAFETY: `fd` is null or the plugin's static extension vtable, valid while `alive`.
+        if let Some(on_fd) = unsafe { g.fd.as_ref() }.and_then(|t| t.on_fd) {
+            for (fd, flags) in self.host.ready_fds() {
+                // SAFETY: live plugin, main thread, an fd it registered.
+                unsafe { on_fd(g.plugin, fd, flags) };
             }
         }
         if g.created {
@@ -1749,7 +1889,7 @@ pub(crate) struct Instance {
     /// The bytes of the SysEx events queued (see [`Instance::stage_sysex`]); never grows.
     sysex: Vec<u8>,
     /// Parameter values the plugin reported through output events in the current `process`.
-    out_params: Vec<(u32, f64)>,
+    out_params: OutParams,
     active: bool,
     processing: bool,
     max_frames: usize,
@@ -2066,9 +2206,9 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
-        self.out_params.clear();
-        let out_events =
-            clap_output_events { ctx: (&mut self.out_params as *mut Vec<(u32, f64)>).cast::<c_void>(), try_push: Some(out_events_try_push) };
+        self.out_params.values.clear();
+        self.out_params.gestures.clear();
+        let out_events = clap_output_events { ctx: (&mut self.out_params as *mut OutParams).cast::<c_void>(), try_push: Some(out_events_try_push) };
         let transport = transport.map(transport_event);
         let p = clap_process {
             steady_time,
@@ -2090,20 +2230,30 @@ impl Instance {
         self.state.crumb(kind::PROCESS);
         // SAFETY: as above.
         let status = unsafe { process(self.plugin, &p) };
-        if !self.out_params.is_empty() {
+        if !self.out_params.gestures.is_empty() {
             self.state.crumb(kind::OUTPUT_PARAM);
         }
-        if !self.out_params.is_empty()
+        if !self.out_params.values.is_empty()
             && let Ok(mut edits) = self.state.edits.try_lock()
         {
             // Never blocks or grows: a busy UI or a full queue drops the edits.
-            for &e in &self.out_params {
+            for &e in &self.out_params.values {
                 if edits.len() < edits.capacity() {
                     edits.push(e);
                 }
             }
         }
-        self.out_params.clear();
+        if !self.out_params.gestures.is_empty()
+            && let Ok(mut g) = self.state.gestures.try_lock()
+        {
+            for &e in &self.out_params.gestures {
+                if g.len() < EDIT_CAP {
+                    g.push(e);
+                }
+            }
+        }
+        self.out_params.values.clear();
+        self.out_params.gestures.clear();
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
 }
@@ -2423,6 +2573,11 @@ mod hostwin {
             self.live().unwrap_or(std::ptr::null_mut())
         }
 
+        /// The window as the CLAP handle an embedded editor is parented to.
+        pub fn handle(&self) -> clap_sys::ext::gui::clap_window_handle {
+            clap_sys::ext::gui::clap_window_handle { win32: self.parent() }
+        }
+
         /// Shows the window on top, restored first when it is minimised (a minimised window has
         /// no client area to capture).
         pub fn raise(&self) {
@@ -2627,8 +2782,170 @@ mod hostwin {
     }
 }
 
+/// Linux (and BSD): embedded editors live in a top-level X11 window on the host's own
+/// connection to `$DISPLAY` (`clap.gui` with the X11 API); their timers and fds are serviced
+/// by `idle` (`clap.timer-support`, `clap.posix-fd-support`).
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod hostwin {
+    pub const SUPPORTED: bool = true;
+
+    use std::ffi::c_void;
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, ImageFormat, PropMode, StackMode, WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    /// The host's own X connection (to `$DISPLAY`), opened on first use.
+    struct X {
+        conn: RustConnection,
+        root: u32,
+        wm_protocols: u32,
+        wm_delete: u32,
+        /// Windows the user closed (the window manager's close button) and not yet destroyed.
+        closed: Vec<u32>,
+    }
+
+    fn x() -> Option<MutexGuard<'static, X>> {
+        static X: OnceLock<Option<Mutex<X>>> = OnceLock::new();
+        X.get_or_init(|| {
+            let (conn, screen) = x11rb::connect(None).ok()?;
+            let root = conn.setup().roots.get(screen)?.root;
+            let atom = |name: &[u8]| conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom);
+            let (wm_protocols, wm_delete) = (atom(b"WM_PROTOCOLS")?, atom(b"WM_DELETE_WINDOW")?);
+            Some(Mutex::new(X { conn, root, wm_protocols, wm_delete, closed: Vec::new() }))
+        })
+        .as_ref()
+        .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    impl X {
+        /// Reads the pending events: notes the windows the user closed.
+        fn pump(&mut self) {
+            while let Ok(Some(ev)) = self.conn.poll_for_event() {
+                match ev {
+                    Event::ClientMessage(m) if m.format == 32 && m.data.as_data32().first() == Some(&self.wm_delete) => {
+                        if !self.closed.contains(&m.window) {
+                            self.closed.push(m.window);
+                        }
+                    }
+                    Event::DestroyNotify(d) => {
+                        if !self.closed.contains(&d.window) {
+                            self.closed.push(d.window);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A top-level X11 window whose id is the plug-in editor's parent. Closing it (the window
+    /// manager's close button) only marks it closed; the editor link notices in `idle`, detaches
+    /// the editor, then destroys the window.
+    pub struct HostWindow {
+        id: u32,
+    }
+
+    impl HostWindow {
+        pub fn create(title: &str, w: f64, h: f64) -> Result<HostWindow, String> {
+            let x = x().ok_or_else(|| "no X display (is DISPLAY set?)".to_string())?;
+            let id = x.conn.generate_id().map_err(|e| e.to_string())?;
+            let (w, h) = (w.clamp(1.0, 16_384.0) as u16, h.clamp(1.0, 16_384.0) as u16);
+            let aux = CreateWindowAux::new().background_pixel(0).event_mask(EventMask::STRUCTURE_NOTIFY);
+            x.conn
+                .create_window(x11rb::COPY_DEPTH_FROM_PARENT, id, x.root, 120, 120, w, h, 0, WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT, &aux)
+                .map_err(|e| e.to_string())?
+                .check()
+                .map_err(|e| format!("the editor window could not be made: {e}"))?;
+            let _ = x.conn.change_property8(PropMode::REPLACE, id, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes());
+            let _ = x.conn.change_property32(PropMode::REPLACE, id, x.wm_protocols, AtomEnum::ATOM, &[x.wm_delete]);
+            let _ = x.conn.flush();
+            Ok(HostWindow { id })
+        }
+
+        /// The window id as the "pointer" the plug-in formats pass for X11.
+        pub fn raw(&self) -> *mut c_void {
+            self.id as usize as *mut c_void
+        }
+
+        pub fn raise(&self) {
+            if let Some(x) = x() {
+                let _ = x.conn.map_window(self.id);
+                let _ = x.conn.configure_window(self.id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+                let _ = x.conn.flush();
+            }
+        }
+
+        pub fn is_visible(&self) -> bool {
+            let Some(mut x) = x() else { return false };
+            x.pump();
+            !x.closed.contains(&self.id)
+        }
+
+        pub fn close(self) {
+            if let Some(mut x) = x() {
+                let _ = x.conn.destroy_window(self.id);
+                let _ = x.conn.flush();
+                x.pump();
+                x.closed.retain(|w| *w != self.id);
+            }
+        }
+    }
+
+    /// Resizes a host window (`window` from [`HostWindow::raw`]).
+    pub fn resize(window: *mut c_void, w: f64, h: f64) {
+        let (Some(x), Ok(id)) = (x(), u32::try_from(window as usize)) else { return };
+        let aux = ConfigureWindowAux::new().width(w.clamp(1.0, 16_384.0) as u32).height(h.clamp(1.0, 16_384.0) as u32);
+        let _ = x.conn.configure_window(id, &aux);
+        let _ = x.conn.flush();
+    }
+
+    /// A picture of the window and the editor in it (`GetImage`), as RGBA rows from the top.
+    pub fn capture(window: *mut c_void) -> Option<(u32, u32, Vec<u8>)> {
+        let x = x()?;
+        let id = u32::try_from(window as usize).ok()?;
+        let g = x.conn.get_geometry(id).ok()?.reply().ok()?;
+        let img = x.conn.get_image(ImageFormat::Z_PIXMAP, id, 0, 0, g.width, g.height, !0).ok()?.reply().ok()?;
+        let (w, h) = (u32::from(g.width), u32::from(g.height));
+        // 24/32-bit TrueColor: B, G, R, pad per pixel.
+        if img.data.len() < (w * h * 4) as usize {
+            return None;
+        }
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for px in img.data.chunks_exact(4).take((w * h) as usize) {
+            out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+        Some((w, h, out))
+    }
+
+    /// Reads the X connection's events (closed windows).
+    pub fn service(_window: *mut c_void) {
+        if let Some(mut x) = x() {
+            x.pump();
+        }
+    }
+
+    impl HostWindow {
+        pub fn new(title: &str, w: f64, h: f64) -> Result<HostWindow, String> {
+            HostWindow::create(title, w, h)
+        }
+
+        /// The window as the CLAP handle an embedded editor is parented to.
+        pub fn handle(&self) -> clap_sys::ext::gui::clap_window_handle {
+            clap_sys::ext::gui::clap_window_handle { x11: std::ffi::c_ulong::from(self.id) }
+        }
+    }
+
+    /// The plugin's timers are fired by `idle` (`clap.timer-support`): nothing to pump here.
+    pub fn pump_timers() {}
+}
+
 /// Other platforms: embedded editors are not hosted (floating ones still are).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(unix, not(target_vendor = "apple")))))]
 mod hostwin {
     use std::ffi::c_void;
 
@@ -2643,8 +2960,8 @@ mod hostwin {
         pub fn raw(&self) -> *mut c_void {
             std::ptr::null_mut()
         }
-        pub fn parent(&self) -> *mut c_void {
-            std::ptr::null_mut()
+        pub fn handle(&self) -> clap_sys::ext::gui::clap_window_handle {
+            clap_sys::ext::gui::clap_window_handle { ptr: std::ptr::null_mut() }
         }
         pub fn raise(&self) {}
         pub fn is_visible(&self) -> bool {
