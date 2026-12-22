@@ -33,6 +33,7 @@ fn category(e: &Export) -> Category {
         "fs_mod" => Category::Modulation,
         "fs_pitch" | "autopitch" => Category::PitchShift,
         "sprawl" | "spectrum" | "loudness" | "phase_meter" | "tuner" => Category::Other,
+        "subtractive_synth" | "fm_synth" | "wavetable_synth" | "sampler" | "multisampler" | "juke" => Category::Instrument,
         other => panic!("{other}: no expected category"),
     }
 }
@@ -71,7 +72,7 @@ fn both_hosts_list_every_plugin_with_names_vendor_and_categories() {
         assert_eq!(d.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(d.sub_categories.join("|"), e.vst3_sub_categories);
         assert_eq!(d.category, category(e), "{}", e.id);
-        assert!(!d.is_instrument);
+        assert_eq!(d.is_instrument, e.info().unwrap().is_instrument, "{}", e.id);
     }
     let found = soundcraft_clap_host::scan_paths(std::slice::from_ref(c));
     assert_eq!(found.len(), EXPORTS.len());
@@ -135,11 +136,16 @@ fn default_sound_is_bit_identical_to_the_engine() {
     for e in &EXPORTS {
         let info = soundcraft_dsp::plugin_info(e.id).unwrap();
         let mut d = reference(e, 2, &[]);
-        let want = run_reference(d.as_mut(), info.sidechain, &input, None, &[]);
-        assert_audible(e.id, &want);
+        let want = run_reference(d.as_mut(), info.sidechain, &input, None, &[], &melody(e));
+        if plays_samples(e.id) {
+            // Lift and Pantry have no sample until one is loaded: silent, as in the app.
+            assert!(want.iter().flatten().all(|s| *s == 0.0), "{} without a sample", e.id);
+        } else {
+            assert_audible(e.id, &want);
+        }
         for h in &HOSTS {
             let mut p = host_plugin(h, e);
-            let got = run_host(p.as_mut(), &input, None, &[]);
+            let got = run_host(p.as_mut(), &input, None, &[], &melody(e));
             assert_identical(&label(h, e), &got, &want);
         }
     }
@@ -160,18 +166,18 @@ fn parameters_and_automation_at_offsets_are_bit_identical() {
             changes.push(Change { at: 20_480, param: p.id, value: p.from_normalized(0.55) });
         }
         let mut d = reference(e, 2, &params);
-        let want = run_reference(d.as_mut(), info.sidechain, &input, None, &changes);
+        let want = run_reference(d.as_mut(), info.sidechain, &input, None, &changes, &melody(e));
         let mut plain = reference(e, 2, &[]);
-        let untouched = run_reference(plain.as_mut(), info.sidechain, &input, None, &[]);
+        let untouched = run_reference(plain.as_mut(), info.sidechain, &input, None, &[], &melody(e));
         // A meter passes the audio untouched whatever its settings (its value is its readout).
         let meter = untouched == input && want == input;
-        assert!(meter || want != untouched, "{}: the parameters change the sound", e.id);
+        assert!(meter || plays_samples(e.id) || want != untouched, "{}: the parameters change the sound", e.id);
         for h in &HOSTS {
             let mut p = host_plugin(h, e);
             for (id, v) in &params {
                 assert!(p.set_param(&host_param(id), *v), "{} {id}", label(h, e));
             }
-            let got = run_host(p.as_mut(), &input, None, &changes);
+            let got = run_host(p.as_mut(), &input, None, &changes, &melody(e));
             assert_identical(&label(h, e), &got, &want);
             for (id, v) in &params {
                 if !moving.iter().any(|m| m.id == *id) {
@@ -193,7 +199,7 @@ fn state_reloads_into_a_new_instance_exactly() {
         assert_eq!(own, matches!(e.id, "fs_cleanq" | "fs_copyq"), "{} engine state", e.id);
         let params = spread_params(e, 0.73);
         let mut d = reference(e, 2, &params);
-        let want = run_reference(d.as_mut(), info.sidechain, &input, None, &[]);
+        let want = run_reference(d.as_mut(), info.sidechain, &input, None, &[], &melody(e));
         for h in &HOSTS {
             let mut a = host_plugin(h, e);
             for (id, v) in &params {
@@ -210,7 +216,7 @@ fn state_reloads_into_a_new_instance_exactly() {
             for (id, v) in &params {
                 assert_eq!(b.param(&host_param(id)).map(f32::to_bits), Some(v.to_bits()), "{} {id} after load", label(h, e));
             }
-            let got = run_host(b.as_mut(), &input, None, &[]);
+            let got = run_host(b.as_mut(), &input, None, &[], &melody(e));
             assert_identical(&format!("{} after reload", label(h, e)), &got, &want);
         }
     }
@@ -244,16 +250,16 @@ fn the_sidechain_reaches_every_plugin_that_has_one() {
     for e in EXPORTS.iter().filter(|e| keyed_ids.contains(&e.id)) {
         let params = keyed_params(e.id);
         let mut d = reference(e, 2, &params);
-        let keyed = run_reference(d.as_mut(), true, &input, Some(&key), &[]);
+        let keyed = run_reference(d.as_mut(), true, &input, Some(&key), &[], &melody(e));
         let mut d = reference(e, 2, &params);
-        let unkeyed = run_reference(d.as_mut(), true, &input, None, &[]);
+        let unkeyed = run_reference(d.as_mut(), true, &input, None, &[], &melody(e));
         assert!(keyed != unkeyed, "the key changes {}'s sound", e.id);
         for h in &HOSTS {
             let mut p = host_plugin(h, e);
             for (id, v) in &params {
                 assert!(p.set_param(&host_param(id), *v), "{} {id}", label(h, e));
             }
-            let got = run_host(p.as_mut(), &input, Some(&key), &[]);
+            let got = run_host(p.as_mut(), &input, Some(&key), &[], &melody(e));
             assert_identical(&format!("{} keyed", label(h, e)), &got, &keyed);
             // No key routed (the host feeds silence): as with no sidechain at all.
             let mut p = host_plugin(h, e);
@@ -261,7 +267,7 @@ fn the_sidechain_reaches_every_plugin_that_has_one() {
                 p.set_param(&host_param(id), *v);
             }
             let silent = vec![vec![0.0f32; FRAMES]; 2];
-            let got = run_host(p.as_mut(), &input, Some(&silent), &[]);
+            let got = run_host(p.as_mut(), &input, Some(&silent), &[], &melody(e));
             assert_identical(&format!("{} silent key", label(h, e)), &got, &unkeyed);
         }
     }
@@ -283,9 +289,9 @@ fn engine_state_reaches_cleanq_and_copyq() {
     for (id, params, state) in cases {
         let e = soundcraft_plugin_export::export(id).unwrap();
         let mut d = reference_with_state(e, 2, &params, &state);
-        let want = run_reference(d.as_mut(), e.info().unwrap().sidechain, &input, None, &[]);
+        let want = run_reference(d.as_mut(), e.info().unwrap().sidechain, &input, None, &[], &melody(e));
         let mut d = reference(e, 2, &params);
-        let without = run_reference(d.as_mut(), e.info().unwrap().sidechain, &input, None, &[]);
+        let without = run_reference(d.as_mut(), e.info().unwrap().sidechain, &input, None, &[], &melody(e));
         assert!(want != without, "{id}: the state changes the sound");
         let shared = Shared::new(e).unwrap();
         for (p, v) in &params {
@@ -296,13 +302,13 @@ fn engine_state_reaches_cleanq_and_copyq() {
         for h in &HOSTS {
             let mut p = host_plugin(h, e);
             assert!(p.load_state(&blob), "{}: state refused", label(h, e));
-            let got = run_host(p.as_mut(), &input, None, &[]);
+            let got = run_host(p.as_mut(), &input, None, &[], &melody(e));
             assert_identical(&format!("{} with its state", label(h, e)), &got, &want);
             // Saved again (while processing) it still carries the engine's state.
             let again = p.save_state().unwrap();
             let mut q = host_plugin(h, e);
             assert!(q.load_state(&again));
-            let got = run_host(q.as_mut(), &input, None, &[]);
+            let got = run_host(q.as_mut(), &input, None, &[], &melody(e));
             assert_identical(&format!("{} saved while running", label(h, e)), &got, &want);
         }
     }
@@ -375,10 +381,139 @@ fn vst3_mono_is_bit_identical_to_a_mono_engine() {
     for e in &EXPORTS {
         let info = soundcraft_dsp::plugin_info(e.id).unwrap();
         let mut d = reference(e, 1, &[]);
-        let want = run_reference(d.as_mut(), info.sidechain, &mono, None, &[]);
+        let want = run_reference(d.as_mut(), info.sidechain, &mono, None, &[], &melody(e));
         let mut p = host_plugin(&Host::Vst3, e);
         p.prepare(RATE, BLOCK, 1);
-        let got = run_host(p.as_mut(), &mono, None, &[]);
+        let got = run_host(p.as_mut(), &mono, None, &[], &melody(e));
         assert_identical(&format!("{} mono", e.id), &got, &want);
+    }
+}
+
+/// The instruments that play loaded samples only (silent standalone until the editor loads one).
+fn plays_samples(id: &str) -> bool {
+    matches!(id, "sampler" | "multisampler")
+}
+
+/// Every instrument plays its notes (and only an instrument has a note input): the notes reach
+/// it at their offsets through the VST3 event input and the CLAP note port (both hosts send
+/// notes as note events), bit-identical to the engine given the same notes at the same offsets.
+#[test]
+fn instruments_play_their_notes_at_their_offsets() {
+    let silence = vec![vec![0.0f32; FRAMES]; 2];
+    let instruments: Vec<&str> = EXPORTS.iter().filter(|e| e.info().unwrap().is_instrument).map(|e| e.id).collect();
+    assert_eq!(instruments, ["subtractive_synth", "fm_synth", "wavetable_synth", "sampler", "multisampler", "juke"]);
+    for e in EXPORTS.iter().filter(|e| instruments.contains(&e.id) && !plays_samples(e.id)) {
+        let notes = melody(e);
+        let mut d = reference(e, 2, &[]);
+        let want = run_reference(d.as_mut(), false, &silence, None, &[], &notes);
+        // The same notes a few frames later sound different: offsets matter.
+        let late: Vec<Note> = notes.iter().map(|(at, m)| (at + 5, *m)).collect();
+        let mut d = reference(e, 2, &[]);
+        assert!(run_reference(d.as_mut(), false, &silence, None, &[], &late) != want, "{}", e.id);
+        for h in &HOSTS {
+            let mut p = host_plugin(h, e);
+            let got = run_host(p.as_mut(), &silence, None, &[], &notes);
+            assert_identical(&format!("{} notes", label(h, e)), &got, &want);
+            // The input is not heard: an instrument has no audio input.
+            let mut p = host_plugin(h, e);
+            let got = run_host(p.as_mut(), &signal(FRAMES), None, &[], &notes);
+            assert_identical(&format!("{} ignores audio in", label(h, e)), &got, &want);
+        }
+    }
+}
+
+/// Controllers and pitch bend reach a synth through the CLAP note port's MIDI dialect (a VST3
+/// plug-in takes them only through IMidiMapping, which the shell does not offer).
+#[test]
+fn clap_controllers_and_pitch_bend_reach_the_synth() {
+    let e = soundcraft_plugin_export::export("subtractive_synth").unwrap();
+    let silence = vec![vec![0.0f32; FRAMES / 2]; 2];
+    let mut notes = vec![(100, [0x90, 57, 100]), (20_000, [0x80, 57, 0])];
+    notes.extend((0..40).map(|k| (2_000 + 300 * k, [0xE0, 0, (64 + k) as u8])));
+    notes.extend((0..20).map(|k| (3_000 + 500 * k, [0xB0, 1, (6 * k) as u8])));
+    notes.sort_by_key(|n| n.0);
+    let mut d = reference(e, 2, &[]);
+    let want = run_reference(d.as_mut(), false, &silence, None, &[], &notes);
+    let plain: Vec<Note> = notes.iter().filter(|(_, m)| m[0] & 0xF0 <= 0x90).copied().collect();
+    let mut d = reference(e, 2, &[]);
+    assert!(run_reference(d.as_mut(), false, &silence, None, &[], &plain) != want, "the bend changes the sound");
+    let h = &Host::Clap;
+    let mut p = host_plugin(h, e);
+    let got = run_host(p.as_mut(), &silence, None, &[], &notes);
+    assert_identical(&label(h, e), &got, &want);
+}
+
+/// Juke's "Out 2" .. "Out 8" are extra stereo output buses / ports: a pad sent to Out 2 comes out
+/// there (and not on the main output), bit-identical to the engine's own extra output.
+#[test]
+fn juke_extra_outputs_are_output_buses() {
+    let e = soundcraft_plugin_export::export("juke").unwrap();
+    let silence = vec![vec![0.0f32; FRAMES / 2]; 2];
+    let notes = melody(e);
+    // Pad 1 to Out 2; pads 2 and 3 to Out 8.
+    let params: Vec<(&'static str, f32)> = vec![("p1_output", 1.0), ("p2_output", 7.0), ("p3_output", 7.0)];
+    let mut d = reference(e, 2, &params);
+    assert_eq!(d.extra_outputs(), ["Out 2", "Out 3", "Out 4", "Out 5", "Out 6", "Out 7", "Out 8"]);
+    // The reference, block by block, reading each extra output after each block.
+    let mut want_main = vec![Vec::new(), Vec::new()];
+    let mut want_extra = vec![vec![Vec::new(), Vec::new()]; 7];
+    let frames = silence[0].len();
+    let mut start = 0;
+    while start < frames {
+        let n = BLOCK.min(frames - start);
+        d.set_transport(&transport());
+        for (at, msg) in notes.iter().filter(|(at, _)| (start..start + n).contains(at)) {
+            d.midi_raw(at - start, *msg);
+        }
+        let mut io = vec![vec![0.0f32; n]; 2];
+        d.process(&mut io, n);
+        for (o, i) in want_main.iter_mut().zip(&io) {
+            o.extend_from_slice(i);
+        }
+        for (k, w) in want_extra.iter_mut().enumerate() {
+            let mut buf = vec![vec![0.0f32; n]; 2];
+            assert!(d.read_output(k, &mut buf, n));
+            for (o, b) in w.iter_mut().zip(&buf) {
+                o.extend_from_slice(b);
+            }
+        }
+        start += n;
+    }
+    assert_audible("juke Out 2", &want_extra[0]);
+    assert_audible("juke Out 8", &want_extra[6]);
+    for h in &HOSTS {
+        let mut p = host_plugin(h, e);
+        assert_eq!(p.extra_outputs(), ["Out 2", "Out 3", "Out 4", "Out 5", "Out 6", "Out 7", "Out 8"], "{}", label(h, e));
+        p.set_outputs_taken(0x7F);
+        for (id, v) in &params {
+            assert!(p.set_param(&host_param(id), *v));
+        }
+        let mut got_main = vec![Vec::new(), Vec::new()];
+        let mut got_extra = vec![vec![Vec::new(), Vec::new()]; 7];
+        let mut start = 0;
+        while start < frames {
+            let n = BLOCK.min(frames - start);
+            p.set_transport(&transport());
+            for (at, msg) in notes.iter().filter(|(at, _)| (start..start + n).contains(at)) {
+                p.midi_raw(at - start, *msg);
+            }
+            let mut io = vec![vec![0.0f32; n]; 2];
+            p.process(&mut io, n);
+            for (o, i) in got_main.iter_mut().zip(&io) {
+                o.extend_from_slice(i);
+            }
+            for (k, g) in got_extra.iter_mut().enumerate() {
+                let mut buf = vec![vec![0.0f32; n]; 2];
+                assert!(p.read_output(k, &mut buf, n), "{} Out {}", label(h, e), k + 2);
+                for (o, b) in g.iter_mut().zip(&buf) {
+                    o.extend_from_slice(b);
+                }
+            }
+            start += n;
+        }
+        assert_identical(&format!("{} main", label(h, e)), &got_main, &want_main);
+        for k in 0..7 {
+            assert_identical(&format!("{} Out {}", label(h, e), k + 2), &got_extra[k], &want_extra[k]);
+        }
     }
 }

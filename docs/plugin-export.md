@@ -14,7 +14,9 @@ and the meters **Spectrum** (`spectrum`), **Loudness Meter** (`loudness`), **Pha
 (`phase_meter`) and **Tuner** (`tuner`); the fourth the FireStation engines with session ties,
 each made to work standalone (see *Standalone* below): **CleanQ** (`fs_cleanq`), **CopyQ**
 (`fs_copyq`), **LevelUp** (`fs_levelup`), **Shale** (`fs_shale`), and **Plumb** (`autopitch`).
-The list is `EXPORTS` in `src/lib.rs` (the CI workflow names them too).
+The fifth group is the instruments: **Burley** (`subtractive_synth`), **Steeple** (`fm_synth`),
+**Cicada** (`wavetable_synth`), **Lift** (`sampler`), **Pantry** (`multisampler`) and **Juke**
+(`juke`). The list is `EXPORTS` in `src/lib.rs` (the CI workflow names them too).
 
 The plug-in side of both formats is written here by hand: no plug-in framework, no SDK files.
 The VST3 interfaces are declared in `src/vst3.rs` from the SDK's documented ABI; CLAP uses the
@@ -60,7 +62,7 @@ Bundle layouts (per the VST3 SDK and CLAP conventions):
 `.github/workflows/plugins.yml` (run by hand: Actions › Plug-ins) builds Windows x64, macOS arm64
 and Linux x64 and uploads each plug-in as its own artifact (`FreeDAWm-Comp-windows-x64`, …,
 `FreeDAWm-FireStation-<os>`; a name with spaces gets hyphens: `FreeDAWm-Loudness-Meter-<os>`),
-each with both formats and the README. It builds 32 variants, each a relink of the crate after
+each with both formats and the README. It builds 38 variants, each a relink of the crate after
 the first full build. GitHub's artifact zips do not
 keep file modes; loading a plug-in does not need the executable bit.
 
@@ -136,6 +138,22 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   (tested for each: keyed and silent-key output bit-identical to the engine with and without
   the key). Each engine decides what it does with a key (Lull's Key: Trigger, Shale's Trigger
   From: Sidechain, CleanQ's per-band Key switch).
+- **Instruments** (`PluginInfo::is_instrument`): no audio input; a VST3 event input bus ("MIDI
+  In", no `IMidiMapping`) and a CLAP note input port (dialects CLAP and MIDI, preferring CLAP).
+  Notes become MIDI 1.0 messages (`Plugin::midi_raw`, which keeps the channel) queued at their
+  sample offsets and handed to the engine with the parameter changes' block splitting: each
+  stretch's messages just before the engine runs it, as offsets within it. VST3: note on/off,
+  poly pressure, and `LegacyMIDICCOutEvent` (controllers, channel pressure, pitch bend: some
+  hosts send those as input; without `IMidiMapping` a VST3 host that maps controllers to
+  parameters has nothing to map them to, so VST3 versions effectively take notes only). CLAP:
+  note on/off/choke events and `CLAP_EVENT_MIDI` channel messages (controllers, bend, pressure,
+  program change). A note on at velocity 0 is sent as velocity 1 (MIDI would read it as a note
+  off). 4096 messages a block; more are dropped.
+- **Extra outputs** (`Plugin::extra_outputs`: Juke's "Out 2" .. "Out 8"): extra stereo output
+  buses (VST3 aux, inactive by default) / output ports (CLAP), filled from `read_output` after
+  every stretch. Which ones the engine sends to (`set_outputs_taken`) follows the VST3 buses the
+  host activates; a CLAP host hands over every port, so all are taken. A pad set to an output
+  that is not taken plays through the main output, as in the app.
 - **MIDI out** (Shale, `PluginInfo::midi_out`): what the engine pushes to `Plugin::midi_out`
   each block goes out at its sample offset, on a VST3 event output bus ("MIDI Out": note on/off
   as note events, poly pressure, controllers / channel pressure / pitch bend as
@@ -176,6 +194,12 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   | Shale | link groups (bleed handling across a kit) | unlinked: each instance gates on its own (sidechain and MIDI out work) |
   | CleanQ | its ceiling, edited in its editor (session state) | works from the ceiling in the plug-in's state (saved in the blob); the editor will set it |
   | Amp | impulse responses chosen in the app | two of the app's IRs compiled in (see below) |
+  | Burley, Steeple | — | everything (sounds come from code) |
+  | Cicada | a user wavetable drawn in its editor (`set_asset`, prepared) | its thirteen built-in banks (made in code); no user table yet |
+  | Lift | the sample (`set_sample`, session audio) | **silent**: no sample can be loaded until the editor offers a file |
+  | Pantry | the instrument's samples (`set_asset`, session audio or library) | **silent**, as Lift |
+  | Juke | pad samples (`set_asset` `p{pad}.v{layer}.r{robin}`): imported files, or the app's rendered starter kits (`soundcraft-engine`'s `juke_kits`, rendered from Juke's own synth voices into session audio) | its synthesized voices on every pad (the defaults); samples and the rendered kits not yet. |
+  | VST3 instruments | controllers and pitch bend (the app's MIDI) | notes only (no `IMidiMapping`); CLAP takes them all |
 
   Making instances of one plug-in file share a link group (chosen by a parameter, through a
   process-wide slab) was considered and not built: it needs a registry shared between instances
@@ -201,6 +225,11 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   every sidechain (keyed and silent key), CleanQ's and CopyQ's own state in the blob (also saved
   while processing), Shale's MIDI notes received by both hosts at the engine's offsets, VST3
   mono, latency and tail. Reference runs use flush-to-zero, as the shell and the app do.
+  Instruments: each plays a fixed set of notes (chords with releases; Juke's drum hits) at
+  offsets that are not block edges, through both hosts, bit-identical to the engine given the
+  same messages at the same offsets (and different from it a few frames later), with any audio
+  input ignored; CLAP pitch bend and controllers; Juke's pads on Out 2 and Out 8 bit-identical
+  to the engine's own extra outputs. Lift and Pantry are checked silent.
 - `tests/single.rs`: builds `FreeDAWm Comp` alone (`FREEDAWM_PLUGIN_EXPORT=fs_comp`, a nested
   cargo build, about a minute and a half), checks it lists only Comp under the bundle's ids and
   sounds the same, then loads the bundle into the same process and runs both side by side.

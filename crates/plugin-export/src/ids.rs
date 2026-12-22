@@ -147,6 +147,12 @@ mod tests {
             ("fs_levelup", "A62658C24C3F9504129E3901335406B1"),
             ("fs_shale", "67CC0D088CE619EE960CBEDCEA1CBA97"),
             ("autopitch", "9BCE679383ED0AE6D0EBE30AA26493C1"),
+            ("subtractive_synth", "E6EA0D17D75BC7CAAD3E538222DEAF8D"),
+            ("fm_synth", "EA9B7409DB7DF67BA4C22BD7E434DBEA"),
+            ("wavetable_synth", "D49B8D6BD768CA3BE556D42950BD83A8"),
+            ("sampler", "4B5903B46C0B9CA931B7A621E6955366"),
+            ("multisampler", "9E7B077B6C7533CC620BC89745A75939"),
+            ("juke", "5684C32C7413EF5A7E164643450CB09B"),
         ];
         for (engine, class) in want {
             assert_eq!(class_id_string(engine), class, "{engine}");

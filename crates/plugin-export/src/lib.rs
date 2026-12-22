@@ -47,7 +47,7 @@ pub struct Export {
 }
 
 /// The exported plug-ins, in the order the factories list them.
-pub const EXPORTS: [Export; 31] = [
+pub const EXPORTS: [Export; 37] = [
     Export {
         id: "fs_comp",
         name: "FreeDAWm Comp",
@@ -264,6 +264,48 @@ pub const EXPORTS: [Export; 31] = [
         vst3_sub_categories: "Fx|Pitch Shift",
         clap_features: &["audio-effect\0", "pitch-correction\0", "stereo\0", "mono\0"],
         description: "Plumb: real-time pitch correction to a key and scale.\0",
+    },
+    Export {
+        id: "subtractive_synth",
+        name: "FreeDAWm Burley",
+        vst3_sub_categories: "Instrument|Synth",
+        clap_features: &["instrument\0", "synthesizer\0", "stereo\0"],
+        description: "Burley: a 16-voice subtractive synthesizer.\0",
+    },
+    Export {
+        id: "fm_synth",
+        name: "FreeDAWm Steeple",
+        vst3_sub_categories: "Instrument|Synth",
+        clap_features: &["instrument\0", "synthesizer\0", "stereo\0"],
+        description: "Steeple: a 16-voice, four-operator FM synthesizer.\0",
+    },
+    Export {
+        id: "wavetable_synth",
+        name: "FreeDAWm Cicada",
+        vst3_sub_categories: "Instrument|Synth",
+        clap_features: &["instrument\0", "synthesizer\0", "stereo\0"],
+        description: "Cicada: a 16-voice wavetable synthesizer with unison.\0",
+    },
+    Export {
+        id: "sampler",
+        name: "FreeDAWm Lift",
+        vst3_sub_categories: "Instrument|Sampler",
+        clap_features: &["instrument\0", "sampler\0", "stereo\0"],
+        description: "Lift: plays one recorded sample across the keyboard.\0",
+    },
+    Export {
+        id: "multisampler",
+        name: "FreeDAWm Pantry",
+        vst3_sub_categories: "Instrument|Sampler",
+        clap_features: &["instrument\0", "sampler\0", "stereo\0"],
+        description: "Pantry: plays an instrument recorded note by note.\0",
+    },
+    Export {
+        id: "juke",
+        name: "FreeDAWm Juke",
+        vst3_sub_categories: "Instrument|Drum",
+        clap_features: &["instrument\0", "drum-machine\0", "stereo\0"],
+        description: "Juke: a 16-pad drum machine of synthesized voices, with seven extra outputs.\0",
     },
 ];
 

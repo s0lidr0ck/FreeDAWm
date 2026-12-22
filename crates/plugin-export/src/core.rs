@@ -34,6 +34,8 @@ pub const STATE_MAGIC: &[u8; 4] = b"FDWM";
 pub const STATE_VERSION: u32 = 1;
 /// The largest state blob read (hostile input).
 const MAX_STATE: usize = 16 << 20;
+/// Most extra stereo outputs an instrument offers (Juke has seven).
+pub const MAX_EXTRA_OUTPUTS: usize = 15;
 /// Most MIDI events one host block carries out of the plug-in (Shale's note per hit); more are
 /// dropped.
 pub const MAX_MIDI_OUT: usize = 1024;
@@ -74,6 +76,12 @@ pub struct Shared {
     /// One-off actions asked for (`Plugin::action`), bit `n` for `soundcraft_dsp::plugin_actions`
     /// entry `n`, run before the next block.
     actions: AtomicU32,
+    /// An instrument's stereo outputs besides the main one (`Plugin::extra_outputs`: Juke's
+    /// "Out 2" .. "Out 8"), at most [`MAX_EXTRA_OUTPUTS`].
+    extra_outputs: Box<[String]>,
+    /// Which extra outputs the host takes (bit `n`: output `n`): the VST3 buses it activated,
+    /// every one for CLAP. A pad sent to an output not taken plays through the main one.
+    outputs_taken: AtomicU32,
 }
 
 impl Shared {
@@ -87,6 +95,10 @@ impl Shared {
         if by_id.windows(2).any(|w| w[0].0 == w[1].0) {
             return None;
         }
+        let extra_outputs: Box<[String]> = match info.is_instrument {
+            true => soundcraft_dsp::create(export.id)?.extra_outputs().into_iter().take(MAX_EXTRA_OUTPUTS).collect(),
+            false => Box::default(),
+        };
         Some(Arc::new(Shared {
             export,
             info,
@@ -100,7 +112,28 @@ impl Shared {
             engine_state: Mutex::new(Vec::new()),
             prepared: Mutex::new(Prepared::default()),
             actions: AtomicU32::new(0),
+            extra_outputs,
+            outputs_taken: AtomicU32::new(0),
         }))
+    }
+
+    /// An instrument's stereo outputs besides its main one (Juke's "Out 2" .. "Out 8"): the
+    /// host's audio output buses / ports 1 and up.
+    pub fn extra_outputs(&self) -> &[String] {
+        &self.extra_outputs
+    }
+
+    /// Says whether the host takes extra output `index` (a VST3 bus it activated; CLAP hosts take
+    /// every port). Any thread.
+    pub fn set_output_taken(&self, index: usize, taken: bool) {
+        if index < self.extra_outputs.len() {
+            let bit = 1u32 << index;
+            if taken {
+                self.outputs_taken.fetch_or(bit, Ordering::AcqRel);
+            } else {
+                self.outputs_taken.fetch_and(!bit, Ordering::AcqRel);
+            }
+        }
     }
 
     /// The engine's own state (empty: none, the engine's default). Main thread.
@@ -506,6 +539,12 @@ pub struct Engine {
     midi_ring: MidiOut,
     /// The MIDI the engine emitted in the last [`Engine::run`], offsets from that run's start.
     midi_out: Vec<MidiOutEvent>,
+    /// The extra outputs of the last [`Engine::run`] (output, channel, frames), and one output's
+    /// part of a stretch as the engine hands it over.
+    extra: Vec<Vec<Vec<f32>>>,
+    extra_part: Vec<Vec<f32>>,
+    /// The taken outputs the engine was last told of.
+    taken: u32,
 }
 
 impl Engine {
@@ -529,6 +568,9 @@ impl Engine {
             midi_in: Vec::new(),
             midi_ring: MidiOut::new(),
             midi_out: Vec::new(),
+            extra: Vec::new(),
+            extra_part: Vec::new(),
+            taken: 0,
         }
     }
 
@@ -593,6 +635,10 @@ impl Engine {
         self.events = Vec::with_capacity(MAX_EVENTS);
         self.midi_in = Vec::with_capacity(MAX_EVENTS);
         self.midi_out = Vec::with_capacity(MAX_MIDI_OUT);
+        self.extra = (0..self.shared.extra_outputs.len()).map(|_| (0..2).map(|_| frames()).collect()).collect();
+        self.extra_part = (0..2).map(|_| frames()).collect();
+        self.taken = self.shared.outputs_taken.load(Ordering::Acquire);
+        dsp.set_outputs_taken(self.taken);
         self.shared.actions.store(0, Ordering::Release);
         self.channels = ch;
         self.max_block = mb;
@@ -667,6 +713,12 @@ impl Engine {
         }
     }
 
+    /// Channel `ch` (0 or 1) of extra output `index` from the last [`Engine::run`] (an
+    /// instrument's "Out 2" and up), `max_block` frames.
+    pub fn extra_output(&self, index: usize, ch: usize) -> Option<&[f32]> {
+        self.extra.get(index)?.get(ch).map(Vec::as_slice)
+    }
+
     /// The MIDI the engine emitted in the last [`Engine::run`] (Shale's note per hit), offsets
     /// from that run's first frame, in order.
     pub fn midi_out(&self) -> &[MidiOutEvent] {
@@ -694,6 +746,9 @@ impl Engine {
             for o in &mut self.output {
                 o.iter_mut().take(n).for_each(|s| *s = 0.0);
             }
+            for o in self.extra.iter_mut().flatten() {
+                o.iter_mut().take(n).for_each(|s| *s = 0.0);
+            }
             self.events.clear();
             self.midi_in.clear();
             return;
@@ -717,6 +772,11 @@ impl Engine {
             }
         }
         let midi_out = self.shared.info.midi_out;
+        let taken = self.shared.outputs_taken.load(Ordering::Acquire);
+        if taken != self.taken {
+            self.taken = taken;
+            dsp.set_outputs_taken(taken);
+        }
         // Values changed from outside the audio thread (a state load).
         let g = self.shared.generation();
         if g != self.seen_generation {
@@ -786,6 +846,19 @@ impl Engine {
                         } else {
                             *d = 0.0;
                             poisoned = true;
+                        }
+                    }
+                }
+            }
+            // The extra outputs of this stretch (silence for one the engine does not fill).
+            for (k, out) in self.extra.iter_mut().enumerate() {
+                let got = dsp.read_output(k, &mut self.extra_part, len);
+                for (o, w) in out.iter_mut().zip(&self.extra_part) {
+                    if let (Some(d), Some(s)) = (o.get_mut(pos..end), w.get(..len)) {
+                        for (d, s) in d.iter_mut().zip(s) {
+                            let ok = got && s.is_finite();
+                            poisoned |= got && !s.is_finite();
+                            *d = if ok { *s } else { 0.0 };
                         }
                     }
                 }
