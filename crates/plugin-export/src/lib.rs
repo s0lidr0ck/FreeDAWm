@@ -28,6 +28,8 @@ pub const VENDOR: &str = "FreeDAWm";
 pub const URL: &str = "https://github.com/s0lidr0ck/FreeDAWm";
 /// The plug-ins' version (the workspace version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The VST3 SDK version the classes report (the interface revision they are written against).
+pub const VST3_SDK_VERSION: &str = "VST 3.7.12";
 
 /// One exported plug-in: which `soundcraft_dsp` engine and how each format describes it.
 #[derive(Debug, Clone, Copy)]

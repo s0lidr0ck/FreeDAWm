@@ -111,4 +111,24 @@ mod tests {
         }
         assert_eq!(t[8..], [9, 10, 11, 12, 13, 14, 15, 16]);
     }
+
+    /// Released ids: a project saved with these plug-ins finds them by these. Never change.
+    #[test]
+    fn released_ids_are_pinned() {
+        let want = [
+            ("fs_comp", "0154864E4C93E4EE6B0B7F5DAAF1961D"),
+            ("fs_delay", "14CA9CBB0C3DE42CB01B199E7E36D821"),
+            ("fs_dist", "62EA8266764B4C8D6F2B5F45BA336632"),
+            ("fs_twine", "48066CFF1CBFAA3E311AF78D12CED277"),
+            ("fs_amp", "3E95C1AF8396116D7F82891EDBAF6C60"),
+        ];
+        for (engine, class) in want {
+            assert_eq!(class_id_string(engine), class, "{engine}");
+            assert_eq!(clap_id(engine), format!("com.freedawm.{engine}"));
+        }
+        assert_eq!(crate::EXPORTS.map(|e| e.id), want.map(|w| w.0), "the exports, in factory order");
+        assert_eq!(param_id("bypass"), 0x5DCB_1CAD);
+        assert_eq!(param_id("threshold"), 0x4939_F3F8);
+        assert_eq!(param_id("mix"), 0x578F_5B61);
+    }
 }

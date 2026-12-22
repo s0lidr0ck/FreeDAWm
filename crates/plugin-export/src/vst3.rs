@@ -101,7 +101,7 @@ const NEED_TIME_SIGNATURE: u32 = 1 << 7;
 const NEED_TRANSPORT_STATE: u32 = 1 << 10;
 const MANY_INSTANCES: i32 = 0x7FFF_FFFF;
 const FACTORY_UNICODE: i32 = 16;
-const SDK_VERSION: &str = "VST 3.7.12";
+const SDK_VERSION: &str = crate::VST3_SDK_VERSION;
 const AUDIO_MODULE_CLASS: &str = "Audio Module Class";
 
 // ---- plain data (repr(C) as the SDK declares it; natural alignment on 64-bit targets) ------

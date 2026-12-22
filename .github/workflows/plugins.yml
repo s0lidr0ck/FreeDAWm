@@ -1,0 +1,87 @@
+# Builds the exported FireStation plug-ins (crates/plugin-export, docs/plugin-export.md) as VST3
+# and CLAP bundles for Windows x64, macOS arm64 (signed ad hoc) and Linux x64, and uploads each
+# plug-in as its own artifact (FreeDAWm-Comp-<os>, …, plus the all-in-one FreeDAWm-FireStation-<os>).
+#
+# Run by hand only (Actions › Plug-ins › Run workflow). No secrets.
+name: Plug-ins
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_TOOLCHAIN: "1.97.1"
+
+jobs:
+  build:
+    name: plug-ins (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+          - name: macos-arm64
+            os: macos-15
+          - name: linux-x64
+            os: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and lay out the bundles
+        shell: bash
+        # On macOS the xtask signs every bundle ad hoc (codesign -s -).
+        run: cargo xtask plugins --release --out dist/plugins
+
+      - name: Check the signatures
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          for b in dist/plugins/*.vst3 dist/plugins/*.clap; do codesign --verify --verbose "$b"; done
+
+      - name: One folder per plug-in
+        shell: bash
+        run: |
+          for n in Comp Delay Dist Twine Amp FireStation; do
+            mkdir -p "dist/upload/FreeDAWm-$n"
+            cp -R "dist/plugins/FreeDAWm $n.vst3" "dist/plugins/FreeDAWm $n.clap" dist/plugins/README.txt "dist/upload/FreeDAWm-$n/"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Comp-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Comp
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Delay-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Delay
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Dist-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Twine-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Twine
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Amp-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Amp
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-FireStation-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-FireStation

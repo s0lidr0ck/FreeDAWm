@@ -8695,6 +8695,7 @@ dependencies = [
  "sha2 0.10.9",
  "soundcraft-audio-io",
  "soundcraft-dsp",
+ "soundcraft-plugin-export",
  "zip",
 ]
 
