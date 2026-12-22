@@ -10,7 +10,7 @@
 //!   flush-to-zero exactly as FreeDAWm's own audio threads do (`soundcraft_sysmem::FlushDenormals`).
 //!
 //! The engines take no timed parameter changes themselves (`Plugin::set_param_at` is false for
-//! all five), so a change in the middle of a block splits the block there: the part before runs
+//! every exported engine), so a change in the middle of a block splits the block there: the part before runs
 //! with the old value, the rest with the new one (sample-accurate automation).
 
 use crate::Export;

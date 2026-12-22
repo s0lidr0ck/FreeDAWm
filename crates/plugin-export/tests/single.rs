@@ -61,8 +61,8 @@ fn a_single_plugin_file_exposes_only_its_plugin_and_shares_a_process_with_the_bu
 
     // The bundle in the same process: a second binary with the same code and symbols.
     let (bv, bc) = install(&built_binary(), &tmp.join(format!("plugin-export-both-{}", std::process::id())), "FreeDAWm FireStation");
-    assert_eq!(soundcraft_vst3_host::add_search_dir(&bv), 5);
-    assert_eq!(soundcraft_clap_host::add_search_dir(&bc), 5);
+    assert_eq!(soundcraft_vst3_host::add_search_dir(&bv), soundcraft_plugin_export::EXPORTS.len());
+    assert_eq!(soundcraft_clap_host::add_search_dir(&bc), soundcraft_plugin_export::EXPORTS.len());
     let mut d = reference(delay, 2, &[]);
     let want_delay = run_reference(d.as_mut(), false, &input, None, &[]);
     for (name, p) in [("VST3", soundcraft_vst3_host::create(&vst3_id(delay))), ("CLAP", soundcraft_clap_host::create(&clap_id(delay)))] {

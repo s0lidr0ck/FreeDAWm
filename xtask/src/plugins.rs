@@ -4,10 +4,10 @@
 //!
 //! ```text
 //! DIR/                         (default <target>/plugins/<debug|release>)
-//!   FreeDAWm Comp.vst3         one plug-in per file (the main download), likewise Delay, Dist,
-//!   FreeDAWm Comp.clap         Twine and Amp
+//!   FreeDAWm Comp.vst3         one plug-in per file (the main download), likewise every other
+//!   FreeDAWm Comp.clap         exported plug-in (Delay, Dist, Twine, Amp, Sat, Reverb, …)
 //!   …
-//!   FreeDAWm FireStation.vst3  all five in one file (secondary)
+//!   FreeDAWm FireStation.vst3  all of them in one file (secondary)
 //!   FreeDAWm FireStation.clap
 //!   README.txt                 where collaborators copy them
 //! ```
@@ -42,7 +42,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let out = out.unwrap_or_else(|| target_dir.join("plugins").join(profile));
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
 
-    // One file per plug-in, then the bundle of all five.
+    // One file per plug-in, then the bundle of all of them.
     let mut variants: Vec<String> = EXPORTS.iter().map(|e| e.id.to_string()).collect();
     variants.push(EXPORTS.iter().map(|e| e.id).collect::<Vec<_>>().join(","));
     if let Some(only) = &only {

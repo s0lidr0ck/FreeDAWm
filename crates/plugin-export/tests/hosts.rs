@@ -1,5 +1,5 @@
 //! End to end: the exported binary (the all-in-one `FreeDAWm FireStation` bundle) loaded by
-//! FreeDAWm's own VST3 host and CLAP host, each of the five plug-ins checked against the same
+//! FreeDAWm's own VST3 host and CLAP host, each exported plug-in checked against the same
 //! `soundcraft_dsp` engine run directly: scan, parameters, bit-identical audio, parameter
 //! changes and automation at sample offsets, state, the sidechain and latency.
 
@@ -16,17 +16,23 @@ fn installed() -> &'static (PathBuf, PathBuf) {
     DIRS.get_or_init(|| {
         let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("plugin-export-bundle-{}", std::process::id()));
         let (v, c) = install(&built_binary(), &root, "FreeDAWm FireStation");
-        assert_eq!(soundcraft_vst3_host::add_search_dir(&v), 5, "VST3 classes in the bundle");
-        assert_eq!(soundcraft_clap_host::add_search_dir(&c), 5, "CLAP descriptors in the bundle");
+        assert_eq!(soundcraft_vst3_host::add_search_dir(&v), EXPORTS.len(), "VST3 classes in the bundle");
+        assert_eq!(soundcraft_clap_host::add_search_dir(&c), EXPORTS.len(), "CLAP descriptors in the bundle");
         (v, c)
     })
 }
 
+/// Where FreeDAWm's own browser files each one (from its VST3 sub-categories and CLAP features).
 fn category(e: &Export) -> Category {
     match e.id {
         "fs_delay" => Category::Delay,
-        "fs_dist" | "fs_amp" => Category::Harmonic,
-        _ => Category::Dynamics,
+        "fs_dist" | "fs_amp" | "fs_sat" | "fs_tape" => Category::Harmonic,
+        "fs_comp" | "fs_twine" | "fs_transient" | "fs_swale" | "fs_sift" => Category::Dynamics,
+        "fs_filter" | "fs_manners" | "fs_vint" => Category::Eq,
+        "fs_reverb" | "fs_chamber" => Category::Reverb,
+        "fs_mod" => Category::Modulation,
+        "fs_pitch" => Category::PitchShift,
+        other => panic!("{other}: no expected category"),
     }
 }
 
@@ -53,10 +59,10 @@ fn label(h: &Host, e: &Export) -> String {
 }
 
 #[test]
-fn both_hosts_list_the_five_with_names_vendor_and_categories() {
+fn both_hosts_list_every_plugin_with_names_vendor_and_categories() {
     let (v, c) = installed();
     let found = soundcraft_vst3_host::scan_paths(std::slice::from_ref(v));
-    assert_eq!(found.len(), 5);
+    assert_eq!(found.len(), EXPORTS.len());
     for e in &EXPORTS {
         let d = found.iter().find(|d| d.id == vst3_id(e)).unwrap_or_else(|| panic!("VST3 {} missing", e.id));
         assert_eq!(d.name, e.name);
@@ -67,7 +73,7 @@ fn both_hosts_list_the_five_with_names_vendor_and_categories() {
         assert!(!d.is_instrument);
     }
     let found = soundcraft_clap_host::scan_paths(std::slice::from_ref(c));
-    assert_eq!(found.len(), 5);
+    assert_eq!(found.len(), EXPORTS.len());
     for e in &EXPORTS {
         let d = found.iter().find(|d| d.id == clap_id(e)).unwrap_or_else(|| panic!("CLAP {} missing", e.id));
         assert_eq!(d.plugin_id, format!("com.freedawm.{}", e.id));

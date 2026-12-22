@@ -2,9 +2,14 @@
 
 `crates/plugin-export` (`soundcraft-plugin-export`) turns FireStation engines of
 `soundcraft-dsp` into real VST3 and CLAP plug-ins that any DAW can load, to share them with
-people who do not run FreeDAWm. The pilot exports five: **Comp** (`fs_comp`), **Delay**
-(`fs_delay`), **Dist** (`fs_dist`), **Twine** (`fs_twine`) and **Amp** (`fs_amp`), the current
-Rust engines, nothing from the original C++.
+people who do not run FreeDAWm: the current Rust engines, nothing from the original C++. The
+pilot exported five: **Comp** (`fs_comp`), **Delay** (`fs_delay`), **Dist** (`fs_dist`),
+**Twine** (`fs_twine`) and **Amp** (`fs_amp`). The second group adds the FireStation engines that
+have no ties to a FreeDAWm session: **Sat** (`fs_sat`), **Tape** (`fs_tape`), **Filter**
+(`fs_filter`), **Reverb** (`fs_reverb`), **ChamberMade** (`fs_chamber`), **Mod** (`fs_mod`),
+**Pitch** (`fs_pitch`), **Transient** (`fs_transient`), **Swale** (`fs_swale`), **Sift**
+(`fs_sift`), **Manners** (`fs_manners`) and **Vint** (`fs_vint`). The list is `EXPORTS` in
+`src/lib.rs` (the CI workflow names them too).
 
 The plug-in side of both formats is written here by hand: no plug-in framework, no SDK files.
 The VST3 interfaces are declared in `src/vst3.rs` from the SDK's documented ABI; CLAP uses the
@@ -23,12 +28,12 @@ builds every variant and lays out installable bundles in `DIR` (default
 
 | File | Holds |
 |---|---|
-| `FreeDAWm Comp.vst3`, `FreeDAWm Comp.clap` (and Delay, Dist, Twine, Amp) | one plug-in each: **the main download** |
-| `FreeDAWm FireStation.vst3`, `FreeDAWm FireStation.clap` | all five in one file (secondary) |
+| `FreeDAWm Comp.vst3`, `FreeDAWm Comp.clap`, and likewise for every export | one plug-in each: **the main download** |
+| `FreeDAWm FireStation.vst3`, `FreeDAWm FireStation.clap` | all of them in one file (secondary) |
 | `README.txt` | the collaborators' install notes (`crates/plugin-export/README.md`) |
 
 Every file is the same crate: the build-time variable `FREEDAWM_PLUGIN_EXPORT` (a comma-separated
-list of engine ids, compiled in with `option_env!`; unset means all five) chooses which
+list of engine ids, compiled in with `option_env!`; unset means all of them) chooses which
 plug-ins its factories list. The ids do not depend on the file, so a project saved with the
 separate files opens with the bundle and the other way round. Two of the files in one DAW
 process do not collide: each is its own shared library (its own statics, only the format entry
@@ -49,7 +54,8 @@ Bundle layouts (per the VST3 SDK and CLAP conventions):
 
 `.github/workflows/plugins.yml` (run by hand: Actions › Plug-ins) builds Windows x64, macOS arm64
 and Linux x64 and uploads each plug-in as its own artifact (`FreeDAWm-Comp-windows-x64`, …,
-`FreeDAWm-FireStation-<os>`), each with both formats and the README. GitHub's artifact zips do not
+`FreeDAWm-FireStation-<os>`), each with both formats and the README. It builds 18 variants, each
+a relink of the crate after the first full build. GitHub's artifact zips do not
 keep file modes; loading a plug-in does not need the executable bit.
 
 Each binary is about 12 MB (debug-info free): `soundcraft_dsp::create` reaches every engine, so
@@ -101,7 +107,7 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   which follows the processor's parameter changes, so a late UI echo never pulls automated
   audio back.
 - **State**: a versioned little-endian blob (`FDWM`, version 1, the engine id, every parameter by
-  its `soundcraft-dsp` id with its value, then the engine's own state, empty for these five,
+  its `soundcraft-dsp` id with its value, then the engine's own state, empty for every export (tested),
   which keep nothing beyond their parameters). Unknown parameters are skipped, missing ones
   take their defaults, another plug-in's, a newer version's or a malformed blob is refused. The
   VST3 controller keeps no state of its own. Factory presets exist in `soundcraft-dsp`
@@ -120,10 +126,22 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   position, only from the fields flagged valid) and the CLAP transport become a `Transport` for
   `set_transport` every block. **Offline** rendering (VST3 `kOffline`, CLAP `render`) reaches the
   engine's `set_offline` at the next activation.
+- **Bad numbers**: a NaN or infinity an engine produces goes out as silence and the engine is
+  reset (finite output is passed untouched, so the bit-identical tests hold). Found with
+  clap-validator: Comp with some settings and a white-noise sidechain produces NaN inside
+  `soundcraft-dsp` itself, so FreeDAWm's own sidechain path has the same issue.
 - **Real time**: `process` never allocates, locks or panics (buffers and the change queue are
   made at activation; the queue holds 4096 changes a block, more are dropped), and runs under
   flush-to-zero / denormals-are-zero (`soundcraft_sysmem::FlushDenormals`), as FreeDAWm's own
   audio threads do.
+- **Standalone, without a FreeDAWm session.** None of the exported engines has a sidechain except
+  Comp; none follows the song key or the song's chords, uses links between tracks, loop points or
+  extra outputs, and none but Amp needs assets (checked against `soundcraft-dsp`: none of the
+  others implements `set_asset`, `set_sample`, `follows_song_key`/`set_song_keys`, `set_link`,
+  `set_loop` or `extra_outputs`). Tempo sync (Delay, Filter, Reverb's pre-delay, Mod, Swale)
+  comes from the host's transport. What does not carry over is display only: the meters and
+  analysis curves Manners, Sift, Transient and Vint hand to their FreeDAWm editors
+  (`Plugin::analysis`) are not shown, as there is no editor; the sound is the same.
 - **Amp's cabinets** work standalone: two of the app's impulse responses
   (`assets/amp-irs`, attributed in `ATTRIBUTION.md`) are compiled into the binary (`src/irs.rs`):
   the Fender Twin response for the four Fender-style amps and the Marshall response for the
@@ -137,7 +155,7 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
 - unit tests (`src/`): id scheme and pinned ids, FNV vectors, `INLINE_UID` layout, struct sizes,
   normalized round trip, text round trip, state round trip and hostile blobs, IR decoding.
 - `tests/hosts.rs`: the all-in-one bundle loaded by **FreeDAWm's own VST3 host and CLAP host**;
-  for each of the five: listing (names, vendor, categories, features), parameters (names,
+  for each export: listing (names, vendor, categories, features), parameters (names,
   ranges, defaults, units, labels), and output **bit-identical** to the engine run directly on a
   drum-and-chord signal: defaults, every parameter set plus automation at mid-block offsets,
   state saved and loaded into a new instance, Comp's sidechain, VST3 mono, latency and tail.
@@ -145,6 +163,6 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   cargo build, about a minute and a half), checks it lists only Comp under the bundle's ids and
   sounds the same, then loads the bundle into the same process and runs both side by side.
 
-Not run: Steinberg's `validator` and `clap-validator` (see the pull request notes for whether
-they were available); DAWs themselves (to try by hand: Reaper, Bitwig, Ableton, Logic is AU
-only).
+Validators, run by hand on Linux x64 (not in CI; no SDK file is committed): Steinberg's
+`validator` (VST3 SDK, built from source) and `clap-validator` 0.4.1. See the pull request for
+the results. Not tried: DAWs themselves (Reaper, Bitwig, Ableton by hand; Logic is AU only).

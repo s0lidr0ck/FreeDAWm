@@ -1,6 +1,7 @@
 # Builds the exported FireStation plug-ins (crates/plugin-export, docs/plugin-export.md) as VST3
 # and CLAP bundles for Windows x64, macOS arm64 (signed ad hoc) and Linux x64, and uploads each
 # plug-in as its own artifact (FreeDAWm-Comp-<os>, …, plus the all-in-one FreeDAWm-FireStation-<os>).
+# The list of names below follows crates/plugin-export/src/lib.rs (EXPORTS); add new exports to both.
 #
 # Run by hand only (Actions › Plug-ins › Run workflow). No secrets.
 name: Plug-ins
@@ -20,7 +21,8 @@ jobs:
   build:
     name: plug-ins (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # 18 variants: each relinks the crate (thin LTO) after the first full build.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -56,11 +58,10 @@ jobs:
       - name: One folder per plug-in
         shell: bash
         run: |
-          for n in Comp Delay Dist Twine Amp FireStation; do
+          for n in Comp Delay Dist Twine Amp Sat Tape Filter Reverb ChamberMade Mod Pitch Transient Swale Sift Manners Vint FireStation; do
             mkdir -p "dist/upload/FreeDAWm-$n"
             cp -R "dist/plugins/FreeDAWm $n.vst3" "dist/plugins/FreeDAWm $n.clap" dist/plugins/README.txt "dist/upload/FreeDAWm-$n/"
           done
-
       - uses: actions/upload-artifact@v7
         with:
           name: FreeDAWm-Comp-${{ matrix.name }}
@@ -81,6 +82,54 @@ jobs:
         with:
           name: FreeDAWm-Amp-${{ matrix.name }}
           path: dist/upload/FreeDAWm-Amp
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Sat-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Sat
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Tape-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Tape
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Filter-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Filter
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Reverb-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Reverb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-ChamberMade-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-ChamberMade
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Mod-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Mod
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Pitch-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Pitch
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Transient-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Transient
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Swale-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Swale
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Sift-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Sift
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Manners-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Manners
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Vint-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Vint
       - uses: actions/upload-artifact@v7
         with:
           name: FreeDAWm-FireStation-${{ matrix.name }}

@@ -47,7 +47,7 @@ pub struct Export {
 }
 
 /// The exported plug-ins, in the order the factories list them.
-pub const EXPORTS: [Export; 5] = [
+pub const EXPORTS: [Export; 17] = [
     Export {
         id: "fs_comp",
         name: "FreeDAWm Comp",
@@ -83,6 +83,90 @@ pub const EXPORTS: [Export; 5] = [
         clap_features: &["audio-effect\0", "distortion\0", "stereo\0", "mono\0"],
         description: "FireStation's guitar amps, with their cabinet impulse responses built in.\0",
     },
+    Export {
+        id: "fs_sat",
+        name: "FreeDAWm Sat",
+        vst3_sub_categories: "Fx|Distortion",
+        clap_features: &["audio-effect\0", "distortion\0", "stereo\0", "mono\0"],
+        description: "FireStation's saturation.\0",
+    },
+    Export {
+        id: "fs_tape",
+        name: "FreeDAWm Tape",
+        vst3_sub_categories: "Fx|Distortion",
+        clap_features: &["audio-effect\0", "distortion\0", "stereo\0", "mono\0"],
+        description: "FireStation's tape machines: saturation, wow and flutter.\0",
+    },
+    Export {
+        id: "fs_filter",
+        name: "FreeDAWm Filter",
+        vst3_sub_categories: "Fx|Filter",
+        clap_features: &["audio-effect\0", "filter\0", "stereo\0", "mono\0"],
+        description: "FireStation's filter: classic envelope, LFO and step filters, tempo-synced.\0",
+    },
+    Export {
+        id: "fs_reverb",
+        name: "FreeDAWm Reverb",
+        vst3_sub_categories: "Fx|Reverb",
+        clap_features: &["audio-effect\0", "reverb\0", "stereo\0", "mono\0"],
+        description: "FireStation's reverb: rooms, halls, plate, spring, cloud and shimmer.\0",
+    },
+    Export {
+        id: "fs_chamber",
+        name: "FreeDAWm ChamberMade",
+        vst3_sub_categories: "Fx|Reverb",
+        clap_features: &["audio-effect\0", "reverb\0", "stereo\0", "mono\0"],
+        description: "FireStation's ChamberMade: a reverb chamber you build yourself.\0",
+    },
+    Export {
+        id: "fs_mod",
+        name: "FreeDAWm Mod",
+        vst3_sub_categories: "Fx|Modulation",
+        clap_features: &["audio-effect\0", "chorus\0", "flanger\0", "phaser\0", "tremolo\0", "stereo\0", "mono\0"],
+        description: "FireStation's modulation: choruses, flangers, phasers, tremolos and vibratos, tempo-synced.\0",
+    },
+    Export {
+        id: "fs_pitch",
+        name: "FreeDAWm Pitch",
+        vst3_sub_categories: "Fx|Pitch Shift",
+        clap_features: &["audio-effect\0", "pitch-shifter\0", "stereo\0", "mono\0"],
+        description: "FireStation's pitch shifters: octaves, harmonies and whammy.\0",
+    },
+    Export {
+        id: "fs_transient",
+        name: "FreeDAWm Transient",
+        vst3_sub_categories: "Fx|Dynamics",
+        clap_features: &["audio-effect\0", "transient-shaper\0", "stereo\0", "mono\0"],
+        description: "FireStation's transient shaper: attack and sustain, on anything.\0",
+    },
+    Export {
+        id: "fs_swale",
+        name: "FreeDAWm Swale",
+        vst3_sub_categories: "Fx|Dynamics",
+        clap_features: &["audio-effect\0", "transient-shaper\0", "stereo\0", "mono\0"],
+        description: "FireStation's Swale: automatic volume swells, tempo-synced.\0",
+    },
+    Export {
+        id: "fs_sift",
+        name: "FreeDAWm Sift",
+        vst3_sub_categories: "Fx|Dynamics",
+        clap_features: &["audio-effect\0", "de-esser\0", "stereo\0", "mono\0"],
+        description: "FireStation's Sift: a de-esser that also catches plosives.\0",
+    },
+    Export {
+        id: "fs_manners",
+        name: "FreeDAWm Manners",
+        vst3_sub_categories: "Fx|EQ",
+        clap_features: &["audio-effect\0", "equalizer\0", "stereo\0", "mono\0"],
+        description: "FireStation's Manners: an automatic balance equaliser.\0",
+    },
+    Export {
+        id: "fs_vint",
+        name: "FreeDAWm Vint",
+        vst3_sub_categories: "Fx|EQ",
+        clap_features: &["audio-effect\0", "equalizer\0", "stereo\0", "mono\0"],
+        description: "FireStation's Vint: vintage EQ and colour boxes.\0",
+    },
 ];
 
 impl Export {
@@ -98,7 +182,7 @@ pub fn export(id: &str) -> Option<&'static Export> {
 }
 
 /// Which plug-ins this build exposes, as compiled in from `FREEDAWM_PLUGIN_EXPORT` (a
-/// comma-separated list of engine ids, e.g. `fs_comp`): unset or empty means all five (the
+/// comma-separated list of engine ids, e.g. `fs_comp`): unset or empty means all of them (the
 /// `FreeDAWm FireStation` bundle). `cargo xtask plugins` builds one binary per plug-in this way
 /// (`FreeDAWm Comp.vst3` exposing only `fs_comp`) plus the bundle; ids are the same in every
 /// variant, so a project made with either finds its plug-in.

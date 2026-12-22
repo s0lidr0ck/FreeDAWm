@@ -121,6 +121,18 @@ mod tests {
             ("fs_dist", "62EA8266764B4C8D6F2B5F45BA336632"),
             ("fs_twine", "48066CFF1CBFAA3E311AF78D12CED277"),
             ("fs_amp", "3E95C1AF8396116D7F82891EDBAF6C60"),
+            ("fs_sat", "DD1A9BAFDE1C146BF663CF1F1E581472"),
+            ("fs_tape", "7209F9EE2668C5195E8798C8D0142D96"),
+            ("fs_filter", "2AE93282BD2F245BBA92D08B68071FC8"),
+            ("fs_reverb", "28AFAACE929C67C1134B045FCC9C3232"),
+            ("fs_chamber", "4E71E3C8F3D2186DFD573CCD0ED78368"),
+            ("fs_mod", "1D8E25AF7155D72716D9951EA0342072"),
+            ("fs_pitch", "DBDD51A8FC115215F32953CB6816620C"),
+            ("fs_transient", "A61AD67C553DB0719AA2A5F98E468A88"),
+            ("fs_swale", "89DC6DA95C4223F99B5A06E7BD80E188"),
+            ("fs_sift", "8B3C5ED642AAD757484F3BE0B65A3310"),
+            ("fs_manners", "457D444C24E4EDB5E74A248CF992BEB0"),
+            ("fs_vint", "9726ACFFE5A56016B01A55B6C36E53E9"),
         ];
         for (engine, class) in want {
             assert_eq!(class_id_string(engine), class, "{engine}");
