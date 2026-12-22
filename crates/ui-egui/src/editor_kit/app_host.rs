@@ -104,6 +104,10 @@ impl EditorHost for SoundApp {
         self.kit_run("mix.module_action", with(host, &[("action", json!(name))]));
     }
 
+    fn set_bypass(&mut self, host: &Host, on: bool) {
+        self.kit_run("mix.module_bypass", with(host, &[("value", json!(on))]));
+    }
+
     fn load_impulse(&mut self, host: &Host, amp: usize, path: &str) {
         self.kit_run("mix.module_ir", with(host, &[("amp", json!(amp)), ("ir", json!({"path": path}))]));
     }

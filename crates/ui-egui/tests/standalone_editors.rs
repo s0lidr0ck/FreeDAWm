@@ -94,6 +94,10 @@ impl EditorHost for FakeHost {
     fn action(&mut self, _host: &Host, name: &str) {
         self.status.push(format!("action {name}"));
     }
+    fn set_bypass(&mut self, _host: &Host, on: bool) {
+        self.ins.bypass = on;
+        self.status.push(format!("bypass {on}"));
+    }
     fn load_impulse(&mut self, _host: &Host, amp: usize, path: &str) {
         self.status.push(format!("ir {amp} {path}"));
     }

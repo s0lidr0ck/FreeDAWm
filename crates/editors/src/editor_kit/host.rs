@@ -45,6 +45,10 @@ pub trait EditorHost {
     fn set_ui_state(&mut self, host: &Host, entries: &[(&str, Value)]);
     /// A one-shot module action (`mix.module_action`: a learn, a reset).
     fn action(&mut self, host: &Host, name: &str);
+    /// Takes the module out of the signal or puts it back (the module's own bypass, not a
+    /// parameter: Plumb's header). A plug-in host maps it to its bypass parameter; the default
+    /// does nothing.
+    fn set_bypass(&mut self, _host: &Host, _on: bool) {}
     /// Loads an impulse response file for amp `amp` (AmpEngine's cabinet).
     fn load_impulse(&mut self, host: &Host, amp: usize, path: &str);
     /// The module as the host has it now (it may have changed since `host.ins` was taken this
