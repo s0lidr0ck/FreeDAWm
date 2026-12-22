@@ -9,7 +9,7 @@
 
 use super::{Editor, FAM, PALETTE, PLAIN, TAB_DYNAMICS, TAB_MOTION, TAB_SETUP, TAB_TIME, TAB_TONE, TABS};
 use super::{applies, effective_bpm, help_text, host_bpm, model, prelude, tone_dials};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{PillStyle, SelectionStyle, pill_height, segmented, segmented_id, tip};
 use crate::editor_kit::family::{pill_param, segmented_param};
 use crate::editor_kit::look::{CAPTION_SIZE, PANEL_CORNER, font, paint_background, paint_panel};
@@ -23,7 +23,7 @@ use soundcraft_dsp::plugins::fs::reverb::reverb_config as rc;
 /// The main dials, in the full editor's order.
 const MAIN: [&str; 4] = ["decay", "size", "mix", "character"];
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }
@@ -38,7 +38,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
     let ins = host.ins;
     let a = applies(ins);
     let machine = model(ins, "machine");
-    let bpm = effective_bpm(host, readouts(host));
+    let bpm = effective_bpm(app, host, readouts(host));
 
     // ---- 1. header
     y = family_header(app, ui, host, pal, &mut st.fam, &FAM, ("Reverb", "Engine"), (x0, w, y), AbPlace::Centred(3.0));
@@ -106,7 +106,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
     let fr = Rect::from_min_size(pos2(x0 + w - 62.0, y), vec2(62.0, pill_h));
     super::freeze_ui(app, ui, host, &mut st.fam, fr);
     let readout = Rect::from_min_max(pos2(x0, y), pos2(fr.left() - 8.0, y + pill_h));
-    let text = super::tempo_readout(param(host, "tempoSrc") < 0.5, host_bpm(host), bpm);
+    let text = super::tempo_readout(param(host, "tempoSrc") < 0.5, host_bpm(app), bpm);
     p.with_clip_rect(readout).text(pos2(readout.left(), readout.center().y), Align2::LEFT_CENTER, text, font(CAPTION_SIZE, false), pal.text_faint);
     y += pill_h;
 
@@ -118,7 +118,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
 
 /// The open tab's panel from `y` across `[x0, x0 + w]`: its dials three to a row, its switches
 /// under them. Returns the y under it.
-fn tab_panel(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, (x0, w, y): (f32, f32, f32), bpm: f32) -> f32 {
+fn tab_panel(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, (x0, w, y): (f32, f32, f32), bpm: f32) -> f32 {
     let pal = &PALETTE;
     let a = applies(host.ins);
     let inner_x = x0 + 6.0;
@@ -139,7 +139,7 @@ fn tab_panel(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, (x0,
     };
     let panel = Rect::from_min_size(pos2(x0, y), vec2(w, body_h + 16.0));
     paint_panel(ui.painter(), panel, PANEL_CORNER);
-    let dial = |app: &mut SoundApp, ui: &mut Ui, st: &mut Editor, r: Rect, id: &str, label: &str| {
+    let dial = |app: &mut dyn EditorHost, ui: &mut Ui, st: &mut Editor, r: Rect, id: &str, label: &str| {
         super::dial_ui(app, ui, host, &mut st.fam, r, id, label, true, bpm);
     };
     match st.tab {

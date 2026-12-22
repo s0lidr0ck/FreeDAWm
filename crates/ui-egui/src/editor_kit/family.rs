@@ -8,12 +8,12 @@
 //! Every change goes through `mix.module_params`. Undo and A/B are the editor's own, as in the
 //! VST (they live as long as the editor; the DAW's undo still covers each change).
 
+use super::EditorHost;
 use super::controls::{DialOpts, PillLook, PillStyle, dial, pill_ex};
 use super::look::{tracked_text, tracked_width};
 use super::palette::VstPalette;
 use super::presets::{self, BrowserOut, PresetState};
 use super::{Host, end_gesture, param, set_params, set_params_merged};
-use crate::SoundApp;
 use egui::{Align2, CornerRadius, Rect, Response, Sense, Stroke, StrokeKind, Ui, vec2};
 use serde_json::{Map, Value, json};
 
@@ -124,22 +124,19 @@ pub(crate) fn push_undo(st: &mut FamilyState, host: &Host, fam: &Family) {
 
 /// `restore`: the snapshot as one change (a bank goes back first, and the values land without
 /// a knob swap: `mix.module_params {memory}`).
-fn restore(app: &mut SoundApp, host: &Host, snap: &Snapshot) {
+fn restore(app: &mut dyn EditorHost, host: &Host, snap: &Snapshot) {
     end_gesture(app);
     match &snap.memory {
         None => set_params(app, host, &snap.values),
         Some(m) => {
             let params: Map<String, Value> = snap.values.iter().map(|(k, v)| ((*k).to_string(), json!(v))).collect();
-            let r = app.run("mix.module_params", json!({"track": host.track.0, "module": host.ins.id.0, "params": params, "memory": m}));
-            if let Err(e) = r {
-                app.ui.status = e;
-            }
+            app.restore_with_memory(host, &params, m);
         }
     }
 }
 
 /// `doUndo`.
-pub(crate) fn do_undo(app: &mut SoundApp, host: &Host, st: &mut FamilyState) {
+pub(crate) fn do_undo(app: &mut dyn EditorHost, host: &Host, st: &mut FamilyState) {
     if let Some(v) = st.undo.pop() {
         restore(app, host, &v);
     }
@@ -147,7 +144,7 @@ pub(crate) fn do_undo(app: &mut SoundApp, host: &Host, st: &mut FamilyState) {
 
 /// `selectAbSlot`: stash what is on screen into the slot being left, recall the other (an empty
 /// slot keeps the current settings, so B starts as a copy of A).
-pub(crate) fn select_ab(app: &mut SoundApp, host: &Host, st: &mut FamilyState, fam: &Family, b: bool) {
+pub(crate) fn select_ab(app: &mut dyn EditorHost, host: &Host, st: &mut FamilyState, fam: &Family, b: bool) {
     if b == st.on_b {
         return;
     }
@@ -166,7 +163,7 @@ pub(crate) fn select_ab(app: &mut SoundApp, host: &Host, st: &mut FamilyState, f
 
 /// `toggleAb` (one A/B button: Swale, Shale): pushes Undo, swaps what is on screen with the other
 /// slot (the first press only stashes, so B starts as a copy of A).
-pub(crate) fn toggle_ab(app: &mut SoundApp, host: &Host, st: &mut FamilyState, fam: &Family) {
+pub(crate) fn toggle_ab(app: &mut dyn EditorHost, host: &Host, st: &mut FamilyState, fam: &Family) {
     let current = snapshot(host, fam);
     push_undo(st, host, fam);
     if let Some(v) = st.ab_other.take() {
@@ -177,7 +174,7 @@ pub(crate) fn toggle_ab(app: &mut SoundApp, host: &Host, st: &mut FamilyState, f
 }
 
 /// An `attachPill` click: pushes undo first where the engine's pills do.
-pub(crate) fn pill_set(app: &mut SoundApp, host: &Host, st: &mut FamilyState, fam: &Family, id: &str, v: f32) {
+pub(crate) fn pill_set(app: &mut dyn EditorHost, host: &Host, st: &mut FamilyState, fam: &Family, id: &str, v: f32) {
     if fam.pills_push_undo {
         push_undo(st, host, fam);
     }
@@ -187,7 +184,7 @@ pub(crate) fn pill_set(app: &mut SoundApp, host: &Host, st: &mut FamilyState, fa
 
 /// A complete one-shot change (`setValueAsCompleteGesture` after `pushUndo`): a Segmented pick,
 /// a Pill click.
-pub(crate) fn set(app: &mut SoundApp, host: &Host, st: &mut FamilyState, fam: &Family, id: &str, v: f32) {
+pub(crate) fn set(app: &mut dyn EditorHost, host: &Host, st: &mut FamilyState, fam: &Family, id: &str, v: f32) {
     push_undo(st, host, fam);
     end_gesture(app);
     set_params(app, host, &[(id, v)]);
@@ -197,7 +194,7 @@ pub(crate) fn set(app: &mut SoundApp, host: &Host, st: &mut FamilyState, fam: &F
 /// double-click or wheel step pushes undo (`onDragStart`); a drag is one change.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dial_param(
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     st: &mut FamilyState,
@@ -261,7 +258,7 @@ fn plain() -> PillLook {
 
 /// The header's preset strip and Bypass: `prevPreset` / `nextPreset` step the current category,
 /// the name opens the browser, Undo, A, B, and Bypass (the engine's own `bypass`, lit red).
-pub(crate) fn header(app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &VstPalette, st: &mut FamilyState, fam: &Family, r: &HeaderRects) {
+pub(crate) fn header(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, pal: &VstPalette, st: &mut FamilyState, fam: &Family, r: &HeaderRects) {
     st.presets.not_in_presets = fam.not_in_presets;
     for (rect, left) in [(r.prev, true), (r.next, false)] {
         let resp = pill_ex(ui, rect, ("fam-step", left), pal, "", false, PillStyle::Small, plain());
@@ -329,8 +326,8 @@ pub(crate) fn preset_name(ui: &mut Ui, rect: Rect, pal: &VstPalette, name: &str,
 
 /// `ui.mix.drawer {tab}` (scripts and tests): "Presets" opens the browser; any other tab for this
 /// module is handed back to the editor.
-pub(crate) fn take_drawer_tab(app: &mut SoundApp, host: &Host, st: &mut FamilyState) -> Option<String> {
-    let (_, _, tab) = app.ui.drawer_tab.take_if(|(t, m, _)| *t == host.track && *m == host.ins.id)?;
+pub(crate) fn take_drawer_tab(app: &mut dyn EditorHost, host: &Host, st: &mut FamilyState) -> Option<String> {
+    let tab = app.take_script_tab(host)?;
     if tab == "Presets" {
         presets::open(app, host, &mut st.presets);
         return None;
@@ -341,7 +338,7 @@ pub(crate) fn take_drawer_tab(app: &mut SoundApp, host: &Host, st: &mut FamilySt
 /// The full-panel browser while it is open (true: it covered the editor this frame). Recall is
 /// one undo step (pushed on the editor's own Undo first where [`FamilyState::undo_on_load`]);
 /// Copy and Paste are [`presets::clipboard`].
-pub(crate) fn browser(app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &VstPalette, st: &mut FamilyState, fam: &Family, tags: &str) -> bool {
+pub(crate) fn browser(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, pal: &VstPalette, st: &mut FamilyState, fam: &Family, tags: &str) -> bool {
     if !st.presets.open {
         return false;
     }
@@ -365,7 +362,7 @@ pub(crate) fn browser(app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &VstPal
 /// rides the dial as its index over `steps - 1`, rounded on the way back.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dial_attached(
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     st: &mut FamilyState,
@@ -405,7 +402,7 @@ pub(crate) fn dial_attached(
 /// them); a pick pushes Undo and is one undo step. Returns the response's id (for a tooltip).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn segmented_param(
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     st: &mut FamilyState,
@@ -429,7 +426,7 @@ pub(crate) fn segmented_param(
 /// `attachPill`: a Small pill lit while toggle `id` is on; a click pushes Undo and flips it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pill_param(
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     st: &mut FamilyState,

@@ -7,7 +7,7 @@
 //! gestures are the full editor's own code (`super::*_ui`, the family header).
 
 use super::{Editor, MACHINES, PALETTE, SMALL_DIALS, index, paint_meters, prelude};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::controls::{LabelLayout, PillStyle, pill_height};
 use crate::editor_kit::look::{paint_background, paint_panel};
@@ -21,7 +21,7 @@ const LABEL_W: f32 = 60.0;
 const DISPLAY_H: f32 = 184.0;
 const TOGGLE_W: f32 = 190.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }

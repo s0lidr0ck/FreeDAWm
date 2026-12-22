@@ -8,6 +8,7 @@ mod display;
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{CAPTION_SIZE, LABEL_SIZE, paint_background, paint_panel, paint_title};
@@ -116,7 +117,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { SIZE }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -132,7 +133,7 @@ fn keep_centre(r: Rect, w: f32, h: f32) -> Rect {
 /// What both layouts do first: the scripted drawer tab ("More" opens the slim layout's section)
 /// and the preset browser, which covers the whole editor while it is open (then `true`: paint
 /// nothing else).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> bool {
     if !st.init {
         st.init = true;
         st.fam.presets.category = "All".into();
@@ -144,7 +145,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
 }
 
 /// The display in `r` and its range edges' gestures (a drag is one undo step).
-fn display_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>, r: Rect, compact: bool) {
+fn display_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>, r: Rect, compact: bool) {
     let streams = crate::chain_view::streams_for(ui, host.track, host.ins, host.meters);
     let live = host.meters.and_then(|m| m.modules.iter().find(|x| x.module == host.ins.id)).map(crate::chain_view::live_values);
     let range = (param(host, "rangeLo"), param(host, "rangeHi"));
@@ -167,14 +168,14 @@ fn display_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>,
 
 /// One dial in `r`.
 #[allow(clippy::too_many_arguments)]
-fn dial_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, small: bool, short: bool) {
+fn dial_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, id: &str, label: &str, small: bool, short: bool) {
     let value_text = value_text(host, id, short);
     let o = DialOpts { label, value_text: &value_text, default: family::default01(host, id), small, ..DialOpts::default() };
     family::dial_param(app, ui, host, fam, &FAMILY, r, &PALETTE, id, &o);
 }
 
 /// The Delta switch centred on `c`, and what it is letting through.
-fn delta_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, c: egui::Pos2) -> &'static str {
+fn delta_ui(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, c: egui::Pos2) -> &'static str {
     let pill_w = family::small_pill_w(ui, "Delta").max(64.0);
     let pill_r = Rect::from_center_size(c, vec2(pill_w, crate::editor_kit::controls::pill_height(crate::editor_kit::controls::PillStyle::Small)));
     let look = PillLook { tracked: false, ..PillLook::default() };
@@ -182,7 +183,7 @@ fn delta_ui(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState,
     if param(host, "delta") > 0.5 { "only what it changes" } else { "the whole signal" }
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }

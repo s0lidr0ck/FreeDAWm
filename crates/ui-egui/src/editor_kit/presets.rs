@@ -14,11 +14,11 @@
 //!   block, which the narrow drawer's menu ignores) and names the module's preset; Delete removes
 //!   the current user preset and loads the first of the category, as `deletePreset` does.
 
+use super::EditorHost;
 use super::controls::{PillStyle, pill, pill_height, pill_width};
 use super::look::{corner, font, glow_rect};
 use super::palette::VstPalette;
 use super::{Host, end_gesture, recall_preset_merged};
-use crate::SoundApp;
 use crate::theme::regular;
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Map, Value, json};
@@ -125,12 +125,12 @@ mod disk {
     }
 }
 
-fn user_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
-    app.preset_dir.as_ref().map(|d| d.join(crate::preset_folder_name(plugin)))
+fn user_dir(app: &dyn EditorHost, plugin: &str) -> Option<std::path::PathBuf> {
+    app.preset_root().map(|d| d.join(crate::preset_folder_name(plugin)))
 }
 
-fn favourites_file(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
-    app.preset_dir.as_ref().map(|d| d.join(".favourites").join(format!("{}.json", crate::preset_folder_name(plugin))))
+fn favourites_file(app: &dyn EditorHost, plugin: &str) -> Option<std::path::PathBuf> {
+    app.preset_root().map(|d| d.join(".favourites").join(format!("{}.json", crate::preset_folder_name(plugin))))
 }
 
 fn text_of(v: &Value, k: &str) -> String {
@@ -138,7 +138,7 @@ fn text_of(v: &Value, k: &str) -> String {
 }
 
 /// `rescan`: factory presets in group order, then user presets by name (case-insensitive).
-pub(crate) fn rescan(app: &SoundApp, host: &Host, st: &mut PresetState) {
+pub(crate) fn rescan(app: &dyn EditorHost, host: &Host, st: &mut PresetState) {
     let mut out = Vec::new();
     for (group, list) in crate::fs_presets::factory_groups(host.info) {
         for (name, json) in list {
@@ -221,7 +221,7 @@ fn decode(host: &Host, st: &PresetState, p: &PresetEntry, extra_key: &str) -> Op
 
 /// `loadPreset`: the parameters as one undo step (left open for the extra; see
 /// [`BrowserOut::recalled`]).
-fn load(app: &mut SoundApp, host: &Host, st: &mut PresetState, p: &PresetEntry, out: &mut BrowserOut) {
+fn load(app: &mut dyn EditorHost, host: &Host, st: &mut PresetState, p: &PresetEntry, out: &mut BrowserOut) {
     let Some((name, params, extra)) = decode(host, st, p, st.extra_key) else {
         show_message(st, "Not a preset", 0.0);
         return;
@@ -238,7 +238,7 @@ fn load(app: &mut SoundApp, host: &Host, st: &mut PresetState, p: &PresetEntry, 
 /// labels) on the clipboard; Paste reads one back (`fromClipboardText`) and loads it as one undo
 /// step, "Pasted, Save to keep" and dirty, or says "Not a preset" (silently, and clean, where
 /// [`PresetState::quiet`]). Returns the pasted parameters when it loaded some.
-pub(crate) fn clipboard(app: &mut SoundApp, ui: &Ui, host: &Host, st: &mut PresetState, out: &BrowserOut) -> Option<Map<String, Value>> {
+pub(crate) fn clipboard(app: &mut dyn EditorHost, ui: &Ui, host: &Host, st: &mut PresetState, out: &BrowserOut) -> Option<Map<String, Value>> {
     let now = ui.input(|i| i.time);
     if out.copy {
         ui.ctx().copy_text(clipboard_text(host, st));
@@ -327,19 +327,18 @@ fn preset_values(host: &Host, st: &PresetState, name: &str) -> Map<String, Value
 
 /// Marks the module's preset clean (`setCurrentPreset (name, false)`: a load or save just named
 /// it) or dirty (`markPresetDirty`), as the session now has it.
-pub(crate) fn set_dirty(app: &mut SoundApp, host: &Host, dirty: bool) {
-    let Some(ins) = app.engine.session().track(host.track).and_then(|t| t.module(host.ins.id)) else { return };
-    let r = DirtyRef { name: ins.preset.clone(), params: ins.params.clone(), dirty };
-    app.ui.preset_dirty.insert((host.track, host.ins.id), r);
+pub(crate) fn set_dirty(app: &mut dyn EditorHost, host: &Host, dirty: bool) {
+    let Some(ins) = app.live_module(host) else { return };
+    let r = DirtyRef { name: ins.preset, params: ins.params, dirty };
+    app.put_dirty_ref(host, r);
 }
 
 /// `isPresetDirty`, the name button's accent " *": raised by any change of a preset parameter
 /// since the last preset load or save (`parameterChanged` → `markPresetDirty`), even one moved
 /// back. The flag lives with the UI, not the session, so a module first seen (a session just
 /// opened) starts dirty when its parameters differ from what its preset sets.
-pub(crate) fn is_dirty(app: &mut SoundApp, host: &Host, st: &mut PresetState) -> bool {
-    let key = (host.track, host.ins.id);
-    if app.ui.preset_dirty.get(&key).is_none_or(|d| d.name != host.ins.preset) {
+pub(crate) fn is_dirty(app: &mut dyn EditorHost, host: &Host, st: &mut PresetState) -> bool {
+    if app.dirty_ref(host).is_none_or(|d| d.name != host.ins.preset) {
         if !st.scanned {
             rescan(app, host, st);
         }
@@ -351,9 +350,9 @@ pub(crate) fn is_dirty(app: &mut SoundApp, host: &Host, st: &mut PresetState) ->
                     (super::param(host, p.id) - want).abs() > 1e-4 * (p.max - p.min).abs().max(1e-6)
                 })
         });
-        app.ui.preset_dirty.insert(key, DirtyRef { name: host.ins.preset.clone(), params: host.ins.params.clone(), dirty });
+        app.put_dirty_ref(host, DirtyRef { name: host.ins.preset.clone(), params: host.ins.params.clone(), dirty });
     }
-    let Some(d) = app.ui.preset_dirty.get_mut(&key) else { return false };
+    let Some(d) = app.dirty_ref(host) else { return false };
     if !d.dirty {
         let moved = |k: &String| in_presets(st, k) && d.params.get(k).map(|v| v.to_bits()) != host.ins.params.get(k).map(|v| v.to_bits());
         d.dirty = host.ins.params.keys().chain(d.params.keys()).any(moved);
@@ -362,7 +361,7 @@ pub(crate) fn is_dirty(app: &mut SoundApp, host: &Host, st: &mut PresetState) ->
 }
 
 /// `stepPreset (direction)`: the next or previous preset of the current category, wrapping.
-pub(crate) fn step(app: &mut SoundApp, host: &Host, st: &mut PresetState, direction: i32) -> BrowserOut {
+pub(crate) fn step(app: &mut dyn EditorHost, host: &Host, st: &mut PresetState, direction: i32) -> BrowserOut {
     let mut out = BrowserOut::default();
     if !st.scanned {
         rescan(app, host, st);
@@ -383,7 +382,7 @@ pub(crate) fn step(app: &mut SoundApp, host: &Host, st: &mut PresetState, direct
 /// ChamberMade's and Shale's `stepPreset`: through every preset (`presetManager.search ({})`,
 /// whatever the browser's category), wrapping; from a name that is not a preset, `>` goes to the
 /// first and `<` to the last.
-pub(crate) fn step_all(app: &mut SoundApp, host: &Host, st: &mut PresetState, direction: i32) -> BrowserOut {
+pub(crate) fn step_all(app: &mut dyn EditorHost, host: &Host, st: &mut PresetState, direction: i32) -> BrowserOut {
     let mut out = BrowserOut::default();
     if !st.scanned {
         rescan(app, host, st);
@@ -405,14 +404,14 @@ pub(crate) fn step_all(app: &mut SoundApp, host: &Host, st: &mut PresetState, di
 
 /// Opens the browser (`setCurrentPresetName`, `setNameBoxText`, `setVisible`): it always reloads
 /// its lists when it opens.
-pub(crate) fn open(app: &SoundApp, host: &Host, st: &mut PresetState) {
+pub(crate) fn open(app: &dyn EditorHost, host: &Host, st: &mut PresetState) {
     st.open = true;
     st.name_box = shown_name(host).to_string();
     rescan(app, host, st);
 }
 
 /// The full-panel browser over `rect` (the whole editor) while `st.open`.
-pub(crate) fn preset_browser(app: &mut SoundApp, ui: &mut Ui, host: &Host, rect: Rect, pal: &VstPalette, st: &mut PresetState) -> BrowserOut {
+pub(crate) fn preset_browser(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, rect: Rect, pal: &VstPalette, st: &mut PresetState) -> BrowserOut {
     let mut out = BrowserOut::default();
     if !st.open {
         return out;
@@ -449,7 +448,7 @@ pub(crate) fn preset_browser(app: &mut SoundApp, ui: &mut Ui, host: &Host, rect:
     let body = Rect::from_min_max(pos2(b.left(), top.bottom() + 10.0), pos2(b.right(), foot.top() - 10.0));
     let current = host.ins.preset.clone();
     let can_delete = st.entries.iter().any(|e| e.name == current && e.is_user);
-    let desktop = app.preset_dir.is_some();
+    let desktop = app.preset_root().is_some();
     let mut x = foot.right();
     let mut btn = |ui: &mut Ui, label: &str| {
         x -= 6.0;
@@ -647,7 +646,7 @@ fn text_box(ui: &mut Ui, r: Rect, salt: &str, pal: &VstPalette, text: &mut Strin
     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
-fn toggle_favourite(app: &SoundApp, host: &Host, st: &mut PresetState, name: &str) {
+fn toggle_favourite(app: &dyn EditorHost, host: &Host, st: &mut PresetState, name: &str) {
     if let Some(i) = st.favourites.iter().position(|f| f == name) {
         st.favourites.remove(i);
     } else {
@@ -686,7 +685,7 @@ pub(crate) fn is_factory_name(info: &soundcraft_dsp::PluginInfo, name: &str) -> 
 }
 
 /// `savePreset`.
-fn save_user(app: &mut SoundApp, host: &Host, st: &mut PresetState, now: f64) {
+fn save_user(app: &mut dyn EditorHost, host: &Host, st: &mut PresetState, now: f64) {
     let name = st.name_box.trim().to_string();
     // ChamberMade's and Shale's `savePreset` checks nothing: `saveUser` writes whatever is in the
     // box (an empty name becomes the file "Preset", `sanitiseFileName`), a factory name included,
@@ -707,14 +706,14 @@ fn save_user(app: &mut SoundApp, host: &Host, st: &mut PresetState, now: f64) {
     let extra = st.extra_out.clone().filter(|_| !st.extra_key.is_empty()).map(|e| (st.extra_key, e));
     let body = user_preset_body(host.info, st.not_in_presets, |id| super::param(host, id), &clean, &st.tags_out, extra);
     // The one save path every view uses.
-    let ok = crate::preset_house::write_user(app, host.info.id, &clean, &body).is_ok();
+    let ok = crate::preset_house::write_user_in(app.preset_root().as_deref(), host.info.id, &clean, &body).is_ok();
     if !ok {
         if !st.quiet {
             show_message(st, "Could not write file", now);
         }
         return;
     }
-    let _ = app.run("mix.module_params", json!({"track": host.track.0, "module": host.ins.id.0, "params": {}, "preset": clean}));
+    app.name_preset(host, &clean);
     set_dirty(app, host, false);
     rescan(app, host, st);
     st.name_box = clean;
@@ -724,7 +723,7 @@ fn save_user(app: &mut SoundApp, host: &Host, st: &mut PresetState, now: f64) {
 }
 
 /// `deletePreset`.
-fn delete_user(app: &mut SoundApp, host: &Host, st: &mut PresetState, now: f64, out: &mut BrowserOut) {
+fn delete_user(app: &mut dyn EditorHost, host: &Host, st: &mut PresetState, now: f64, out: &mut BrowserOut) {
     let name = host.ins.preset.clone();
     if !st.entries.iter().any(|e| e.is_user && e.name == name) {
         return;
@@ -738,7 +737,7 @@ fn delete_user(app: &mut SoundApp, host: &Host, st: &mut PresetState, now: f64, 
     match first {
         Some(p) => load(app, host, st, &p, out),
         None => {
-            let _ = app.run("mix.module_params", json!({"track": host.track.0, "module": host.ins.id.0, "params": {}, "preset": "Init"}));
+            app.name_preset(host, "Init");
             set_dirty(app, host, false);
             st.name_box = "Init".into();
         }

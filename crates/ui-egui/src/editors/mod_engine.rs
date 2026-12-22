@@ -13,6 +13,7 @@
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, pill_ex, pill_height, segmented_ex};
 use crate::editor_kit::family::{self, Family, FamilyState, HeaderRects};
 use crate::editor_kit::link_cal::{self, CalSpec};
@@ -140,7 +141,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { vec2(DEFAULT_WIDTH, required_height()) }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -162,7 +163,7 @@ fn plain() -> PillLook {
 /// What both layouts do first: the scripted drawer tabs, the preset browser (which covers the
 /// whole editor while it is open: then `None`, paint nothing else) and the Variant row's memory.
 /// Returns the circuit and whether the LFO is synced.
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> Option<(i32, &'static cfg::CircuitDef, bool)> {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> Option<(i32, &'static cfg::CircuitDef, bool)> {
     let ins = host.ins;
     match family::take_drawer_tab(app, host, &mut st.fam).as_deref() {
         Some("Calibrate") if !st.cal.active => link_cal::start(app, host, &mut st.cal, &cal_spec()),
@@ -181,7 +182,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
     Some((circuit, c, pv(ins, d::P_SYNC) >= 0.5))
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let pal = &PALETTE;
     let ins = host.ins;
     let Some((circuit, c, synced)) = prelude(st, app, ui, host) else { return };
@@ -348,7 +349,7 @@ const ROW2_DIALS: [(usize, &str, bool); 6] = [
 ];
 
 /// The circuit picker's pick (a complete gesture after `pushUndo`).
-fn pick_circuit(st: &mut Editor, app: &mut SoundApp, host: &Host, i: usize) {
+fn pick_circuit(st: &mut Editor, app: &mut dyn EditorHost, host: &Host, i: usize) {
     family::set(app, host, &mut st.fam, &FAMILY, "circuit", i as f32);
 }
 
@@ -385,7 +386,16 @@ fn link_text(ins: &Insert) -> String {
 /// A dial of the two rows (`applyCircuitHook`: greyed where unused; Level locked while Linked;
 /// the wizard's focus).
 #[allow(clippy::too_many_arguments)]
-fn dial_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, spec: (usize, &str, bool), c: &cfg::CircuitDef, synced: bool) {
+fn dial_ui(
+    st: &mut Editor,
+    app: &mut dyn EditorHost,
+    ui: &mut Ui,
+    host: &Host,
+    r: Rect,
+    spec: (usize, &str, bool),
+    c: &cfg::CircuitDef,
+    synced: bool,
+) {
     let (i, label, small) = spec;
     let linked = pv(host.ins, d::P_LINK) >= 0.5 && !st.cal.active;
     let inactive = match i {
@@ -402,7 +412,7 @@ fn dial_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rec
 }
 
 /// The Link pill in `r` (while the wizard runs it sets what Link returns to).
-fn link_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn link_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     let link_on = if st.cal.active { st.cal.saved_link >= 0.5 } else { pv(host.ins, d::P_LINK) >= 0.5 };
     if pill_ex(ui, r, "link", &PALETTE, "Link", link_on, PillStyle::Small, plain()).clicked() {
         if st.cal.active {
@@ -414,7 +424,7 @@ fn link_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rec
 }
 
 /// The Calibrate pill in `r`: starts the wizard.
-fn calibrate_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn calibrate_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     if pill_ex(ui, r, "calibrate", &PALETTE, "Calibrate", false, PillStyle::Small, plain()).clicked() && !st.cal.active {
         link_cal::start(app, host, &mut st.cal, &cal_spec());
     }
@@ -434,7 +444,7 @@ fn switch_def(st: &Editor, ins: &Insert, c: &'static cfg::CircuitDef, i: usize, 
 /// `SwitchRow`'s Segmented in `seg`, its options in `rows` rows. `seg.setEnabled (false)` when disabled: drawn the same, but
 /// a click does nothing.
 #[allow(clippy::too_many_arguments)]
-fn switch_seg(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Editor, seg: Rect, i: usize, opts: &[&str], disabled: bool, rows: usize) {
+fn switch_seg(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut Editor, seg: Rect, i: usize, opts: &[&str], disabled: bool, rows: usize) {
     let sel = (pv(host.ins, i).round().max(0.0) as usize).min(opts.len().saturating_sub(1));
     let picked = segmented_ex(ui, seg, ("row", i), &PALETTE, opts, rows, Some(sel), SelectionStyle::Filled, false);
     if let Some(n) = picked.filter(|_| !disabled) {
@@ -445,7 +455,7 @@ fn switch_seg(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Editor, seg
 /// One `fs::Dial` in the family style, bound to parameter `i`.
 #[allow(clippy::too_many_arguments)]
 fn dial(
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     st: &mut Editor,
@@ -468,7 +478,7 @@ fn dial(
 /// option's description under it.
 #[allow(clippy::too_many_arguments)]
 fn switch_row(
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     st: &mut Editor,

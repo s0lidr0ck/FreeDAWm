@@ -12,6 +12,7 @@ mod face;
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{
     DialOpts, PillLook, PillStyle, SelectionStyle, dial, pill_ex, preset_name_button_ex, segmented_ex, segmented_id, tip,
 };
@@ -20,7 +21,6 @@ use crate::editor_kit::palette::al;
 use crate::editor_kit::presets::{self, PresetState};
 use crate::editor_kit::{Host, VstEditor, VstPalette, argb, end_gesture, param, set_params, set_params_merged};
 use egui::{Align2, Color32, CornerRadius, Rect, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
-use serde_json::json;
 use soundcraft_dsp::plugins::fs::amp as dsp;
 use soundcraft_mix::StripMeter;
 use soundcraft_model::{Insert, ModuleId, Track};
@@ -260,7 +260,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { SIZE }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -324,13 +324,13 @@ fn amp_of(host: &Host) -> usize {
 /// What both layouts do first: the scripted drawer tabs, the 30 Hz timer, and the preset browser,
 /// which covers the whole editor while it is open (then `None`: paint nothing else). Returns the
 /// amp in use and the palette tinted by it.
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> Option<(usize, VstPalette)> {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> Option<(usize, VstPalette)> {
     let ed = host.rect;
     if !st.init {
         st.init = true;
         st.presets.category = "All".into();
     }
-    if let Some((_, _, tab)) = app.ui.drawer_tab.take_if(|(t, m, _)| *t == host.track && *m == host.ins.id) {
+    if let Some(tab) = app.take_script_tab(host) {
         match tab.as_str() {
             "Presets" => presets::open(app, host, &mut st.presets),
             "Models" if st.slim => st.models_open = true,
@@ -365,7 +365,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
     Some((amp, pal))
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let ed = host.rect;
     let Some((amp, pal)) = prelude(st, app, ui, host) else { return };
     let p = ui.painter().clone();
@@ -473,7 +473,7 @@ pub(crate) fn amp_credit(amp: usize) -> &'static str {
 }
 
 /// The amp select's pick: a complete change after `pushUndo`.
-fn pick_amp(st: &mut Editor, app: &mut SoundApp, host: &Host, i: usize) {
+fn pick_amp(st: &mut Editor, app: &mut dyn EditorHost, host: &Host, i: usize) {
     st.push_undo(snapshot(host));
     set_params(app, host, &[("amp", i as f32)]);
 }
@@ -483,7 +483,7 @@ fn greyed(id: &str, normal: bool) -> bool {
     normal && (id.ends_with("everb") || id.ends_with("peed") || id.ends_with("ntensity"))
 }
 
-fn header_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &VstPalette, h: Rect) {
+fn header_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, pal: &VstPalette, h: Rect) {
     let p = ui.painter().clone();
     tracked_text(&p, Rect::from_min_size(h.min, vec2(126.0, h.height())), Align2::LEFT_CENTER, "AMP ENGINE", 15.0, 0.24, true, true, pal.text_bright);
     let sub = Rect::from_min_size(pos2(h.left() + 130.0, h.top()), vec2(70.0, h.height()));
@@ -512,7 +512,7 @@ struct HeaderRects {
 }
 
 /// The header's controls and their gestures: Bypass, Undo, the preset steppers and the name.
-fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &VstPalette, r: &HeaderRects) {
+fn header_controls(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, pal: &VstPalette, r: &HeaderRects) {
     let (bypass_r, undo_r, prev_r, next_r, name_r) = (r.bypass, r.undo, r.prev, r.next, r.name);
     let byp = param(host, "bypass") > 0.5;
     if pill(ui, pal, bypass_r, "bypass", "Bypass", byp, false, Some(BYPASS_RED)).clicked() {
@@ -626,7 +626,17 @@ fn tooltip(id: &str) -> Option<&'static str> {
 
 /// `attachDial`: label, `formatParam` readout, `pushUndo` on the drag start.
 #[allow(clippy::too_many_arguments)]
-fn knob(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &VstPalette, r: Rect, id: &'static str, label: &str, inactive: bool) {
+fn knob(
+    st: &mut Editor,
+    app: &mut dyn EditorHost,
+    ui: &mut Ui,
+    host: &Host,
+    pal: &VstPalette,
+    r: Rect,
+    id: &'static str,
+    label: &str,
+    inactive: bool,
+) {
     let Some(info) = host.info.params.iter().find(|p| p.id == id) else { return };
     let value = param(host, id);
     let text = info.format(value);
@@ -659,7 +669,7 @@ fn knob(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &Vst
 #[allow(clippy::too_many_arguments)]
 fn switch(
     st: &mut Editor,
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     pal: &VstPalette,
@@ -682,7 +692,7 @@ fn switch(
 
 /// `attachPill`.
 #[allow(clippy::too_many_arguments)]
-fn toggle_pill(_st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &VstPalette, r: Rect, id: &'static str, text: &str) {
+fn toggle_pill(_st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, pal: &VstPalette, r: Rect, id: &'static str, text: &str) {
     let on = param(host, id) > 0.5;
     let resp = pill(ui, pal, r, id, text, on, false, None);
     if resp.clicked() {
@@ -694,18 +704,14 @@ fn toggle_pill(_st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, p
 }
 
 /// `chooseImpulse`: a file through `mix.module_ir` (the amp's Cabinet goes on IR).
-fn choose_impulse(app: &mut SoundApp, host: &Host, amp: usize) {
-    let path = app.services.pick_open.as_ref().and_then(|open| open("mix.module_ir", &["wav", "wave", "aif", "aiff"]));
-    if let Some(path) = path {
-        let r = app.run("mix.module_ir", json!({"track": host.track.0, "module": host.ins.id.0, "amp": amp, "ir": {"path": path}}));
-        if let Err(e) = r {
-            app.ui.status = e;
-        }
+fn choose_impulse(app: &mut dyn EditorHost, host: &Host, amp: usize) {
+    if let Some(path) = app.pick_open("mix.module_ir", &["wav", "wave", "aif", "aiff"]) {
+        app.load_impulse(host, amp, &path);
     }
 }
 
 /// The rig: input, cabinet (+ Load IR...), oversampling, output + Auto Level, the meters.
-fn rig_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &VstPalette, area: Rect, amp: usize) {
+fn rig_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, pal: &VstPalette, area: Rect, amp: usize) {
     let p = ui.painter().clone();
     let [input, output, _, auto] = rig(amp);
     let g = area.shrink2(vec2(12.0, 10.0));
@@ -745,7 +751,7 @@ fn rig_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &V
 /// The Cabinet switch in `cab_r` (picking IR with none loaded asks for one) and Load IR... in
 /// `ir_r`.
 #[allow(clippy::too_many_arguments)]
-fn cabinet_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, pal: &VstPalette, cab_r: Rect, ir_r: Rect, amp: usize) {
+fn cabinet_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, pal: &VstPalette, cab_r: Rect, ir_r: Rect, amp: usize) {
     let [_, _, cab, _] = rig(amp);
     let impulse = host.ins.assets.get(dsp::IR_KEYS[amp]).cloned();
     if switch(st, app, ui, host, pal, cab_r, cab, &["Built-in", "IR", "Off"], 1) == Some(1) && impulse.is_none() {

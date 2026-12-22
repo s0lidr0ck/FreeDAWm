@@ -11,7 +11,7 @@ use super::{
     CHANNELS, Editor, HeaderRects, Part, amp_credit, amp_line, cab_text, cabinet_ui, face, face_parts, greyed, header_controls, knob, meters,
     normal_channel, panel, pick_amp, prelude, rig, switch, toggle_pill,
 };
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::look::{tracked_text, tracked_width};
 use crate::editor_kit::slim::{self as sp, GAP, MODEL_H, MORE_H, MenuEntry, PAD_X, PAD_Y};
@@ -34,7 +34,7 @@ const TAGS: [&str; dsp::NUM_AMPS] = [
     "120 W \u{00B7} EL34s",
 ];
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let Some((amp, pal)) = prelude(st, app, ui, host) else { return };
     let ed = host.rect;
     let p = ui.painter().clone();

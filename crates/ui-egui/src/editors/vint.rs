@@ -15,6 +15,7 @@ mod slim;
 mod vitalizer;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, dial, pill_ex, pill_height, segmented};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{CAPTION_SIZE, LABEL_SIZE, paint_background, paint_panel, paint_title};
@@ -95,7 +96,7 @@ impl VstEditor for Editor {
         if self.slim { slim::size(self.slim_h) } else { SIZE }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -210,7 +211,7 @@ fn face_bounds(pc: &Placed, scale: f32, origin: Pos2) -> Rect {
 }
 
 /// A knob / switch change through the commands: a drag one undo step, a click or wheel step one.
-fn apply_knob(app: &mut SoundApp, host: &Host, st: &mut FamilyState, param_i: usize, n: usize, out: &knob::KnobOut) {
+fn apply_knob(app: &mut dyn EditorHost, host: &Host, st: &mut FamilyState, param_i: usize, n: usize, out: &knob::KnobOut) {
     let id = id_of(param_i);
     if out.started {
         // `onDragStart`: `pushUndo`, then the gesture.
@@ -243,7 +244,7 @@ fn maximizer_level(st: &mut Editor, ui: &Ui, host: &Host) -> f32 {
     st.lamps
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if !st.init {
         st.init = true;
         st.fam.presets.category = "All".into();
@@ -433,7 +434,7 @@ fn take_top(c: &mut Rect, h: f32) -> Rect {
 }
 
 /// The flavour circuits' columns (`place`), and their titles.
-fn columns(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut FamilyState, panel: Rect, circuit_i: i32) {
+fn columns(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut FamilyState, panel: Rect, circuit_i: i32) {
     let pal = &PALETTE;
     let enh_type = (pv(host, d::P_ENH_TYPE).round() as i32).clamp(0, 2);
     let cols = columns_for(circuit_i, enh_type);
@@ -506,7 +507,7 @@ fn columns(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut FamilyState, p
 }
 
 /// The EQs' face controls: the knobs and switches dressed as the hardware's, and the toggles.
-fn face_controls(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut FamilyState, face: &Face, scale: f32, origin: Pos2) {
+fn face_controls(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut FamilyState, face: &Face, scale: f32, origin: Pos2) {
     let ink = Jc::argb(face.ink);
     for pc in &face.controls {
         let r = face_bounds(pc, scale, origin);

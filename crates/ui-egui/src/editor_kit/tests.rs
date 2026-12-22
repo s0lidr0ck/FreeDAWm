@@ -7,6 +7,7 @@ use super::*;
 use crate::Services;
 use egui::{Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
+use serde_json::json;
 
 /// A test editor: one dial on CleanQ's `outGain` at (50, 20), 100 x 130.
 #[derive(Clone, Default)]

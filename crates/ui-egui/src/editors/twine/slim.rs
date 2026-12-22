@@ -8,7 +8,7 @@
 //! `super::header_controls`).
 
 use super::{ACCENT, BYPASS_RED, CLIP_COL, Editor, HeaderRects, IN_COL, LIM_COL, PALETTE, brighter, character_note, display, prelude, tooltip};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{PillStyle, pill_height};
 use crate::editor_kit::look::{tracked_text, tracked_width};
 use crate::editor_kit::palette::al;
@@ -25,7 +25,7 @@ const BARS_H: f32 = 34.0;
 const XOVER_H: f32 = 50.0;
 const KNOB: f32 = 60.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let pal = &PALETTE;
     let ed = host.rect;
     if prelude(st, app, ui, host) {

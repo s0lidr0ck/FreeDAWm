@@ -12,6 +12,7 @@ mod slim;
 mod step_strip;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, LabelLayout, PillLook, PillStyle, SelectionStyle, pill_ex, pill_height, segmented_ex};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{self, BLURB_SIZE, CAPTION_SIZE, LABEL_SIZE, font};
@@ -116,7 +117,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { vec2(DEFAULT_WIDTH, required_height(circuit_of(ins).1.switches.len())) }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -157,12 +158,12 @@ fn readouts(host: &Host) -> Option<[f32; 8]> {
 
 /// `getEffectiveBpm`, and the host's tempo (`getHostBpm`): the session's tempo is the host's
 /// (SoundCraft always gives one); the engine's own `bpmOut` once it has played.
-fn tempo(host: &Host) -> (f32, f32) {
+fn tempo(app: &dyn EditorHost, host: &Host) -> (f32, f32) {
     let want_host = pv(host.ins, d::P_TEMPO_SRC) < 0.5;
     let live = readouts(host).map(|r| r[4]).filter(|v| v.is_finite() && *v != 0.0);
     let host_bpm = match live {
         Some(v) if want_host => v.max(0.0),
-        _ => host.session.tempo.tempo_at_tick(0) as f32,
+        _ => app.tempo_bpm(),
     };
     let eff = if want_host && host_bpm >= 20.0 { host_bpm } else { d::knob_to_bpm(pv(host.ins, d::P_BPM)) };
     (eff, host_bpm)
@@ -182,7 +183,7 @@ struct Frame {
 
 /// What both layouts do first: the scripted drawer tabs, the preset browser (which covers the
 /// whole editor while it is open: then `None`, paint nothing else), and the live readouts.
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) -> Option<Frame> {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) -> Option<Frame> {
     let ins = host.ins;
     match family::take_drawer_tab(app, host, &mut st.fam).as_deref() {
         Some("Models") if st.slim => st.models_open = true,
@@ -196,7 +197,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
     let mod_src = (pv(ins, d::P_MOD_SRC).round() as i32).clamp(0, 3);
     let lfo_sync = pv(ins, d::P_LFO_SYNC) > 0.5;
     let a = cfg::what_applies(mod_src, lfo_sync);
-    let (bpm, host_bpm) = tempo(host);
+    let (bpm, host_bpm) = tempo(app, host);
     let live = readouts(host);
     if let Some(hz) = live.map(|r| r[2]).filter(|v| v.is_finite() && *v > 0.0) {
         st.last_hz = Some(hz);
@@ -208,7 +209,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) ->
     Some(Frame { circuit, c, mod_src, lfo_sync, a, bpm, host_bpm, live })
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let pal = &PALETTE;
     let ins = host.ins;
     let Some(Frame { circuit, c, mod_src, lfo_sync, a, bpm, host_bpm, live }) = prelude(st, app, ui, host) else { return };
@@ -381,7 +382,7 @@ fn tempo_line(ins: &Insert, bpm: f32, host_bpm: f32) -> String {
 }
 
 /// The circuit picker's pick (a complete gesture after `pushUndo`).
-fn pick_circuit(st: &mut Editor, app: &mut SoundApp, host: &Host, i: usize) {
+fn pick_circuit(st: &mut Editor, app: &mut dyn EditorHost, host: &Host, i: usize) {
     family::set(app, host, &mut st.fam, &FAMILY, "circuit", i as f32);
 }
 
@@ -397,7 +398,7 @@ fn main_dials(st: &Editor, ui: &Ui, ins: &Insert, c: &cfg::CircuitDef) -> [(usiz
 }
 
 /// The modulation source switch in `r`.
-fn mod_src_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, mod_src: i32) {
+fn mod_src_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, mod_src: i32) {
     if let Some(i) = segmented_ex(ui, r, "modSrc", &PALETTE, choices(d::P_MOD_SRC), 1, Some(mod_src as usize), SelectionStyle::Filled, false) {
         family::set(app, host, &mut st.fam, &FAMILY, "modSrc", i as f32);
     }
@@ -405,7 +406,7 @@ fn mod_src_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: 
 
 /// Depth in `r`. A 26 px row leaves the knob no room (`jmin (w, h - 30)`): the readout and name
 /// only; the wheel still turns it (`mouseWheelMove` has no bounds check).
-fn depth_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, bpm: f32) {
+fn depth_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, bpm: f32) {
     dial(app, ui, host, st, r, d::P_DEPTH, "Depth", true, LabelLayout::Below, None, bpm);
     let resp = ui.interact(r, ui.id().with("depth-wheel"), Sense::hover());
     if resp.hovered() {
@@ -455,7 +456,7 @@ fn panel_label(i: usize) -> &'static str {
 }
 
 /// The envelope's source switch in `r`.
-fn env_src_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn env_src_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     let sel = Some(pv(host.ins, d::P_ENV_SRC).round() as usize);
     if let Some(i) = segmented_ex(ui, r, "envSrc", &PALETTE, choices(d::P_ENV_SRC), 1, sel, SelectionStyle::Filled, false) {
         family::set(app, host, &mut st.fam, &FAMILY, "envSrc", i as f32);
@@ -463,7 +464,7 @@ fn env_src_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: 
 }
 
 /// The LFO's shape switch in `r`, its options in `rows` rows.
-fn lfo_shape_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, rows: usize) {
+fn lfo_shape_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, rows: usize) {
     let sel = Some(pv(host.ins, d::P_LFO_SHAPE).round() as usize);
     if let Some(i) = segmented_ex(ui, r, "lfoShape", &PALETTE, choices(d::P_LFO_SHAPE), rows, sel, SelectionStyle::Filled, false) {
         family::set(app, host, &mut st.fam, &FAMILY, "lfoShape", i as f32);
@@ -471,14 +472,14 @@ fn lfo_shape_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r
 }
 
 /// The LFO's Sync pill in `r`.
-fn lfo_sync_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, lfo_sync: bool) {
+fn lfo_sync_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, lfo_sync: bool) {
     if pill_ex(ui, r, "lfoSync", &PALETTE, "Sync", lfo_sync, PillStyle::Small, plain()).clicked() {
         family::pill_set(app, host, &mut st.fam, &FAMILY, "lfoSync", if lfo_sync { 0.0 } else { 1.0 });
     }
 }
 
 /// The step strip in `r` and its gesture (one undo step per drag).
-fn steps_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, live: Option<[f32; 8]>) {
+fn steps_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, live: Option<[f32; 8]>) {
     let ins = host.ins;
     let mut values = [0.0f32; 16];
     for (k, v) in values.iter_mut().enumerate() {
@@ -502,7 +503,7 @@ fn steps_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Re
 }
 
 /// The Use Manual BPM pill in `r`.
-fn tempo_src_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn tempo_src_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     let manual = pv(host.ins, d::P_TEMPO_SRC) > 0.5;
     if pill_ex(ui, r, "tempoSrc", &PALETTE, "Use Manual BPM", manual, PillStyle::Small, plain()).clicked() {
         family::pill_set(app, host, &mut st.fam, &FAMILY, "tempoSrc", if manual { 0.0 } else { 1.0 });
@@ -524,7 +525,7 @@ fn fitted(p: &egui::Painter, r: Rect, text: &str, size: f32, c: egui::Color32) {
 /// by `formatValue` with the tempo in force, or by `text` (Cutoff's live frequency).
 #[allow(clippy::too_many_arguments)]
 fn dial(
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     st: &mut Editor,
@@ -546,7 +547,7 @@ fn dial(
 }
 
 /// `SwitchRow`: name, Segmented, the option's description (textFaint, two lines).
-fn switch_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Editor, r: Rect, sw: &cfg::SwitchDef) {
+fn switch_row(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut Editor, r: Rect, sw: &cfg::SwitchDef) {
     let pal = &PALETTE;
     let p = ui.painter().clone();
     let row = Rect::from_min_size(r.min, vec2(r.width(), ROW_H));
@@ -564,7 +565,7 @@ fn switch_description(host: &Host, sw: &cfg::SwitchDef) -> &'static str {
 }
 
 /// `SwitchRow`'s Segmented in `seg`: a pick pushes Undo and is one undo step.
-fn switch_seg(app: &mut SoundApp, ui: &mut Ui, host: &Host, st: &mut Editor, seg: Rect, sw: &cfg::SwitchDef) {
+fn switch_seg(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, st: &mut Editor, seg: Rect, sw: &cfg::SwitchDef) {
     let opts = choices(sw.param);
     let sel = (pv(host.ins, sw.param).round().max(0.0) as usize).min(opts.len().saturating_sub(1));
     if let Some(n) = segmented_ex(ui, seg, ("row", sw.param), &PALETTE, opts, 1, Some(sel), SelectionStyle::Filled, false) {
