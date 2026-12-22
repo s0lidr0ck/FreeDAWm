@@ -9,10 +9,10 @@
 
 use super::{
     Editor, HeaderRects, K_BYPASS_RED, K_LINK_BLUE, K_PANEL_FILL, K_PANEL_LINE, LinkRects, MORE_DIALS, PALETTE, PhaseRects, behaviour_ui, display_ui,
-    fit_tracked, header_controls, link_status, link_switches, live_text, main_dials, more_controls, phase_row, prelude, set_choice, tick, timer,
-    title_ui,
+    fit_tracked, header_controls, link_status, link_switches, linked, live_text, main_dials, more_controls, phase_row, prelude, set_choice, tick,
+    timer, title_ui,
 };
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{PillStyle, pill_height};
 use crate::editor_kit::look::tracked_text;
 use crate::editor_kit::palette::al;
@@ -28,7 +28,7 @@ const MAIN_KNOB: f32 = 50.0;
 const MORE_KNOB: f32 = 34.0;
 const ROW_GAP: f32 = 6.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     if prelude(st, app, ui, host) {
         return;
     }
@@ -39,7 +39,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
     let report: Option<[f32; REPORT_LEN]> = host.meters.and_then(|m| m.analysis.iter().find(|(id, _)| *id == ins.id)).map(|(_, a)| a.report());
     let now = ui.input(|i| i.time);
     let (ro, defers) = tick(st, host, now);
-    let link_on = param(host, "link") > 0.5;
+    let link_on = linked(app, host);
     let x0 = ed.left() + PAD_X;
     let w = ed.width() - 2.0 * PAD_X;
     let row = |y: f32, h: f32| Rect::from_min_size(pos2(x0, y), vec2(w, h));
@@ -103,7 +103,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
     let reject = Rect::from_min_size(pos2(ix + iw - reject_w, y - 2.0), vec2(reject_w, MORE_KNOB + 30.0));
     link_switches(st, app, ui, host, &LinkRects { link_pill, group, role, align_to, reject });
     y = (align_to.bottom()).max(reject.bottom()) + 4.0;
-    let (status, unavailable) = link_status(host, report);
+    let (status, unavailable) = link_status(app, host, report);
     y += kit::wrapped(ui, Rect::from_min_size(pos2(ix, y), vec2(iw, 0.0)), &status, 9.5, if unavailable { K_BYPASS_RED } else { pal.text_dim }, 3)
         + ROW_GAP;
     let measures = shale_ui::measures(ins);

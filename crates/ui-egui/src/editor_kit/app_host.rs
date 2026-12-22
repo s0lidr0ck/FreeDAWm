@@ -104,6 +104,10 @@ impl EditorHost for SoundApp {
         self.kit_run("mix.module_action", with(host, &[("action", json!(name))]));
     }
 
+    fn set_bypass(&mut self, host: &Host, on: bool) {
+        self.kit_run("mix.module_bypass", with(host, &[("value", json!(on))]));
+    }
+
     fn load_impulse(&mut self, host: &Host, amp: usize, path: &str) {
         self.kit_run("mix.module_ir", with(host, &[("amp", json!(amp)), ("ir", json!({"path": path}))]));
     }
@@ -130,6 +134,10 @@ impl EditorHost for SoundApp {
 
     fn pick_open(&mut self, purpose: &str, exts: &[&str]) -> Option<String> {
         self.services.pick_open.as_ref().and_then(|open| open(purpose, exts))
+    }
+
+    fn links(&self) -> bool {
+        true
     }
 
     fn take_script_tab(&mut self, host: &Host) -> Option<String> {

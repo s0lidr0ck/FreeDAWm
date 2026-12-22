@@ -3,6 +3,7 @@
 //! hooks file; a plug-in wrapper opens one through [`crate::editor_kit::standalone`].
 
 pub mod amp;
+pub mod autopitch;
 pub mod chamber;
 pub mod comp;
 pub mod delay;
@@ -18,6 +19,7 @@ pub mod pitch;
 pub mod reverb;
 pub mod rez;
 pub mod sat;
+pub mod shale;
 pub mod sift;
 pub mod sprawl;
 pub mod swale;

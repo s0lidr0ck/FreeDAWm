@@ -19,6 +19,7 @@ pub mod meters;
 pub mod module_drawer;
 pub mod module_graphs;
 pub mod preset_house;
+pub mod shale_ui;
 pub mod swale_ui;
 pub mod theme;
 pub mod value_entry;
