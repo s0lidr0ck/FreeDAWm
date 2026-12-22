@@ -1,0 +1,114 @@
+//! The stable identifiers of the exported plug-ins. A DAW project stores these: once released,
+//! **they never change** (the tests pin every one of them).
+//!
+//! - CLAP plug-in id: `com.freedawm.<engine id>` (`com.freedawm.fs_comp`).
+//! - VST3 class id (FUID, 16 bytes): two 64-bit FNV-1a hashes of `com.freedawm.vst3.<engine id>`,
+//!   the first with FNV's standard offset basis, the second with that basis XOR
+//!   `0x9E37_79B9_7F4A_7C15`; the four 32-bit words are `hi(h1) lo(h1) hi(h2) lo(h2)`, laid out
+//!   in memory the way the SDK's `INLINE_UID(l1, l2, l3, l4)` does on each platform (COM GUID
+//!   order on Windows), so the id's text form (the four words in hex) is the same everywhere.
+//! - Parameter id (VST3 `ParamID` and CLAP `clap_id` alike): the 32-bit FNV-1a hash of the
+//!   parameter's `soundcraft_dsp` id (`ParamInfo::id`, e.g. `threshold`), top bit cleared (VST3
+//!   reserves ids from 2^31 for hosts). Ids are unique within each plug-in (tested).
+
+/// FNV-1a 64-bit offset basis.
+const FNV64_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
+const FNV64_PRIME: u64 = 0x0000_0100_0000_01B3;
+const FNV32_BASIS: u32 = 0x811C_9DC5;
+const FNV32_PRIME: u32 = 0x0100_0193;
+/// The second class-id hash's seed (XORed into the basis).
+const SECOND_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// 64-bit FNV-1a of `bytes` from `basis`.
+pub const fn fnv1a64(bytes: &[u8], basis: u64) -> u64 {
+    let mut h = basis;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(FNV64_PRIME);
+        i += 1;
+    }
+    h
+}
+
+/// 32-bit FNV-1a of `bytes`.
+pub const fn fnv1a32(bytes: &[u8]) -> u32 {
+    let mut h = FNV32_BASIS;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(FNV32_PRIME);
+        i += 1;
+    }
+    h
+}
+
+/// The CLAP id of an engine (`com.freedawm.fs_comp`).
+pub fn clap_id(engine: &str) -> String {
+    format!("com.freedawm.{engine}")
+}
+
+/// The VST3 class id of an engine as the four words of `INLINE_UID`.
+pub fn class_words(engine: &str) -> [u32; 4] {
+    let key = format!("com.freedawm.vst3.{engine}");
+    let h1 = fnv1a64(key.as_bytes(), FNV64_BASIS);
+    let h2 = fnv1a64(key.as_bytes(), FNV64_BASIS ^ SECOND_SEED);
+    [(h1 >> 32) as u32, h1 as u32, (h2 >> 32) as u32, h2 as u32]
+}
+
+/// The class id's text form: the four words in upper-case hex (as moduleinfo.json and most hosts
+/// show a VST3 class id).
+pub fn class_id_string(engine: &str) -> String {
+    class_words(engine).iter().map(|w| format!("{w:08X}")).collect()
+}
+
+/// The 16 bytes of a class id as the SDK lays `INLINE_UID(l1, l2, l3, l4)` out in memory: COM
+/// GUID order on Windows (first word little-endian, the next two 16-bit halves swapped), big
+/// endian elsewhere.
+pub fn tuid(words: [u32; 4]) -> [u8; 16] {
+    let [a, b, c, d] = words;
+    let mut out = [0u8; 16];
+    let first: [u8; 8] = if cfg!(windows) {
+        let a = a.to_le_bytes();
+        let b = b.to_be_bytes();
+        [a[0], a[1], a[2], a[3], b[1], b[0], b[3], b[2]]
+    } else {
+        let a = a.to_be_bytes();
+        let b = b.to_be_bytes();
+        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+    };
+    out[..8].copy_from_slice(&first);
+    out[8..12].copy_from_slice(&c.to_be_bytes());
+    out[12..].copy_from_slice(&d.to_be_bytes());
+    out
+}
+
+/// The parameter id of a `soundcraft_dsp` parameter id.
+pub const fn param_id(param: &str) -> u32 {
+    fnv1a32(param.as_bytes()) & 0x7FFF_FFFF
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnv_matches_the_reference_vectors() {
+        // The published FNV-1a test vectors.
+        assert_eq!(fnv1a32(b""), 0x811C_9DC5);
+        assert_eq!(fnv1a32(b"a"), 0xE40C_292C);
+        assert_eq!(fnv1a64(b"", FNV64_BASIS), 0xCBF2_9CE4_8422_2325);
+        assert_eq!(fnv1a64(b"a", FNV64_BASIS), 0xAF63_DC4C_8601_EC8C);
+    }
+
+    #[test]
+    fn tuid_follows_inline_uid() {
+        let t = tuid([0x0102_0304, 0x0506_0708, 0x090A_0B0C, 0x0D0E_0F10]);
+        if cfg!(windows) {
+            assert_eq!(t[..8], [4, 3, 2, 1, 6, 5, 8, 7]);
+        } else {
+            assert_eq!(t[..8], [1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+        assert_eq!(t[8..], [9, 10, 11, 12, 13, 14, 15, 16]);
+    }
+}

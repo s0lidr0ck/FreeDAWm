@@ -57,6 +57,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("vst3-host", 1),
     ("au-host", 1),
     ("plugin-bridge", 2),
+    ("plugin-export", 2),
     ("model", 2),
     ("mix", 3),
     ("engine", 4),
