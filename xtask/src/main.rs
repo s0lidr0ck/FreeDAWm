@@ -5,7 +5,8 @@
 //! them for the models release (see `ml_publish.rs`); `browser-thumbs
 //! [id…]` renders the plugin browser's built-in card pictures (see `browser_thumbs.rs`);
 //! `kit-package <folder>` packs a recorded Juke kit for the kits release (see `kit_package.rs`);
-//! `pocket [--out DIR]` builds the pocket web app's static site (see `pocket.rs`).
+//! `pocket [--out DIR]` builds the pocket web app's static site (see `pocket.rs`); `plugins
+//! [--release]` builds the exported FireStation VST3/CLAP plug-ins (see `plugins.rs`).
 
 mod asio;
 mod band_refs;
@@ -16,6 +17,7 @@ mod ico;
 mod kit_package;
 mod ml_models;
 mod ml_publish;
+mod plugins;
 mod pocket;
 mod version;
 
@@ -57,6 +59,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("vst3-host", 1),
     ("au-host", 1),
     ("plugin-bridge", 2),
+    ("plugin-export", 2),
     ("model", 2),
     ("mix", 3),
     ("engine", 4),
@@ -207,8 +210,9 @@ fn main() -> ExitCode {
         Some("ml-publish") => ml_publish::run(&root(), args.get(1..).unwrap_or(&[])),
         Some("kit-package") => kit_package::run(&root(), args.get(1..).unwrap_or(&[])),
         Some("pocket") => pocket::run(&root(), args.get(1..).unwrap_or(&[])),
+        Some("plugins") => plugins::run(&root(), args.get(1..).unwrap_or(&[])),
         _ => {
-            Err("usage: cargo xtask <ci|layers|assets|parity|build-asio|version|fidelity-inputs|fidelity-refs <engine>|band-refs [--library <dir>] [name…]|browser-thumbs [id…]|fs-tables <engine>|ml-models [--scripts DIR] [--venv DIR] [--models DIR] [--force] [ids…] | ml-models --copy-from DIR [--models DIR] | ml-publish [--models DIR] [--out DIR] [--base-url URL] [ids…] | kit-package <folder> [--id ID] [--out DIR] [--base-url URL] | pocket [--out DIR] [--wasm-opt]>"
+            Err("usage: cargo xtask <ci|layers|assets|parity|build-asio|version|fidelity-inputs|fidelity-refs <engine>|band-refs [--library <dir>] [name…]|browser-thumbs [id…]|fs-tables <engine>|ml-models [--scripts DIR] [--venv DIR] [--models DIR] [--force] [ids…] | ml-models --copy-from DIR [--models DIR] | ml-publish [--models DIR] [--out DIR] [--base-url URL] [ids…] | kit-package <folder> [--id ID] [--out DIR] [--base-url URL] | pocket [--out DIR] [--wasm-opt] | plugins [--release] [--out DIR] [--only ID,…]>"
                 .into())
         }
     };

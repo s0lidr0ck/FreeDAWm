@@ -1,0 +1,1443 @@
+//! The VST3 module: `GetPluginFactory` and one single-component audio effect class per export.
+//!
+//! The interfaces are written out here by hand from the VST3 SDK's documented ABI (MIT since
+//! 2025; no SDK file is used or copied): COM-style objects whose first field is a pointer to a
+//! table of `extern "system"` functions, interface ids as `INLINE_UID` lays them out, results as
+//! the SDK's `tresult` values for the platform.
+//!
+//! **Single component.** Each instance is one object that is the audio processor
+//! (`IComponent` + `IAudioProcessor`) and the edit controller (`IEditController`) at once, as the
+//! SDK's `SingleComponentEffect` is. There is no editor to run in another process, so the split
+//! model's messaging (and keeping two parameter copies in step) would buy nothing; hosts ask the
+//! component for `IEditController` first (FreeDAWm's own host does too). Not `kDistributable`.
+//!
+//! Threads: the processing calls (`setupProcessing`, `setActive`, `process`) reach the
+//! audio-side [`Engine`] through an `UnsafeCell`, which the VST3 threading contract keeps from
+//! running at the same time; the controller calls (any thread) touch only the atomics of
+//! [`Shared`]. A state loaded while processing is picked up before the next block. Every
+//! exported function catches panics: none unwinds into the host.
+
+#![allow(unsafe_code)]
+
+use crate::core::{Engine, MAX_BLOCK, Shared};
+use crate::{Export, VENDOR, VERSION};
+use soundcraft_dsp::Transport;
+use std::cell::UnsafeCell;
+use std::ffi::{c_char, c_void};
+use std::mem::offset_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+
+type TResult = i32;
+type Tuid = [u8; 16];
+type ParamId = u32;
+type Speaker = u64;
+
+#[cfg(windows)]
+mod results {
+    pub const OK: i32 = 0;
+    pub const FALSE: i32 = 1;
+    pub const NO_INTERFACE: i32 = 0x8000_4002_u32 as i32;
+    pub const INVALID_ARGUMENT: i32 = 0x8007_0057_u32 as i32;
+    pub const NOT_IMPLEMENTED: i32 = 0x8000_4001_u32 as i32;
+}
+#[cfg(not(windows))]
+mod results {
+    pub const OK: i32 = 0;
+    pub const FALSE: i32 = 1;
+    pub const NO_INTERFACE: i32 = -1;
+    pub const INVALID_ARGUMENT: i32 = 2;
+    pub const NOT_IMPLEMENTED: i32 = 3;
+}
+use results::*;
+
+/// `INLINE_UID(a, b, c, d)` in memory (COM GUID order on Windows).
+const fn uid(a: u32, b: u32, c: u32, d: u32) -> Tuid {
+    let (a, b, c, d) = (a.to_be_bytes(), b.to_be_bytes(), c.to_be_bytes(), d.to_be_bytes());
+    if cfg!(windows) {
+        [a[3], a[2], a[1], a[0], b[1], b[0], b[3], b[2], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]]
+    } else {
+        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]]
+    }
+}
+
+const FUNKNOWN_IID: Tuid = uid(0x0000_0000, 0x0000_0000, 0xC000_0000, 0x0000_0046);
+const IPLUGINBASE_IID: Tuid = uid(0x2288_8DDB, 0x156E_45AE, 0x8358_B348, 0x0819_0625);
+const IPLUGINFACTORY_IID: Tuid = uid(0x7A4D_811C, 0x5211_4A1F, 0xAED9_D2EE, 0x0B43_BF9F);
+const IPLUGINFACTORY2_IID: Tuid = uid(0x0007_B650, 0xF24B_4C0B, 0xA464_EDB9, 0xF00B_2ABB);
+const IPLUGINFACTORY3_IID: Tuid = uid(0x4555_A2AB, 0xC123_4E57, 0x9B12_2910, 0x3687_8931);
+const ICOMPONENT_IID: Tuid = uid(0xE831_FF31, 0xF2D5_4301, 0x928E_BBEE, 0x2569_7802);
+const IAUDIOPROCESSOR_IID: Tuid = uid(0x4204_3F99, 0xB7DA_453C, 0xA569_E79D, 0x9AAE_C33D);
+const IEDITCONTROLLER_IID: Tuid = uid(0xDCD7_BBE3, 0x7742_448D, 0xA874_AACC, 0x979C_759E);
+const IPROCESSCONTEXTREQUIREMENTS_IID: Tuid = uid(0x2A65_4303, 0xEF76_4E3D, 0x95B5_FE83, 0x730E_F6D0);
+
+// Media types, bus directions and types, flags (ivstcomponent.h, ivstaudioprocessor.h).
+const MEDIA_AUDIO: i32 = 0;
+const DIR_INPUT: i32 = 0;
+const DIR_OUTPUT: i32 = 1;
+const BUS_MAIN: i32 = 0;
+const BUS_AUX: i32 = 1;
+const BUS_DEFAULT_ACTIVE: u32 = 1;
+const SPEAKER_MONO: Speaker = 1 << 19;
+const SPEAKER_STEREO: Speaker = 0b11;
+const SAMPLE32: i32 = 0;
+const MODE_OFFLINE: i32 = 2;
+const PARAM_CAN_AUTOMATE: i32 = 1;
+const PARAM_IS_LIST: i32 = 1 << 3;
+const PARAM_IS_BYPASS: i32 = 1 << 16;
+const RESTART_LATENCY_CHANGED: i32 = 1 << 3;
+// ProcessContext state flags and the context requirements.
+const CTX_PLAYING: u32 = 1 << 1;
+const CTX_RECORDING: u32 = 1 << 3;
+const CTX_PROJECT_TIME_MUSIC_VALID: u32 = 1 << 9;
+const CTX_TEMPO_VALID: u32 = 1 << 10;
+const CTX_BAR_POSITION_VALID: u32 = 1 << 11;
+const CTX_TIME_SIG_VALID: u32 = 1 << 13;
+const NEED_PROJECT_TIME_MUSIC: u32 = 1 << 2;
+const NEED_BAR_POSITION_MUSIC: u32 = 1 << 3;
+const NEED_TEMPO: u32 = 1 << 6;
+const NEED_TIME_SIGNATURE: u32 = 1 << 7;
+const NEED_TRANSPORT_STATE: u32 = 1 << 10;
+const MANY_INSTANCES: i32 = 0x7FFF_FFFF;
+const FACTORY_UNICODE: i32 = 16;
+const SDK_VERSION: &str = crate::VST3_SDK_VERSION;
+const AUDIO_MODULE_CLASS: &str = "Audio Module Class";
+
+// ---- plain data (repr(C) as the SDK declares it; natural alignment on 64-bit targets) ------
+
+#[repr(C)]
+struct PFactoryInfo {
+    vendor: [c_char; 64],
+    url: [c_char; 256],
+    email: [c_char; 128],
+    flags: i32,
+}
+
+#[repr(C)]
+struct PClassInfo {
+    cid: Tuid,
+    cardinality: i32,
+    category: [c_char; 32],
+    name: [c_char; 64],
+}
+
+#[repr(C)]
+struct PClassInfo2 {
+    cid: Tuid,
+    cardinality: i32,
+    category: [c_char; 32],
+    name: [c_char; 64],
+    class_flags: u32,
+    sub_categories: [c_char; 128],
+    vendor: [c_char; 64],
+    version: [c_char; 64],
+    sdk_version: [c_char; 64],
+}
+
+#[repr(C)]
+struct PClassInfoW {
+    cid: Tuid,
+    cardinality: i32,
+    category: [c_char; 32],
+    name: [u16; 64],
+    class_flags: u32,
+    sub_categories: [c_char; 128],
+    vendor: [u16; 64],
+    version: [u16; 64],
+    sdk_version: [u16; 64],
+}
+
+#[repr(C)]
+struct BusInfo {
+    media_type: i32,
+    direction: i32,
+    channel_count: i32,
+    name: [u16; 128],
+    bus_type: i32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct ParameterInfo {
+    id: ParamId,
+    title: [u16; 128],
+    short_title: [u16; 128],
+    units: [u16; 128],
+    step_count: i32,
+    default_normalized_value: f64,
+    unit_id: i32,
+    flags: i32,
+}
+
+#[repr(C)]
+struct ProcessSetup {
+    process_mode: i32,
+    symbolic_sample_size: i32,
+    max_samples_per_block: i32,
+    sample_rate: f64,
+}
+
+#[repr(C)]
+struct AudioBusBuffers {
+    num_channels: i32,
+    silence_flags: u64,
+    /// `channelBuffers32` (a union with `channelBuffers64`; 32-bit only here).
+    buffers: *mut *mut f32,
+}
+
+#[repr(C)]
+struct Chord {
+    key_note: u8,
+    root_note: u8,
+    chord_mask: i16,
+}
+
+#[repr(C)]
+struct FrameRate {
+    frames_per_second: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct ProcessContext {
+    state: u32,
+    sample_rate: f64,
+    project_time_samples: i64,
+    system_time: i64,
+    continous_time_samples: i64,
+    project_time_music: f64,
+    bar_position_music: f64,
+    cycle_start_music: f64,
+    cycle_end_music: f64,
+    tempo: f64,
+    time_sig_numerator: i32,
+    time_sig_denominator: i32,
+    chord: Chord,
+    smpte_offset_subframes: i32,
+    frame_rate: FrameRate,
+    samples_to_next_clock: i32,
+}
+
+#[repr(C)]
+struct ProcessData {
+    process_mode: i32,
+    symbolic_sample_size: i32,
+    num_samples: i32,
+    num_inputs: i32,
+    num_outputs: i32,
+    inputs: *mut AudioBusBuffers,
+    outputs: *mut AudioBusBuffers,
+    input_parameter_changes: *mut c_void,
+    output_parameter_changes: *mut c_void,
+    input_events: *mut c_void,
+    output_events: *mut c_void,
+    process_context: *mut ProcessContext,
+}
+
+// ---- host interfaces we call ---------------------------------------------------------------
+
+#[repr(C)]
+struct FUnknownVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const Tuid, *mut *mut c_void) -> TResult,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+struct IBStreamVtbl {
+    unknown: FUnknownVtbl,
+    read: unsafe extern "system" fn(*mut c_void, *mut c_void, i32, *mut i32) -> TResult,
+    write: unsafe extern "system" fn(*mut c_void, *const c_void, i32, *mut i32) -> TResult,
+    seek: unsafe extern "system" fn(*mut c_void, i64, i32, *mut i64) -> TResult,
+    tell: unsafe extern "system" fn(*mut c_void, *mut i64) -> TResult,
+}
+
+#[repr(C)]
+struct IParameterChangesVtbl {
+    unknown: FUnknownVtbl,
+    get_parameter_count: unsafe extern "system" fn(*mut c_void) -> i32,
+    get_parameter_data: unsafe extern "system" fn(*mut c_void, i32) -> *mut c_void,
+    add_parameter_data: unsafe extern "system" fn(*mut c_void, *const ParamId, *mut i32) -> *mut c_void,
+}
+
+#[repr(C)]
+struct IParamValueQueueVtbl {
+    unknown: FUnknownVtbl,
+    get_parameter_id: unsafe extern "system" fn(*mut c_void) -> ParamId,
+    get_point_count: unsafe extern "system" fn(*mut c_void) -> i32,
+    get_point: unsafe extern "system" fn(*mut c_void, i32, *mut i32, *mut f64) -> TResult,
+    add_point: unsafe extern "system" fn(*mut c_void, i32, f64, *mut i32) -> TResult,
+}
+
+#[repr(C)]
+struct IComponentHandlerVtbl {
+    unknown: FUnknownVtbl,
+    begin_edit: unsafe extern "system" fn(*mut c_void, ParamId) -> TResult,
+    perform_edit: unsafe extern "system" fn(*mut c_void, ParamId, f64) -> TResult,
+    end_edit: unsafe extern "system" fn(*mut c_void, ParamId) -> TResult,
+    restart_component: unsafe extern "system" fn(*mut c_void, i32) -> TResult,
+}
+
+/// The vtable of a COM object (its first field).
+///
+/// # Safety
+/// `obj` is null or a live COM object whose vtable starts with `T`'s layout.
+unsafe fn vtbl<'a, T>(obj: *mut c_void) -> Option<&'a T> {
+    if obj.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's contract; a COM object's first field is its vtable pointer.
+    unsafe { obj.cast::<*const T>().read().as_ref() }
+}
+
+// ---- small helpers -------------------------------------------------------------------------
+
+/// Runs `f`, turning a panic into `fallback` (a panic never unwinds into the host).
+fn guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+fn put_c8(dst: &mut [c_char], s: &str) {
+    let n = s.len().min(dst.len().saturating_sub(1));
+    for (d, b) in dst.iter_mut().zip(s.bytes().take(n)) {
+        *d = b as c_char;
+    }
+    if let Some(z) = dst.get_mut(n) {
+        *z = 0;
+    }
+}
+
+fn put_c16(dst: &mut [u16], s: &str) {
+    let max = dst.len().saturating_sub(1);
+    let mut n = 0;
+    for (d, u) in dst.iter_mut().zip(s.encode_utf16().take(max)) {
+        *d = u;
+        n += 1;
+    }
+    if let Some(z) = dst.get_mut(n) {
+        *z = 0;
+    }
+}
+
+/// The 16 bytes behind a `TUID`/`FIDString` pointer.
+///
+/// # Safety
+/// `p` is null or points to 16 readable bytes.
+unsafe fn read_tuid(p: *const c_void) -> Option<Tuid> {
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's contract.
+    Some(unsafe { p.cast::<Tuid>().read_unaligned() })
+}
+
+fn class_tuid(e: &Export) -> Tuid {
+    let [a, b, c, d] = crate::ids::class_words(e.id);
+    uid(a, b, c, d)
+}
+
+// ---- the factory ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct FactoryVtbl {
+    unknown: FUnknownVtbl,
+    get_factory_info: unsafe extern "system" fn(*mut c_void, *mut PFactoryInfo) -> TResult,
+    count_classes: unsafe extern "system" fn(*mut c_void) -> i32,
+    get_class_info: unsafe extern "system" fn(*mut c_void, i32, *mut PClassInfo) -> TResult,
+    create_instance: unsafe extern "system" fn(*mut c_void, *const c_char, *const c_char, *mut *mut c_void) -> TResult,
+    get_class_info2: unsafe extern "system" fn(*mut c_void, i32, *mut PClassInfo2) -> TResult,
+    get_class_info_unicode: unsafe extern "system" fn(*mut c_void, i32, *mut PClassInfoW) -> TResult,
+    set_host_context: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+}
+
+#[repr(C)]
+struct Factory {
+    vtbl: &'static FactoryVtbl,
+}
+
+static FACTORY_VTBL: FactoryVtbl = FactoryVtbl {
+    unknown: FUnknownVtbl { query_interface: factory_query, add_ref: factory_ref, release: factory_ref },
+    get_factory_info,
+    count_classes,
+    get_class_info,
+    create_instance,
+    get_class_info2,
+    get_class_info_unicode,
+    set_host_context,
+};
+
+static FACTORY: Factory = Factory { vtbl: &FACTORY_VTBL };
+
+unsafe extern "system" fn factory_query(this: *mut c_void, iid: *const Tuid, obj: *mut *mut c_void) -> TResult {
+    guard(NO_INTERFACE, || {
+        if obj.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: the host passes a 16-byte interface id.
+        let Some(iid) = (unsafe { read_tuid(iid.cast()) }) else { return INVALID_ARGUMENT };
+        let ok = [FUNKNOWN_IID, IPLUGINFACTORY_IID, IPLUGINFACTORY2_IID, IPLUGINFACTORY3_IID].contains(&iid);
+        // SAFETY: `obj` is the host's writable out-pointer.
+        unsafe { obj.write(if ok { this } else { std::ptr::null_mut() }) };
+        if ok { OK } else { NO_INTERFACE }
+    })
+}
+
+/// The factory is static: references are not counted.
+unsafe extern "system" fn factory_ref(_this: *mut c_void) -> u32 {
+    1
+}
+
+unsafe extern "system" fn get_factory_info(_this: *mut c_void, info: *mut PFactoryInfo) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: the host passes a writable `PFactoryInfo` (or null).
+        let Some(info) = (unsafe { info.as_mut() }) else { return INVALID_ARGUMENT };
+        put_c8(&mut info.vendor, VENDOR);
+        put_c8(&mut info.url, crate::URL);
+        put_c8(&mut info.email, "");
+        info.flags = FACTORY_UNICODE;
+        OK
+    })
+}
+
+unsafe extern "system" fn count_classes(_this: *mut c_void) -> i32 {
+    guard(0, || i32::try_from(crate::exports().len()).unwrap_or(0))
+}
+
+fn class_at(index: i32) -> Option<&'static Export> {
+    usize::try_from(index).ok().and_then(|i| crate::exports().get(i))
+}
+
+unsafe extern "system" fn get_class_info(_this: *mut c_void, index: i32, info: *mut PClassInfo) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: the host passes a writable struct (or null).
+        let (Some(e), Some(info)) = (class_at(index), unsafe { info.as_mut() }) else { return INVALID_ARGUMENT };
+        info.cid = class_tuid(e);
+        info.cardinality = MANY_INSTANCES;
+        put_c8(&mut info.category, AUDIO_MODULE_CLASS);
+        put_c8(&mut info.name, e.name);
+        OK
+    })
+}
+
+unsafe extern "system" fn get_class_info2(_this: *mut c_void, index: i32, info: *mut PClassInfo2) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: the host passes a writable struct (or null).
+        let (Some(e), Some(info)) = (class_at(index), unsafe { info.as_mut() }) else { return INVALID_ARGUMENT };
+        info.cid = class_tuid(e);
+        info.cardinality = MANY_INSTANCES;
+        put_c8(&mut info.category, AUDIO_MODULE_CLASS);
+        put_c8(&mut info.name, e.name);
+        info.class_flags = 0;
+        put_c8(&mut info.sub_categories, e.vst3_sub_categories);
+        put_c8(&mut info.vendor, VENDOR);
+        put_c8(&mut info.version, VERSION);
+        put_c8(&mut info.sdk_version, SDK_VERSION);
+        OK
+    })
+}
+
+unsafe extern "system" fn get_class_info_unicode(_this: *mut c_void, index: i32, info: *mut PClassInfoW) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: the host passes a writable struct (or null).
+        let (Some(e), Some(info)) = (class_at(index), unsafe { info.as_mut() }) else { return INVALID_ARGUMENT };
+        info.cid = class_tuid(e);
+        info.cardinality = MANY_INSTANCES;
+        put_c8(&mut info.category, AUDIO_MODULE_CLASS);
+        put_c16(&mut info.name, e.name);
+        info.class_flags = 0;
+        put_c8(&mut info.sub_categories, e.vst3_sub_categories);
+        put_c16(&mut info.vendor, VENDOR);
+        put_c16(&mut info.version, VERSION);
+        put_c16(&mut info.sdk_version, SDK_VERSION);
+        OK
+    })
+}
+
+unsafe extern "system" fn set_host_context(_this: *mut c_void, _context: *mut c_void) -> TResult {
+    OK
+}
+
+unsafe extern "system" fn create_instance(_this: *mut c_void, cid: *const c_char, iid: *const c_char, obj: *mut *mut c_void) -> TResult {
+    guard(FALSE, || {
+        if obj.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: `obj` is the host's writable out-pointer.
+        unsafe { obj.write(std::ptr::null_mut()) };
+        // SAFETY: the host passes 16-byte class and interface ids.
+        let (Some(cid), Some(iid)) = (unsafe { read_tuid(cid.cast()) }, unsafe { read_tuid(iid.cast()) }) else { return INVALID_ARGUMENT };
+        let Some(e) = crate::exports().iter().find(|e| class_tuid(e) == cid) else { return NO_INTERFACE };
+        let Some(shared) = Shared::new(e) else { return FALSE };
+        let raw = Box::into_raw(Box::new(Instance::new(shared)));
+        // SAFETY: `raw` is the live object just made; querying adds the one reference the host
+        // gets. On failure no reference was taken and the object is freed here.
+        let r = unsafe { query::<0>(raw.cast(), &iid, obj) };
+        if r != OK {
+            // SAFETY: made by `Box::into_raw` above, never handed out.
+            drop(unsafe { Box::from_raw(raw) });
+        }
+        r
+    })
+}
+
+/// The VST3 module's factory (the one export every host looks up).
+#[unsafe(no_mangle)]
+pub extern "system" fn GetPluginFactory() -> *mut c_void {
+    (&raw const FACTORY).cast_mut().cast()
+}
+
+/// Linux module entry (`dlopen` handle): nothing to set up.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[unsafe(no_mangle)]
+pub extern "C" fn ModuleEntry(_handle: *mut c_void) -> bool {
+    true
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[unsafe(no_mangle)]
+pub extern "C" fn ModuleExit() -> bool {
+    true
+}
+
+/// macOS bundle entry (`CFBundleRef`): nothing to set up.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn bundleEntry(_bundle: *mut c_void) -> bool {
+    true
+}
+
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn bundleExit() -> bool {
+    true
+}
+
+/// Windows module entry: nothing to set up.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "system" fn InitDll() -> bool {
+    true
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "system" fn ExitDll() -> bool {
+    true
+}
+
+// ---- the plug-in object --------------------------------------------------------------------
+
+/// What `setupProcessing` and `setBusArrangements` chose (processing-setup side).
+struct Setup {
+    sample_rate: f64,
+    max_block: usize,
+    offline: bool,
+    channels: usize,
+    key_channels: usize,
+}
+
+/// One plug-in instance: four interface pointers (the object is all of them), then its state.
+#[repr(C)]
+struct Instance {
+    component: &'static ComponentVtbl,
+    processor: &'static ProcessorVtbl,
+    controller: &'static ControllerVtbl,
+    requirements: &'static RequirementsVtbl,
+    refs: AtomicU32,
+    shared: Arc<Shared>,
+    /// Processing-thread state (see the module docs for why this is sound).
+    engine: UnsafeCell<Engine>,
+    setup: UnsafeCell<Setup>,
+    key_active: AtomicBool,
+    /// The host's `IComponentHandler` (one reference held), or null.
+    handler: AtomicPtr<c_void>,
+    /// The latency last reported to the host.
+    reported_latency: AtomicU32,
+}
+
+const OFF_COMPONENT: usize = offset_of!(Instance, component);
+const OFF_PROCESSOR: usize = offset_of!(Instance, processor);
+const OFF_CONTROLLER: usize = offset_of!(Instance, controller);
+const OFF_REQUIREMENTS: usize = offset_of!(Instance, requirements);
+
+impl Instance {
+    fn new(shared: Arc<Shared>) -> Instance {
+        Instance {
+            component: &COMPONENT_VTBL,
+            processor: &PROCESSOR_VTBL,
+            controller: &CONTROLLER_VTBL,
+            requirements: &REQUIREMENTS_VTBL,
+            refs: AtomicU32::new(0),
+            engine: UnsafeCell::new(Engine::new(Arc::clone(&shared))),
+            setup: UnsafeCell::new(Setup { sample_rate: 48_000.0, max_block: 1024, offline: false, channels: 2, key_channels: 2 }),
+            shared,
+            key_active: AtomicBool::new(false),
+            handler: AtomicPtr::new(std::ptr::null_mut()),
+            reported_latency: AtomicU32::new(0),
+        }
+    }
+
+    fn has_key_bus(&self) -> bool {
+        self.shared.info.sidechain
+    }
+
+    fn release_handler(&self) {
+        let h = self.handler.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: a handler we hold one reference to (taken in `setComponentHandler`).
+        if let Some(v) = unsafe { vtbl::<FUnknownVtbl>(h) } {
+            // SAFETY: releasing that reference.
+            unsafe { (v.release)(h) };
+        }
+    }
+
+    /// Tells the host the latency changed (`restartComponent(kLatencyChanged)`), when it did.
+    /// Called from controller calls (the host's UI thread), never from `process`.
+    fn report_latency(&self) {
+        let now = self.shared.latency();
+        if self.reported_latency.swap(now, Ordering::AcqRel) == now {
+            return;
+        }
+        let h = self.handler.load(Ordering::Acquire);
+        // SAFETY: a handler we hold a reference to.
+        if let Some(v) = unsafe { vtbl::<IComponentHandlerVtbl>(h) } {
+            // SAFETY: a valid handler; the flag is the SDK's.
+            unsafe { (v.restart_component)(h, RESTART_LATENCY_CHANGED) };
+        }
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        self.release_handler();
+    }
+}
+
+/// The instance behind an interface pointer at field offset `OFF`.
+///
+/// # Safety
+/// `this` is a pointer this module handed out for that interface of a live instance.
+unsafe fn inst<'a, const OFF: usize>(this: *mut c_void) -> Option<&'a Instance> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's contract: `this` points `OFF` bytes into a live `Instance`.
+    unsafe { this.cast::<u8>().sub(OFF).cast::<Instance>().as_ref() }
+}
+
+unsafe extern "system" fn query<const OFF: usize>(this: *mut c_void, iid: *const Tuid, obj: *mut *mut c_void) -> TResult {
+    guard(NO_INTERFACE, || {
+        if obj.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: `obj` is writable.
+        unsafe { obj.write(std::ptr::null_mut()) };
+        // SAFETY: `this` is one of our interface pointers; `iid` 16 bytes.
+        let (Some(i), Some(iid)) = (unsafe { inst::<OFF>(this) }, unsafe { read_tuid(iid.cast()) }) else { return INVALID_ARGUMENT };
+        let base = std::ptr::from_ref(i).cast_mut().cast::<u8>();
+        let off = if iid == FUNKNOWN_IID || iid == IPLUGINBASE_IID || iid == ICOMPONENT_IID {
+            OFF_COMPONENT
+        } else if iid == IAUDIOPROCESSOR_IID {
+            OFF_PROCESSOR
+        } else if iid == IEDITCONTROLLER_IID {
+            OFF_CONTROLLER
+        } else if iid == IPROCESSCONTEXTREQUIREMENTS_IID {
+            OFF_REQUIREMENTS
+        } else {
+            return NO_INTERFACE;
+        };
+        i.refs.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: a field of the live instance; the host now holds the reference just added.
+        unsafe { obj.write(base.add(off).cast()) };
+        OK
+    })
+}
+
+unsafe extern "system" fn add_ref<const OFF: usize>(this: *mut c_void) -> u32 {
+    guard(1, || {
+        // SAFETY: one of our interface pointers.
+        unsafe { inst::<OFF>(this) }.map_or(1, |i| i.refs.fetch_add(1, Ordering::Relaxed).saturating_add(1))
+    })
+}
+
+unsafe extern "system" fn release<const OFF: usize>(this: *mut c_void) -> u32 {
+    guard(1, || {
+        // SAFETY: one of our interface pointers.
+        let Some(i) = (unsafe { inst::<OFF>(this) }) else { return 0 };
+        let left = i.refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+        if left == 0 {
+            let raw = std::ptr::from_ref(i).cast_mut();
+            // SAFETY: the last reference is gone: the object (made with `Box::into_raw`) is freed
+            // once, here.
+            drop(unsafe { Box::from_raw(raw) });
+        }
+        left
+    })
+}
+
+unsafe extern "system" fn initialize<const OFF: usize>(_this: *mut c_void, _context: *mut c_void) -> TResult {
+    OK
+}
+
+unsafe extern "system" fn terminate<const OFF: usize>(this: *mut c_void) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: one of our interface pointers.
+        if let Some(i) = unsafe { inst::<OFF>(this) } {
+            i.release_handler();
+        }
+        OK
+    })
+}
+
+// ---- IComponent ----------------------------------------------------------------------------
+
+#[repr(C)]
+struct ComponentVtbl {
+    unknown: FUnknownVtbl,
+    initialize: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+    terminate: unsafe extern "system" fn(*mut c_void) -> TResult,
+    get_controller_class_id: unsafe extern "system" fn(*mut c_void, *mut Tuid) -> TResult,
+    set_io_mode: unsafe extern "system" fn(*mut c_void, i32) -> TResult,
+    get_bus_count: unsafe extern "system" fn(*mut c_void, i32, i32) -> i32,
+    get_bus_info: unsafe extern "system" fn(*mut c_void, i32, i32, i32, *mut BusInfo) -> TResult,
+    get_routing_info: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> TResult,
+    activate_bus: unsafe extern "system" fn(*mut c_void, i32, i32, i32, u8) -> TResult,
+    set_active: unsafe extern "system" fn(*mut c_void, u8) -> TResult,
+    set_state: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+    get_state: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+}
+
+static COMPONENT_VTBL: ComponentVtbl = ComponentVtbl {
+    unknown: FUnknownVtbl { query_interface: query::<OFF_COMPONENT>, add_ref: add_ref::<OFF_COMPONENT>, release: release::<OFF_COMPONENT> },
+    initialize: initialize::<OFF_COMPONENT>,
+    terminate: terminate::<OFF_COMPONENT>,
+    get_controller_class_id,
+    set_io_mode,
+    get_bus_count,
+    get_bus_info,
+    get_routing_info,
+    activate_bus,
+    set_active,
+    set_state: component_set_state,
+    get_state: component_get_state,
+};
+
+/// Single component: there is no separate controller class.
+unsafe extern "system" fn get_controller_class_id(_this: *mut c_void, _cid: *mut Tuid) -> TResult {
+    NOT_IMPLEMENTED
+}
+
+unsafe extern "system" fn set_io_mode(_this: *mut c_void, _mode: i32) -> TResult {
+    NOT_IMPLEMENTED
+}
+
+unsafe extern "system" fn get_bus_count(this: *mut c_void, media: i32, dir: i32) -> i32 {
+    guard(0, || {
+        // SAFETY: our component pointer.
+        let Some(i) = (unsafe { inst::<OFF_COMPONENT>(this) }) else { return 0 };
+        match (media, dir) {
+            (MEDIA_AUDIO, DIR_INPUT) => 1 + i32::from(i.has_key_bus()),
+            (MEDIA_AUDIO, DIR_OUTPUT) => 1,
+            _ => 0,
+        }
+    })
+}
+
+unsafe extern "system" fn get_bus_info(this: *mut c_void, media: i32, dir: i32, index: i32, bus: *mut BusInfo) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our component pointer; the host's writable `BusInfo` (or null).
+        let (Some(i), Some(bus)) = (unsafe { inst::<OFF_COMPONENT>(this) }, unsafe { bus.as_mut() }) else { return INVALID_ARGUMENT };
+        // SAFETY: setup is only written by processing-setup calls, which the host does not run
+        // concurrently with bus queries.
+        let setup = unsafe { &*i.setup.get() };
+        let (name, bus_type, channels, flags) = match (media, dir, index) {
+            (MEDIA_AUDIO, DIR_INPUT, 0) => ("Input", BUS_MAIN, setup.channels, BUS_DEFAULT_ACTIVE),
+            (MEDIA_AUDIO, DIR_INPUT, 1) if i.has_key_bus() => ("Sidechain", BUS_AUX, setup.key_channels, 0),
+            (MEDIA_AUDIO, DIR_OUTPUT, 0) => ("Output", BUS_MAIN, setup.channels, BUS_DEFAULT_ACTIVE),
+            _ => return INVALID_ARGUMENT,
+        };
+        bus.media_type = media;
+        bus.direction = dir;
+        bus.channel_count = i32::try_from(channels).unwrap_or(2);
+        put_c16(&mut bus.name, name);
+        bus.bus_type = bus_type;
+        bus.flags = flags;
+        OK
+    })
+}
+
+unsafe extern "system" fn get_routing_info(_this: *mut c_void, _in: *mut c_void, _out: *mut c_void) -> TResult {
+    NOT_IMPLEMENTED
+}
+
+unsafe extern "system" fn activate_bus(this: *mut c_void, media: i32, dir: i32, index: i32, state: u8) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our component pointer.
+        let Some(i) = (unsafe { inst::<OFF_COMPONENT>(this) }) else { return INVALID_ARGUMENT };
+        match (media, dir, index) {
+            (MEDIA_AUDIO, DIR_INPUT, 1) if i.has_key_bus() => {
+                i.key_active.store(state != 0, Ordering::Release);
+                OK
+            }
+            (MEDIA_AUDIO, DIR_INPUT | DIR_OUTPUT, 0) => OK,
+            _ => INVALID_ARGUMENT,
+        }
+    })
+}
+
+unsafe extern "system" fn set_active(this: *mut c_void, state: u8) -> TResult {
+    // SAFETY: our component pointer.
+    let Some(i) = (unsafe { inst::<OFF_COMPONENT>(this) }) else { return INVALID_ARGUMENT };
+    // SAFETY: the processing-thread state; the host never runs `setActive` with `process` or
+    // the other setup calls.
+    let (engine, setup) = unsafe { (&mut *i.engine.get(), &*i.setup.get()) };
+    let r = guard(FALSE, || {
+        if state != 0 {
+            engine.set_offline(setup.offline);
+            if !engine.activate(setup.sample_rate, setup.max_block, setup.channels) {
+                return FALSE;
+            }
+            i.reported_latency.store(i.shared.latency(), Ordering::Release);
+        } else {
+            engine.deactivate();
+        }
+        OK
+    });
+    if r == FALSE && state != 0 {
+        engine.poison();
+    }
+    r
+}
+
+/// Reads a host stream to its end (at most the state limit).
+///
+/// # Safety
+/// `stream` is null or a live `IBStream`.
+unsafe fn read_stream(stream: *mut c_void) -> Option<Vec<u8>> {
+    // SAFETY: the caller's contract.
+    let v = unsafe { vtbl::<IBStreamVtbl>(stream) }?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let mut got: i32 = 0;
+        // SAFETY: a live stream; `chunk` is writable for its length; `got` is a local.
+        let r = unsafe { (v.read)(stream, chunk.as_mut_ptr().cast(), chunk.len() as i32, &mut got) };
+        let n = usize::try_from(got).unwrap_or(0).min(chunk.len());
+        out.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+        if r != OK || n == 0 || out.len() > (16 << 20) {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Writes `data` to a host stream.
+///
+/// # Safety
+/// `stream` is null or a live `IBStream`.
+unsafe fn write_stream(stream: *mut c_void, data: &[u8]) -> bool {
+    // SAFETY: the caller's contract.
+    let Some(v) = (unsafe { vtbl::<IBStreamVtbl>(stream) }) else { return false };
+    let mut at = 0;
+    while at < data.len() {
+        let rest = data.get(at..).unwrap_or(&[]);
+        let n = i32::try_from(rest.len()).unwrap_or(i32::MAX);
+        let mut wrote: i32 = 0;
+        // SAFETY: a live stream; `rest` is readable for `n` bytes; `wrote` is a local.
+        let r = unsafe { (v.write)(stream, rest.as_ptr().cast(), n, &mut wrote) };
+        let w = usize::try_from(wrote).unwrap_or(0);
+        if r != OK || w == 0 {
+            return false;
+        }
+        at += w;
+    }
+    true
+}
+
+/// Loads a state blob into the instance (any thread: values go through the atomics; the
+/// engine's own state is kept for its next activation).
+fn load_blob(i: &Instance, data: &[u8]) -> bool {
+    let Some(engine_state) = i.shared.load_state(data) else { return false };
+    if !i.shared.is_active() {
+        // SAFETY: inactive: no processing call is running (the host does not activate and load
+        // a state at the same time).
+        unsafe { &mut *i.engine.get() }.set_pending_engine_state(engine_state);
+    }
+    true
+}
+
+unsafe extern "system" fn component_set_state(this: *mut c_void, stream: *mut c_void) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our component pointer.
+        let Some(i) = (unsafe { inst::<OFF_COMPONENT>(this) }) else { return INVALID_ARGUMENT };
+        // SAFETY: the host's stream.
+        let Some(data) = (unsafe { read_stream(stream) }) else { return INVALID_ARGUMENT };
+        if load_blob(i, &data) { OK } else { FALSE }
+    })
+}
+
+unsafe extern "system" fn component_get_state(this: *mut c_void, stream: *mut c_void) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our component pointer.
+        let Some(i) = (unsafe { inst::<OFF_COMPONENT>(this) }) else { return INVALID_ARGUMENT };
+        let engine_state = if i.shared.is_active() {
+            Vec::new()
+        } else {
+            // SAFETY: inactive: no processing call is running.
+            unsafe { &mut *i.engine.get() }.engine_state()
+        };
+        let blob = i.shared.save_state(&engine_state);
+        // SAFETY: the host's stream.
+        if unsafe { write_stream(stream, &blob) } { OK } else { FALSE }
+    })
+}
+
+// ---- IAudioProcessor -----------------------------------------------------------------------
+
+#[repr(C)]
+struct ProcessorVtbl {
+    unknown: FUnknownVtbl,
+    set_bus_arrangements: unsafe extern "system" fn(*mut c_void, *mut Speaker, i32, *mut Speaker, i32) -> TResult,
+    get_bus_arrangement: unsafe extern "system" fn(*mut c_void, i32, i32, *mut Speaker) -> TResult,
+    can_process_sample_size: unsafe extern "system" fn(*mut c_void, i32) -> TResult,
+    get_latency_samples: unsafe extern "system" fn(*mut c_void) -> u32,
+    setup_processing: unsafe extern "system" fn(*mut c_void, *mut ProcessSetup) -> TResult,
+    set_processing: unsafe extern "system" fn(*mut c_void, u8) -> TResult,
+    process: unsafe extern "system" fn(*mut c_void, *mut ProcessData) -> TResult,
+    get_tail_samples: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+static PROCESSOR_VTBL: ProcessorVtbl = ProcessorVtbl {
+    unknown: FUnknownVtbl { query_interface: query::<OFF_PROCESSOR>, add_ref: add_ref::<OFF_PROCESSOR>, release: release::<OFF_PROCESSOR> },
+    set_bus_arrangements,
+    get_bus_arrangement,
+    can_process_sample_size,
+    get_latency_samples,
+    setup_processing,
+    set_processing,
+    process,
+    get_tail_samples,
+};
+
+fn speaker_channels(a: Speaker) -> Option<usize> {
+    match a {
+        SPEAKER_MONO => Some(1),
+        SPEAKER_STEREO => Some(2),
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn set_bus_arrangements(this: *mut c_void, ins: *mut Speaker, n_ins: i32, outs: *mut Speaker, n_outs: i32) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our processor pointer.
+        let Some(i) = (unsafe { inst::<OFF_PROCESSOR>(this) }) else { return INVALID_ARGUMENT };
+        let want_ins = 1 + usize::from(i.has_key_bus());
+        let (Ok(ni), Ok(no)) = (usize::try_from(n_ins), usize::try_from(n_outs)) else { return INVALID_ARGUMENT };
+        if ins.is_null() || outs.is_null() || ni == 0 || ni > want_ins || no != 1 {
+            return FALSE;
+        }
+        // SAFETY: the host passes `n_ins` and `n_outs` readable arrangements.
+        let (ins, outs) = unsafe { (std::slice::from_raw_parts(ins, ni), std::slice::from_raw_parts(outs, no)) };
+        let (Some(&main_in), Some(&main_out)) = (ins.first(), outs.first()) else { return FALSE };
+        let Some(ch) = speaker_channels(main_in).filter(|_| main_in == main_out) else { return FALSE };
+        let key = match ins.get(1) {
+            Some(&k) => match speaker_channels(k) {
+                Some(c) => c,
+                None => return FALSE,
+            },
+            None => 2,
+        };
+        // SAFETY: setup calls run while inactive, never with `process`.
+        let setup = unsafe { &mut *i.setup.get() };
+        setup.channels = ch;
+        setup.key_channels = key;
+        OK
+    })
+}
+
+unsafe extern "system" fn get_bus_arrangement(this: *mut c_void, dir: i32, index: i32, arr: *mut Speaker) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our processor pointer.
+        let Some(i) = (unsafe { inst::<OFF_PROCESSOR>(this) }) else { return INVALID_ARGUMENT };
+        if arr.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: setup is not written concurrently with this query.
+        let setup = unsafe { &*i.setup.get() };
+        let ch = match (dir, index) {
+            (DIR_INPUT | DIR_OUTPUT, 0) => setup.channels,
+            (DIR_INPUT, 1) if i.has_key_bus() => setup.key_channels,
+            _ => return INVALID_ARGUMENT,
+        };
+        // SAFETY: the host's writable out-pointer.
+        unsafe { arr.write(if ch == 1 { SPEAKER_MONO } else { SPEAKER_STEREO }) };
+        OK
+    })
+}
+
+unsafe extern "system" fn can_process_sample_size(_this: *mut c_void, size: i32) -> TResult {
+    if size == SAMPLE32 { OK } else { FALSE }
+}
+
+unsafe extern "system" fn get_latency_samples(this: *mut c_void) -> u32 {
+    guard(0, || {
+        // SAFETY: our processor pointer.
+        let Some(i) = (unsafe { inst::<OFF_PROCESSOR>(this) }) else { return 0 };
+        let l = i.shared.latency();
+        i.reported_latency.store(l, Ordering::Release);
+        l
+    })
+}
+
+unsafe extern "system" fn get_tail_samples(this: *mut c_void) -> u32 {
+    guard(0, || {
+        // SAFETY: our processor pointer.
+        unsafe { inst::<OFF_PROCESSOR>(this) }.map_or(0, |i| i.shared.tail())
+    })
+}
+
+unsafe extern "system" fn setup_processing(this: *mut c_void, setup: *mut ProcessSetup) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our processor pointer; the host's setup struct.
+        let (Some(i), Some(s)) = (unsafe { inst::<OFF_PROCESSOR>(this) }, unsafe { setup.as_ref() }) else { return INVALID_ARGUMENT };
+        if s.symbolic_sample_size != SAMPLE32 {
+            return FALSE;
+        }
+        // SAFETY: setup calls run while inactive, never with `process`.
+        let ours = unsafe { &mut *i.setup.get() };
+        ours.sample_rate = if s.sample_rate.is_finite() && s.sample_rate > 0.0 { s.sample_rate } else { 48_000.0 };
+        ours.max_block = usize::try_from(s.max_samples_per_block).unwrap_or(1024).clamp(1, MAX_BLOCK);
+        ours.offline = s.process_mode == MODE_OFFLINE;
+        OK
+    })
+}
+
+unsafe extern "system" fn set_processing(_this: *mut c_void, _state: u8) -> TResult {
+    OK
+}
+
+/// The host's process context as FreeDAWm's transport.
+fn transport_of(c: &ProcessContext) -> Transport {
+    let tempo = if c.state & CTX_TEMPO_VALID != 0 && c.tempo.is_finite() && c.tempo > 0.0 { c.tempo } else { 120.0 };
+    let (num, den) = if c.state & CTX_TIME_SIG_VALID != 0 {
+        (
+            u32::try_from(c.time_sig_numerator).ok().filter(|n| *n > 0).unwrap_or(4),
+            u32::try_from(c.time_sig_denominator).ok().filter(|n| *n > 0).unwrap_or(4),
+        )
+    } else {
+        (4, 4)
+    };
+    let quarters = if c.state & CTX_PROJECT_TIME_MUSIC_VALID != 0 && c.project_time_music.is_finite() { c.project_time_music } else { 0.0 };
+    let bar_start = if c.state & CTX_BAR_POSITION_VALID != 0 && c.bar_position_music.is_finite() { c.bar_position_music } else { 0.0 };
+    let bar_len = f64::from(num) * 4.0 / f64::from(den);
+    let seconds = if c.sample_rate > 0.0 { c.project_time_samples as f64 / c.sample_rate } else { 0.0 };
+    Transport {
+        playing: c.state & CTX_PLAYING != 0,
+        recording: c.state & CTX_RECORDING != 0,
+        tempo,
+        numerator: num,
+        denominator: den,
+        samples: c.project_time_samples,
+        seconds: if seconds.is_finite() { seconds } else { 0.0 },
+        quarters,
+        bar_start,
+        bar: if bar_len > 0.0 { (bar_start / bar_len).round() as i64 } else { 0 },
+    }
+}
+
+/// Channel `c` of a host bus (the last one for a higher `c`), or null.
+///
+/// # Safety
+/// `bus` is null or a valid `AudioBusBuffers` whose `buffers` holds `num_channels` pointers.
+unsafe fn bus_channel(bus: *const AudioBusBuffers, c: usize) -> *mut f32 {
+    // SAFETY: the caller's contract.
+    let Some(b) = (unsafe { bus.as_ref() }) else { return std::ptr::null_mut() };
+    let n = usize::try_from(b.num_channels).unwrap_or(0);
+    if n == 0 || b.buffers.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: index below `num_channels`.
+    unsafe { b.buffers.add(c.min(n - 1)).read() }
+}
+
+/// Queues the block's parameter changes from the host's `IParameterChanges`.
+///
+/// # Safety
+/// `changes` is null or a live `IParameterChanges`.
+unsafe fn queue_changes(shared: &Shared, engine: &mut Engine, changes: *mut c_void) {
+    // SAFETY: the caller's contract.
+    let Some(v) = (unsafe { vtbl::<IParameterChangesVtbl>(changes) }) else { return };
+    // SAFETY: a live object.
+    let count = unsafe { (v.get_parameter_count)(changes) }.clamp(0, 4096);
+    for q in 0..count {
+        // SAFETY: index below the count.
+        let queue = unsafe { (v.get_parameter_data)(changes, q) };
+        // SAFETY: a queue the host gave (or null).
+        let Some(qv) = (unsafe { vtbl::<IParamValueQueueVtbl>(queue) }) else { continue };
+        // SAFETY: a live queue.
+        let Some(index) = shared.index_of(unsafe { (qv.get_parameter_id)(queue) }) else { continue };
+        // SAFETY: a live queue.
+        let points = unsafe { (qv.get_point_count)(queue) }.clamp(0, 4096);
+        for p in 0..points {
+            let (mut offset, mut value) = (0i32, 0f64);
+            // SAFETY: index below the count; the out-values are locals.
+            if unsafe { (qv.get_point)(queue, p, &mut offset, &mut value) } == OK {
+                engine.queue_change(u32::try_from(offset).unwrap_or(0), index, shared.plain(index, value));
+            }
+        }
+    }
+}
+
+/// Fills `frames` samples of every channel of a host bus with zeros.
+///
+/// # Safety
+/// `bus` is null or a valid bus whose channels hold `frames` writable samples.
+unsafe fn silence(bus: *const AudioBusBuffers, channels: usize, frames: usize) {
+    for c in 0..channels {
+        // SAFETY: the caller's contract.
+        let dst = unsafe { bus_channel(bus, c) };
+        if !dst.is_null() {
+            // SAFETY: `frames` samples of a host channel.
+            unsafe { std::slice::from_raw_parts_mut(dst, frames) }.fill(0.0);
+        }
+    }
+}
+
+unsafe extern "system" fn process(this: *mut c_void, data: *mut ProcessData) -> TResult {
+    // SAFETY: our processor pointer.
+    let Some(i) = (unsafe { inst::<OFF_PROCESSOR>(this) }) else { return INVALID_ARGUMENT };
+    // SAFETY: the processing thread's state; `process` never runs with the setup calls.
+    let engine = unsafe { &mut *i.engine.get() };
+    // SAFETY: the host's process data (or null).
+    let Some(d) = (unsafe { data.as_mut() }) else { return INVALID_ARGUMENT };
+    let frames = usize::try_from(d.num_samples).unwrap_or(0);
+    let main_out = if d.num_outputs > 0 { d.outputs } else { std::ptr::null_mut() };
+    // SAFETY: the host's buses (or null).
+    let out_ch = unsafe { main_out.as_ref() }.map_or(0, |b| usize::try_from(b.num_channels).unwrap_or(0));
+    let r = guard(Err(()), || {
+        // SAFETY: the host's parameter changes for this block.
+        unsafe { queue_changes(&i.shared, engine, d.input_parameter_changes) };
+        // SAFETY: the host's process context (or null).
+        if let Some(c) = unsafe { d.process_context.as_ref() } {
+            engine.set_transport(&transport_of(c));
+        }
+        let ch = engine.channels();
+        let main_in = if d.num_inputs > 0 { d.inputs } else { std::ptr::null_mut() };
+        let key_in = if d.num_inputs > 1 && i.key_active.load(Ordering::Acquire) && !d.inputs.is_null() {
+            // SAFETY: `num_inputs` > 1 buses.
+            unsafe { d.inputs.add(1) }
+        } else {
+            std::ptr::null_mut()
+        };
+        if frames == 0 || !engine.is_active() {
+            // A parameter flush (or nothing to run): apply the changes.
+            engine.run(0, false, true);
+        }
+        let mb = engine.max_block().max(1);
+        let mut start = 0;
+        while start < frames && engine.is_active() {
+            let n = (frames - start).min(mb);
+            for c in 0..ch {
+                // SAFETY: the host's input bus; its channels hold `frames` samples.
+                let src = unsafe { bus_channel(main_in, c) };
+                if let Some(dst) = engine.input_mut(c).and_then(|s| s.get_mut(..n)) {
+                    if src.is_null() {
+                        dst.fill(0.0);
+                    } else {
+                        // SAFETY: `start + n` <= `frames` samples of a host channel; our buffer is
+                        // a different allocation.
+                        dst.copy_from_slice(unsafe { std::slice::from_raw_parts(src.add(start), n) });
+                    }
+                }
+            }
+            // SAFETY: the host's sidechain bus (or null).
+            let has_key = !key_in.is_null() && !unsafe { bus_channel(key_in, 0) }.is_null();
+            if has_key {
+                for c in 0..ch {
+                    // SAFETY: the host's sidechain bus, `frames` samples per channel.
+                    let src = unsafe { bus_channel(key_in, c) };
+                    if let (Some(dst), false) = (engine.key_mut(c).and_then(|s| s.get_mut(..n)), src.is_null()) {
+                        // SAFETY: as above.
+                        dst.copy_from_slice(unsafe { std::slice::from_raw_parts(src.add(start), n) });
+                    }
+                }
+            }
+            engine.run(n, has_key, start + n >= frames);
+            for c in 0..out_ch {
+                // SAFETY: the host's output bus (`out_ch` channels).
+                let dst = unsafe { bus_channel(main_out, c) };
+                if let (Some(src), false) = (engine.output(c.min(ch.saturating_sub(1))).and_then(|s| s.get(..n)), dst.is_null()) {
+                    // SAFETY: `start + n` <= `frames` samples of a host channel, written after
+                    // every read of the input (which may be the same memory).
+                    unsafe { std::slice::from_raw_parts_mut(dst.add(start), n) }.copy_from_slice(src);
+                }
+            }
+            start += n;
+        }
+        if !engine.is_active() {
+            // SAFETY: the host's output bus.
+            unsafe { silence(main_out, out_ch, frames) };
+        }
+        // SAFETY: the host's output bus.
+        if let Some(b) = unsafe { main_out.as_mut() } {
+            b.silence_flags = 0;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => OK,
+        Err(()) => {
+            engine.poison();
+            // SAFETY: the host's output bus.
+            unsafe { silence(main_out, out_ch, frames) };
+            FALSE
+        }
+    }
+}
+
+// ---- IEditController -----------------------------------------------------------------------
+
+#[repr(C)]
+struct ControllerVtbl {
+    unknown: FUnknownVtbl,
+    initialize: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+    terminate: unsafe extern "system" fn(*mut c_void) -> TResult,
+    set_component_state: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+    set_state: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+    get_state: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+    get_parameter_count: unsafe extern "system" fn(*mut c_void) -> i32,
+    get_parameter_info: unsafe extern "system" fn(*mut c_void, i32, *mut ParameterInfo) -> TResult,
+    get_param_string_by_value: unsafe extern "system" fn(*mut c_void, ParamId, f64, *mut u16) -> TResult,
+    get_param_value_by_string: unsafe extern "system" fn(*mut c_void, ParamId, *const u16, *mut f64) -> TResult,
+    normalized_param_to_plain: unsafe extern "system" fn(*mut c_void, ParamId, f64) -> f64,
+    plain_param_to_normalized: unsafe extern "system" fn(*mut c_void, ParamId, f64) -> f64,
+    get_param_normalized: unsafe extern "system" fn(*mut c_void, ParamId) -> f64,
+    set_param_normalized: unsafe extern "system" fn(*mut c_void, ParamId, f64) -> TResult,
+    set_component_handler: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+    create_view: unsafe extern "system" fn(*mut c_void, *const c_char) -> *mut c_void,
+}
+
+static CONTROLLER_VTBL: ControllerVtbl = ControllerVtbl {
+    unknown: FUnknownVtbl { query_interface: query::<OFF_CONTROLLER>, add_ref: add_ref::<OFF_CONTROLLER>, release: release::<OFF_CONTROLLER> },
+    initialize: initialize::<OFF_CONTROLLER>,
+    terminate: terminate::<OFF_CONTROLLER>,
+    set_component_state: controller_set_component_state,
+    set_state: controller_set_state,
+    get_state: controller_get_state,
+    get_parameter_count,
+    get_parameter_info,
+    get_param_string_by_value,
+    get_param_value_by_string,
+    normalized_param_to_plain,
+    plain_param_to_normalized,
+    get_param_normalized,
+    set_param_normalized,
+    set_component_handler,
+    create_view,
+};
+
+/// The component's state handed to the controller: the same object holds the values already,
+/// so this only loads a state that differs from the current one.
+unsafe extern "system" fn controller_set_component_state(this: *mut c_void, stream: *mut c_void) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our controller pointer.
+        let Some(i) = (unsafe { inst::<OFF_CONTROLLER>(this) }) else { return INVALID_ARGUMENT };
+        // SAFETY: the host's stream.
+        let Some(data) = (unsafe { read_stream(stream) }) else { return INVALID_ARGUMENT };
+        let same = i.shared.save_state(&[]);
+        if data.get(..same.len().saturating_sub(4)) != same.get(..same.len().saturating_sub(4)) {
+            load_blob(i, &data);
+        }
+        OK
+    })
+}
+
+/// The controller keeps no state of its own (no editor yet).
+unsafe extern "system" fn controller_set_state(_this: *mut c_void, _stream: *mut c_void) -> TResult {
+    OK
+}
+
+unsafe extern "system" fn controller_get_state(_this: *mut c_void, _stream: *mut c_void) -> TResult {
+    OK
+}
+
+unsafe extern "system" fn get_parameter_count(this: *mut c_void) -> i32 {
+    guard(0, || {
+        // SAFETY: our controller pointer.
+        unsafe { inst::<OFF_CONTROLLER>(this) }.map_or(0, |i| i32::try_from(i.shared.count()).unwrap_or(0))
+    })
+}
+
+unsafe extern "system" fn get_parameter_info(this: *mut c_void, index: i32, info: *mut ParameterInfo) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our controller pointer; the host's writable struct.
+        let (Some(i), Some(info)) = (unsafe { inst::<OFF_CONTROLLER>(this) }, unsafe { info.as_mut() }) else { return INVALID_ARGUMENT };
+        let Ok(idx) = usize::try_from(index) else { return INVALID_ARGUMENT };
+        let (Some(p), Some(id)) = (i.shared.param(idx), i.shared.id_at(idx)) else { return INVALID_ARGUMENT };
+        info.id = id;
+        put_c16(&mut info.title, p.name);
+        put_c16(&mut info.short_title, p.name);
+        put_c16(&mut info.units, i.shared.units(idx));
+        info.step_count = i.shared.step_count(idx);
+        info.default_normalized_value = i.shared.normalized(idx, f64::from(p.default));
+        info.unit_id = 0;
+        let mut flags = PARAM_CAN_AUTOMATE;
+        if p.unit == soundcraft_dsp::Unit::Choice {
+            flags |= PARAM_IS_LIST;
+        }
+        if i.shared.bypass_index() == Some(idx) {
+            flags |= PARAM_IS_BYPASS;
+        }
+        info.flags = flags;
+        OK
+    })
+}
+
+unsafe extern "system" fn get_param_string_by_value(this: *mut c_void, id: ParamId, normalized: f64, out: *mut u16) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our controller pointer.
+        let Some(i) = (unsafe { inst::<OFF_CONTROLLER>(this) }) else { return INVALID_ARGUMENT };
+        let Some(idx) = i.shared.index_of(id) else { return INVALID_ARGUMENT };
+        if out.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let text = i.shared.text(idx, i.shared.plain(idx, normalized));
+        // SAFETY: `String128`: the host's 128 writable UTF-16 units.
+        put_c16(unsafe { std::slice::from_raw_parts_mut(out, 128) }, &text);
+        OK
+    })
+}
+
+unsafe extern "system" fn get_param_value_by_string(this: *mut c_void, id: ParamId, text: *const u16, out: *mut f64) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our controller pointer.
+        let Some(i) = (unsafe { inst::<OFF_CONTROLLER>(this) }) else { return INVALID_ARGUMENT };
+        let Some(idx) = i.shared.index_of(id) else { return INVALID_ARGUMENT };
+        if text.is_null() || out.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let mut units = Vec::new();
+        while units.len() < 1024 {
+            // SAFETY: a NUL-terminated UTF-16 string from the host, read up to its NUL.
+            let u = unsafe { text.add(units.len()).read() };
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+        }
+        let s = String::from_utf16_lossy(&units);
+        let Some(v) = i.shared.parse(idx, &s) else { return FALSE };
+        // SAFETY: the host's writable out-value.
+        unsafe { out.write(i.shared.normalized(idx, f64::from(v))) };
+        OK
+    })
+}
+
+unsafe extern "system" fn normalized_param_to_plain(this: *mut c_void, id: ParamId, normalized: f64) -> f64 {
+    guard(0.0, || {
+        // SAFETY: our controller pointer.
+        let Some(i) = (unsafe { inst::<OFF_CONTROLLER>(this) }) else { return 0.0 };
+        i.shared.index_of(id).map_or(normalized, |idx| f64::from(i.shared.plain(idx, normalized)))
+    })
+}
+
+unsafe extern "system" fn plain_param_to_normalized(this: *mut c_void, id: ParamId, plain: f64) -> f64 {
+    guard(0.0, || {
+        // SAFETY: our controller pointer.
+        let Some(i) = (unsafe { inst::<OFF_CONTROLLER>(this) }) else { return 0.0 };
+        i.shared.index_of(id).map_or(plain, |idx| i.shared.normalized(idx, plain))
+    })
+}
+
+unsafe extern "system" fn get_param_normalized(this: *mut c_void, id: ParamId) -> f64 {
+    guard(0.0, || {
+        // SAFETY: our controller pointer.
+        let Some(i) = (unsafe { inst::<OFF_CONTROLLER>(this) }) else { return 0.0 };
+        i.shared.index_of(id).map_or(0.0, |idx| i.shared.normalized(idx, f64::from(i.shared.value(idx))))
+    })
+}
+
+/// The controller's value (the host's generic editor, its automation display, and what
+/// `getState` saves). While processing, the audio follows the processor's parameter changes,
+/// which the host sends alongside (a late UI echo of an automated value never pulls the audio
+/// back); while inactive the engine takes the value at its next activation. Also where a latency
+/// change is reported (a host UI-thread call).
+unsafe extern "system" fn set_param_normalized(this: *mut c_void, id: ParamId, value: f64) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our controller pointer.
+        let Some(i) = (unsafe { inst::<OFF_CONTROLLER>(this) }) else { return INVALID_ARGUMENT };
+        let Some(idx) = i.shared.index_of(id) else { return INVALID_ARGUMENT };
+        let plain = i.shared.plain(idx, value);
+        if i.shared.is_active() {
+            i.shared.store(idx, plain);
+        } else {
+            i.shared.set_from_outside(idx, plain);
+        }
+        i.report_latency();
+        OK
+    })
+}
+
+unsafe extern "system" fn set_component_handler(this: *mut c_void, handler: *mut c_void) -> TResult {
+    guard(FALSE, || {
+        // SAFETY: our controller pointer.
+        let Some(i) = (unsafe { inst::<OFF_CONTROLLER>(this) }) else { return INVALID_ARGUMENT };
+        // SAFETY: the host's handler (or null): we keep one reference.
+        if let Some(v) = unsafe { vtbl::<FUnknownVtbl>(handler) } {
+            // SAFETY: a live handler.
+            unsafe { (v.add_ref)(handler) };
+        }
+        let old = i.handler.swap(handler, Ordering::AcqRel);
+        // SAFETY: the previous handler we held a reference to.
+        if let Some(v) = unsafe { vtbl::<FUnknownVtbl>(old) } {
+            // SAFETY: releasing that reference.
+            unsafe { (v.release)(old) };
+        }
+        OK
+    })
+}
+
+/// No editor yet: hosts show their generic parameter editor.
+unsafe extern "system" fn create_view(_this: *mut c_void, _name: *const c_char) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+// ---- IProcessContextRequirements -----------------------------------------------------------
+
+#[repr(C)]
+struct RequirementsVtbl {
+    unknown: FUnknownVtbl,
+    get_process_context_requirements: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+static REQUIREMENTS_VTBL: RequirementsVtbl = RequirementsVtbl {
+    unknown: FUnknownVtbl { query_interface: query::<OFF_REQUIREMENTS>, add_ref: add_ref::<OFF_REQUIREMENTS>, release: release::<OFF_REQUIREMENTS> },
+    get_process_context_requirements,
+};
+
+/// What the transport (`Transport`) is made from: tempo, time signature, play state, position.
+unsafe extern "system" fn get_process_context_requirements(_this: *mut c_void) -> u32 {
+    NEED_TEMPO | NEED_TIME_SIGNATURE | NEED_TRANSPORT_STATE | NEED_PROJECT_TIME_MUSIC | NEED_BAR_POSITION_MUSIC
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_ids_follow_the_documented_scheme() {
+        assert_eq!(FUNKNOWN_IID, [0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        assert_eq!(class_tuid(&crate::EXPORTS[0]), crate::ids::tuid(crate::ids::class_words("fs_comp")));
+    }
+
+    #[test]
+    fn struct_sizes_match_the_sdk() {
+        assert_eq!(std::mem::size_of::<PClassInfo>(), 16 + 4 + 32 + 64);
+        assert_eq!(std::mem::size_of::<PClassInfo2>(), 16 + 4 + 32 + 64 + 4 + 128 + 64 * 3);
+        assert_eq!(std::mem::size_of::<ParameterInfo>(), 4 + 3 * 256 + 4 + 8 + 4 + 4);
+        assert_eq!(std::mem::size_of::<BusInfo>(), 12 + 256 + 8);
+        assert_eq!(std::mem::size_of::<ProcessSetup>(), 24);
+        assert_eq!(std::mem::size_of::<AudioBusBuffers>(), 24);
+        assert_eq!(std::mem::size_of::<ProcessData>(), 24 + 7 * 8);
+    }
+}

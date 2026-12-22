@@ -1,0 +1,37 @@
+[package]
+name = "soundcraft-plugin-export"
+description = "FreeDAWm FireStation plug-ins exported as VST3 and CLAP plug-ins: one binary, hand-written plug-in side (an isolated unsafe FFI crate)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# The cdylib is the plug-in binary (`cargo xtask plugins` lays it out as the .vst3 and .clap
+# bundles); the rlib lets the tests reach the ids and the shared core.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soundcraft-dsp.workspace = true
+soundcraft-sysmem.workspace = true
+clap-sys = "0.5"
+
+[dev-dependencies]
+soundcraft-vst3-host.workspace = true
+soundcraft-clap-host.workspace = true
+soundcraft-audio-io.workspace = true
+
+# The isolated unsafe helper crate (craftrules never-crash), like soundcraft-vst3-host: this crate
+# opts out of the workspace `unsafe_code = "forbid"` for itself only. It denies unsafe everywhere
+# and allows it solely on the two format modules (`src/vst3.rs`, `src/clap.rs`). The rest mirrors
+# `[workspace.lints]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
