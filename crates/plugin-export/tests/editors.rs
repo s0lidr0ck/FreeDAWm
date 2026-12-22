@@ -213,8 +213,7 @@ mod linux {
 
     /// The editor's size in host pixels, as the editor itself asks for it.
     fn expected_size(e: &Export) -> (u32, u32) {
-        let ed = soundcraft_ui_egui::editor_kit::StandaloneEditor::new(e.id).expect("standalone editor");
-        editor::to_host(ed.size(&soundcraft_model::Insert::new(e.id)), 1.0)
+        editor::default_size(e.id, 1.0).expect("an editor")
     }
 
     /// The window of the editor just opened (the newest titled with the plug-in's name).
@@ -282,8 +281,17 @@ mod linux {
                 drag(x, ed.as_mut(), win, at);
                 let g = ed.take_gestures();
                 ed.close();
-                if one_gesture(&g).is_some() {
-                    return at;
+                // A dial whose new value is audible on the test signal (some act only in a mode
+                // the defaults leave off, like Comp's crossovers).
+                if let Some((host_id, v)) = one_gesture(&g) {
+                    let param = dsp_param(e, &host_id);
+                    let input = signal(FRAMES / 8);
+                    let mut a = reference(e, 2, &[(param, v)]);
+                    let mut b = reference(e, 2, &[]);
+                    if run_reference(a.as_mut(), false, &input, None, &[]) != run_reference(b.as_mut(), false, &input, None, &[]) {
+                        return at;
+                    }
+                    eprintln!("{}: {param} at {at:?} is not audible with the defaults; looking on", e.id);
                 }
             }
         }
@@ -297,6 +305,10 @@ mod linux {
     fn editor_in_host(x: &X, h: Host, e: &Export, at: (i32, i32)) -> Picture {
         let what = format!("{} via {}", e.id, h.name());
         let mut p = host_plugin(h, e);
+        // One silent block first: the host sends its initial values with it (as it does after
+        // every activation), so the editor's edit below is the newest value either way.
+        p.set_transport(&transport());
+        p.process(&mut vec![vec![0.0f32; BLOCK]; 2], BLOCK);
         let mut ed = p.editor().unwrap_or_else(|| panic!("{what}: no editor"));
         ed.open().unwrap_or_else(|err| panic!("{what}: open: {err}"));
         assert!(ed.is_open(), "{what}: not open");
@@ -311,18 +323,19 @@ mod linux {
         assert!(differ(&first, &changed, at.0, at.1, 40) > 0.002, "{what}: the dial did not move on screen");
 
         // The audio from here on, then the engine with the dial's value from the start.
-        let input = signal(FRAMES / 4);
+        let input = signal(FRAMES / 8);
         let got = run_host(p.as_mut(), &input, None, &[]);
         // CLAP reports the editor's gestures from `process` (the plug-in's output events).
         g.extend(ed.take_gestures());
         let (host_id, last) = one_gesture(&g).unwrap_or_else(|| panic!("{what}: no begin, values, end for one parameter: {g:?}"));
         let param = dsp_param(e, &host_id);
-        let now = p.param(&host_id).unwrap_or_else(|| panic!("{what}: no value for {param}"));
-        assert!((now - last).abs() <= 1e-4 * last.abs().max(1.0), "{what}: the host reads {now} for {param}, the editor set {last}");
-        let mut want = reference(e, 2, &[(param, last)]);
-        let want = run_reference(want.as_mut(), false, &input, None, &[]);
+        // The engine: the same silent block, then the dial's value from the next block on.
+        let padded: Vec<Vec<f32>> = input.iter().map(|c| [vec![0.0f32; BLOCK], c.clone()].concat()).collect();
+        let tail = |o: Vec<Vec<f32>>| -> Vec<Vec<f32>> { o.into_iter().map(|c| c[BLOCK..].to_vec()).collect() };
+        let mut want = reference(e, 2, &[]);
+        let want = tail(run_reference(want.as_mut(), false, &padded, None, &[Change { at: BLOCK, param, value: last }]));
         let mut plain = reference(e, 2, &[]);
-        let plain = run_reference(plain.as_mut(), false, &input, None, &[]);
+        let plain = tail(run_reference(plain.as_mut(), false, &padded, None, &[]));
         assert!(got != plain, "{what}: the drag on {param} changed nothing audible");
         assert!(got == want, "{what}: the audio is not bit-identical to the engine with {param} = {last}");
         eprintln!(

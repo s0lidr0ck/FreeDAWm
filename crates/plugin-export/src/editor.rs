@@ -80,6 +80,15 @@ pub fn wanted_size(shared: &Shared, scale: f32) -> Option<(u32, u32)> {
     Some(to_host(ed.size(&snapshot(shared)), scale))
 }
 
+/// The size a fresh instance's editor opens at (default parameters), in host units at `scale`.
+pub fn default_size(id: &str, scale: f32) -> Option<(u32, u32)> {
+    if !has_editor(id) {
+        return None;
+    }
+    let ed = StandaloneEditor::new(id)?;
+    Some(to_host(ed.size(&Insert::new(id)), scale))
+}
+
 /// FreeDAWm's plug-in preset folder: `Presets` in its settings folder (`$FREEDAWM_CONFIG_DIR`
 /// when set, else the platform's per-user one), as the app's Library keeps it.
 pub fn preset_root() -> Option<PathBuf> {

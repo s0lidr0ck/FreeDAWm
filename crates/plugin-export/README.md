@@ -52,10 +52,13 @@ Then rescan plug-ins in your DAW. They appear under the vendor "FreeDAWm".
 Good to know
 ------------
 
-- No custom window yet: your DAW shows its own generic controls for every parameter.
+- Comp, Delay, Dist, Twine and Amp open the same editor window as in FreeDAWm. The others
+  show your DAW's own generic controls for now.
+- Your user presets are saved in FreeDAWm's preset folder, so they show up in FreeDAWm too.
+- Amp's "Load IR" file picker is not available in the plug-in yet.
+- On Linux the editors need a working OpenGL/Vulkan driver (Mesa is fine).
 - Each plug-in has a Bypass parameter, which DAWs use as their bypass switch.
 - Comp has a sidechain input: route a track to it in your DAW to key the compressor from it.
 - Delay, Filter, Reverb (pre-delay), Mod and Swale follow your DAW's tempo when synced.
-- Meters and analysis displays of the FreeDAWm editors (Manners, Sift, Transient, Vint) are
-  not shown: they need the custom window.
+- Meters and analysis displays of Manners, Sift, Transient and Vint come with their editors.
 - Projects save every parameter; reopening a project restores the exact sound.

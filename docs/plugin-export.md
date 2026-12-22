@@ -13,9 +13,9 @@ have no ties to a FreeDAWm session: **Sat** (`fs_sat`), **Tape** (`fs_tape`), **
 
 The plug-in side of both formats is written here by hand: no plug-in framework, no SDK files.
 The VST3 interfaces are declared in `src/vst3.rs` from the SDK's documented ABI; CLAP uses the
-`clap-sys` bindings FreeDAWm's CLAP host already uses. There is **no editor window yet**: hosts
-show their generic parameter controls (an editor separated from the app can plug in later via
-`IEditController::createView` / the CLAP `gui` extension).
+`clap-sys` bindings FreeDAWm's CLAP host already uses. The pilot five open **FreeDAWm's own
+editors** inside the DAW (see [Editors](#editors)); the others show the host's generic
+parameter controls until their editor is wired (one line each, `EDITORS` in `src/editor.rs`).
 
 ## Building
 
@@ -141,12 +141,57 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   `set_loop` or `extra_outputs`). Tempo sync (Delay, Filter, Reverb's pre-delay, Mod, Swale)
   comes from the host's transport. What does not carry over is display only: the meters and
   analysis curves Manners, Sift, Transient and Vint hand to their FreeDAWm editors
-  (`Plugin::analysis`) are not shown, as there is no editor; the sound is the same.
+  (`Plugin::analysis`) are not shown until those editors are wired; the sound is the same.
 - **Amp's cabinets** work standalone: two of the app's impulse responses
   (`assets/amp-irs`, attributed in `ATTRIBUTION.md`) are compiled into the binary (`src/irs.rs`):
   the Fender Twin response for the four Fender-style amps and the Marshall response for the
   others. The app, by contrast, gives Amp no IR until the user picks one, so with the cabinet set
   to "IR" the plug-in sounds like the app with that IR loaded, and "Built-in" like the app.
+
+## Editors
+
+The editors are the app's own FireStation editors (`soundcraft_ui_egui::editor_kit`, drawn by
+`StandaloneEditor` against the `EditorHost` trait), shown in the host's window by
+`soundcraft-plugin-window` (egui on wgpu in an X11 / Win32 / Cocoa child window). They are the
+`editor` cargo feature (on by default; `xtask` builds without it, as it reads only the export
+table). Everything that touches ui-egui is `src/editor.rs`, so moving to a lighter editor
+crate is a dependency switch there.
+
+- **Which plug-ins**: `EDITORS` in `src/editor.rs` (Comp, Delay, Dist, Twine, Amp). Adding one
+  whose editor is on `EditorHost` is one line there; the others return no view (VST3
+  `createView` gives null, CLAP has no `gui` extension) and hosts show generic controls.
+- **VST3**: `IEditController::createView("editor")` returns an `IPlugView` (with
+  `IPlugViewContentScaleSupport`): `attached` with the platform's parent (`HWND`, `NSView`,
+  `X11EmbedWindowID`), `removed`, `getSize`/`onSize`/`checkSizeConstraint` (the editor's own
+  size; `canResize` is false, an editor whose size follows a parameter, as Dist's does, asks
+  through `IPlugFrame::resizeView`), `setContentScaleFactor` (Windows/Linux; macOS uses points).
+  On Linux the view needs the frame's `IRunLoop`: it registers a 16 ms timer and the window's
+  X connection fd and draws from them (no thread of its own, as hosts require).
+- **CLAP**: `clap.gui`, embedded only (`is_api_supported` true for the platform's API with
+  `is_floating` false), `set_parent`, `set_scale` (not on macOS), `get_size`,
+  `can_resize` false, `adjust_size`/`set_size` to the editor's size, `show`/`hide`. On Linux it
+  uses the host's `clap.timer-support` and `clap.posix-fd-support` (without timer support the
+  window draws from a thread of its own).
+- **Edits**: a dial drag is a gesture. VST3: `IComponentHandler::beginEdit` / `performEdit` /
+  `endEdit` (normalized) and `IComponentHandler2::setDirty`. CLAP: `CLAP_EVENT_PARAM_GESTURE_BEGIN`,
+  `CLAP_EVENT_PARAM_VALUE`, `CLAP_EVENT_PARAM_GESTURE_END` from a lock-free queue (editor →
+  `process` or `params.flush`), with `request_flush`. The engine gets the value from the shared
+  parameter store (atomics), read at the next block start: the audio thread never locks or
+  allocates for it. Host automation and host-side changes land in the same store and the editor
+  reads it every frame, so dials follow automation.
+- **Meters, readouts and analysis** are published by the audio thread through atomics (running
+  peaks, gain reduction, the engine's readouts) and the engine's own lock-free `Analysis`
+  handle, the same values FreeDAWm's editors read.
+- **Presets**: factory presets as in the app; user presets in FreeDAWm's own preset folder
+  (`Presets/<plug-in>` under `$FREEDAWM_CONFIG_DIR`, else `~/.config/freedawm`,
+  `~/Library/Application Support/FreeDAWm`, `%APPDATA%\FreeDAWm`), the same files, so presets
+  are shared with the app. The current preset name, the editor's state and memory slots are kept
+  in the plug-in state (an `FDUI` trailer after the engine state; older states load).
+- **Not in the plug-in (yet)**: file dialogs (Amp's "Load IR" says so in the editor's status
+  line), editor actions that need a FreeDAWm session, and the editor size/scale are not saved
+  (the host's scale is applied on open).
+- **Cost**: see the size table in the pull request / report; ui-egui currently links its whole
+  dependency tree into the plug-in (a lighter editor crate is being split out).
 
 ## Tests
 
@@ -159,6 +204,13 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   ranges, defaults, units, labels), and output **bit-identical** to the engine run directly on a
   drum-and-chord signal: defaults, every parameter set plus automation at mid-block offsets,
   state saved and loaded into a new instance, Comp's sidechain, VST3 mono, latency and tail.
+- `tests/editors.rs` (needs an X server or `Xvfb`, and Mesa's lavapipe/llvmpipe): FreeDAWm's
+  VST3 host and CLAP host open each pilot editor in an X11 parent window; the window is the
+  editor's size and shows the drawn editor, the same picture in both formats; an XTEST drag on
+  a dial reaches the host as gesture begin, values, end and the audio after it is bit-identical
+  to the engine run with the dial's new value; host automation redraws the dial and setting it
+  back restores it; 20 open/close cycles per host; three editors open at once, a drag reaching
+  only its own plug-in; the other plug-ins offer no editor.
 - `tests/single.rs`: builds `FreeDAWm Comp` alone (`FREEDAWM_PLUGIN_EXPORT=fs_comp`, a nested
   cargo build, about a minute and a half), checks it lists only Comp under the bundle's ids and
   sounds the same, then loads the bundle into the same process and runs both side by side.

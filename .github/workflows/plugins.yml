@@ -15,6 +15,7 @@ on:
     paths:
       - 'crates/plugin-export/**'
       - 'crates/plugin-window/**'
+      - 'crates/ui-egui/**'
       - 'xtask/src/plugins.rs'
       - '.github/workflows/plugins.yml'
 
