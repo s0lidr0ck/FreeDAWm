@@ -22,7 +22,8 @@ use clap_sys::events::{
 use clap_sys::ext::audio_ports::{CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_STEREO, clap_audio_port_info, clap_plugin_audio_ports};
 use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_plugin_latency};
 use clap_sys::ext::params::{
-    CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_BYPASS, CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_STEPPED, clap_param_info, clap_plugin_params,
+    CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_BYPASS, CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_STEPPED, CLAP_PARAM_RESCAN_TEXT,
+    CLAP_PARAM_RESCAN_VALUES, clap_host_params, clap_param_info, clap_plugin_params,
 };
 use clap_sys::ext::render::{CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, clap_plugin_render, clap_plugin_render_mode};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
@@ -239,6 +240,19 @@ impl Instance {
         if let Some(f) = unsafe { self.host.as_ref() }.and_then(|h| h.request_restart) {
             // SAFETY: as above.
             unsafe { f(self.host) };
+        }
+    }
+
+    /// Tells the host every parameter value changed (main thread: after a state load).
+    fn rescan_values(&self) {
+        // SAFETY: the host outlives its plug-ins; `get_extension` is callable from the main thread.
+        let Some(get) = unsafe { self.host.as_ref() }.and_then(|h| h.get_extension) else { return };
+        // SAFETY: as above; the id is a NUL-terminated constant.
+        let ext = unsafe { get(self.host, CLAP_EXT_PARAMS.as_ptr()) }.cast::<clap_host_params>();
+        // SAFETY: the host's params extension (or null), valid as long as the host.
+        if let Some(rescan) = unsafe { ext.as_ref() }.and_then(|e| e.rescan) {
+            // SAFETY: main thread, as the extension requires.
+            unsafe { rescan(self.host, CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_TEXT) };
         }
     }
 }
@@ -680,6 +694,7 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
             // SAFETY: inactive: no audio-thread call runs.
             unsafe { i.engine() }.set_pending_engine_state(engine_state);
         }
+        i.rescan_values();
         true
     })
 }

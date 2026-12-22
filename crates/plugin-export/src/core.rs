@@ -251,18 +251,39 @@ impl Shared {
         }
         let x = first_number(t)?;
         if p.display.is_some() {
-            // The value whose text shows the number closest to the one typed.
-            let mut best: Option<(f64, f32)> = None;
-            for k in 0..=2000 {
-                let v = self.plain_f64(index, f64::from(k) / 2000.0) as f32;
-                if let Some(shown) = first_number(&p.format(v)) {
-                    let err = (shown - x).abs();
-                    if best.is_none_or(|(e, _)| err < e) {
-                        best = Some((err, v));
-                    }
+            // The value whose text shows the number closest to the one typed: a coarse pass over
+            // the travel, then a fine one around the best step, which stops at a value that shows
+            // exactly the text typed (so text -> value -> text gives the same text back).
+            const COARSE: u32 = 2000;
+            const FINE: u32 = 1000;
+            let shown_err = |n: f64| -> Option<(f64, f32)> {
+                let v = self.plain_f64(index, n) as f32;
+                first_number(&p.format(v)).map(|shown| ((shown - x).abs(), v))
+            };
+            let mut best: Option<(f64, f32, u32)> = None;
+            for k in 0..=COARSE {
+                if let Some((err, v)) = shown_err(f64::from(k) / f64::from(COARSE))
+                    && best.is_none_or(|(e, _, _)| err < e)
+                {
+                    best = Some((err, v, k));
                 }
             }
-            return best.map(|(_, v)| p.clamp(v));
+            let (mut err, mut value, k) = best?;
+            let lo = f64::from(k.saturating_sub(1)) / f64::from(COARSE);
+            let hi = f64::from((k + 1).min(COARSE)) / f64::from(COARSE);
+            for j in 0..=FINE {
+                let n = lo + (hi - lo) * f64::from(j) / f64::from(FINE);
+                let v = self.plain_f64(index, n) as f32;
+                if p.format(v) == t {
+                    return Some(p.clamp(v));
+                }
+                if let Some((e, v)) = shown_err(n)
+                    && e < err
+                {
+                    (err, value) = (e, v);
+                }
+            }
+            return Some(p.clamp(value));
         }
         let scale = match p.unit {
             Unit::Hz if lower.contains("khz") || lower.trim_end().ends_with('k') => 1000.0,
@@ -644,10 +665,24 @@ impl Engine {
             } else {
                 dsp.process(&mut self.work, len);
             }
+            // A NaN or infinity never reaches the host's mix (it would poison it, as FreeDAWm's own
+            // output stage also guards against): such samples go out as silence and the engine is
+            // reset so it can recover. Finite output passes untouched, to the bit.
+            let mut poisoned = false;
             for (o, w) in self.output.iter_mut().zip(&self.work).take(ch) {
                 if let (Some(d), Some(s)) = (o.get_mut(pos..end), w.get(..len)) {
-                    d.copy_from_slice(s);
+                    for (d, s) in d.iter_mut().zip(s) {
+                        if s.is_finite() {
+                            *d = *s;
+                        } else {
+                            *d = 0.0;
+                            poisoned = true;
+                        }
+                    }
                 }
+            }
+            if poisoned {
+                dsp.reset();
             }
             pos = end;
         }
@@ -720,7 +755,7 @@ mod tests {
         for e in &EXPORTS {
             let s = Shared::new(e).unwrap();
             for (i, p) in s.info.params.iter().enumerate() {
-                for k in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                for k in (0..=99).map(|k| f64::from(k) / 99.0) {
                     let v = s.plain(i, k);
                     let t = s.text(i, v);
                     let back = s.parse(i, &t).unwrap_or_else(|| panic!("{}.{}: no value from {t:?}", e.id, p.id));
