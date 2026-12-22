@@ -8,6 +8,15 @@ name: Plug-ins
 
 on:
   workflow_dispatch:
+  # Also on a push to a work branch that touches the plug-ins: a workflow_dispatch-only workflow
+  # can't be started until it is on main.
+  push:
+    branches-ignore: [main]
+    paths:
+      - 'crates/plugin-export/**'
+      - 'crates/plugin-window/**'
+      - 'xtask/src/plugins.rs'
+      - '.github/workflows/plugins.yml'
 
 permissions:
   contents: read

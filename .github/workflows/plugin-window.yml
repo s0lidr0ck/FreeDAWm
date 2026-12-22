@@ -9,6 +9,13 @@ name: plugin-window
 
 on:
   workflow_dispatch:
+  # Also on a push to a work branch that touches the plug-ins: a workflow_dispatch-only workflow
+  # can't be started until it is on main.
+  push:
+    branches-ignore: [main]
+    paths:
+      - 'crates/plugin-window/**'
+      - '.github/workflows/plugin-window.yml'
 
 permissions:
   contents: read
