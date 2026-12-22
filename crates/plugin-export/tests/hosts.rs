@@ -26,12 +26,13 @@ fn installed() -> &'static (PathBuf, PathBuf) {
 fn category(e: &Export) -> Category {
     match e.id {
         "fs_delay" => Category::Delay,
-        "fs_dist" | "fs_amp" | "fs_sat" | "fs_tape" => Category::Harmonic,
-        "fs_comp" | "fs_twine" | "fs_transient" | "fs_swale" | "fs_sift" => Category::Dynamics,
-        "fs_filter" | "fs_manners" | "fs_vint" => Category::Eq,
+        "fs_dist" | "fs_amp" | "fs_sat" | "fs_tape" | "keel" | "heft" => Category::Harmonic,
+        "fs_comp" | "fs_twine" | "fs_transient" | "fs_swale" | "fs_sift" | "lull" | "fs_levelup" | "fs_shale" => Category::Dynamics,
+        "fs_filter" | "fs_manners" | "fs_vint" | "rez" | "fs_cleanq" | "fs_copyq" => Category::Eq,
         "fs_reverb" | "fs_chamber" => Category::Reverb,
         "fs_mod" => Category::Modulation,
-        "fs_pitch" => Category::PitchShift,
+        "fs_pitch" | "autopitch" => Category::PitchShift,
+        "sprawl" | "spectrum" | "loudness" | "phase_meter" | "tuner" => Category::Other,
         other => panic!("{other}: no expected category"),
     }
 }
@@ -162,7 +163,9 @@ fn parameters_and_automation_at_offsets_are_bit_identical() {
         let want = run_reference(d.as_mut(), info.sidechain, &input, None, &changes);
         let mut plain = reference(e, 2, &[]);
         let untouched = run_reference(plain.as_mut(), info.sidechain, &input, None, &[]);
-        assert!(want != untouched, "{}: the parameters change the sound", e.id);
+        // A meter passes the audio untouched whatever its settings (its value is its readout).
+        let meter = untouched == input && want == input;
+        assert!(meter || want != untouched, "{}: the parameters change the sound", e.id);
         for h in &HOSTS {
             let mut p = host_plugin(h, e);
             for (id, v) in &params {
@@ -184,8 +187,10 @@ fn state_reloads_into_a_new_instance_exactly() {
     let input = signal(FRAMES / 2);
     for e in &EXPORTS {
         let info = soundcraft_dsp::plugin_info(e.id).unwrap();
-        // The engines keep nothing beyond their parameters, so the shell's blob is all of it.
-        assert!(soundcraft_dsp::create(e.id).unwrap().save_state().is_none(), "{} has engine state", e.id);
+        // Only CleanQ and CopyQ keep anything beyond their parameters (see
+        // `engine_state_reaches_cleanq_and_copyq`).
+        let own = soundcraft_dsp::create(e.id).unwrap().save_state().is_some();
+        assert_eq!(own, matches!(e.id, "fs_cleanq" | "fs_copyq"), "{} engine state", e.id);
         let params = spread_params(e, 0.73);
         let mut d = reference(e, 2, &params);
         let want = run_reference(d.as_mut(), info.sidechain, &input, None, &[]);
@@ -211,22 +216,141 @@ fn state_reloads_into_a_new_instance_exactly() {
     }
 }
 
+/// What each plug-in with a sidechain needs set to listen to it (the rest key from it as it is).
+fn keyed_params(id: &str) -> Vec<(&'static str, f32)> {
+    match id {
+        // External key.
+        "lull" => vec![("key", 1.0)],
+        "fs_shale" => vec![("scSource", 1.0)],
+        // Band 1 a dynamic bell at the key's pitch, its detector on the key (B1 Key).
+        "fs_cleanq" => vec![
+            ("b01_on", 2.0),
+            ("b01_freq", soundcraft_dsp::plugins::fs::cleanq::clean_q_dsp::freq_to_knob(382.0)),
+            ("b01_dyn", 1.0),
+            ("b01_thr", -20.0),
+            ("b01_range", -12.0),
+            ("b01_listen", 1.0),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 #[test]
-fn the_sidechain_reaches_comp() {
+fn the_sidechain_reaches_every_plugin_that_has_one() {
     let input = signal(FRAMES);
     let key = key_signal(FRAMES);
-    for e in EXPORTS.iter().filter(|e| soundcraft_dsp::plugin_info(e.id).unwrap().sidechain) {
-        assert_eq!(e.id, "fs_comp");
-        let mut d = reference(e, 2, &[]);
+    let keyed_ids: Vec<&str> = EXPORTS.iter().filter(|e| soundcraft_dsp::plugin_info(e.id).unwrap().sidechain).map(|e| e.id).collect();
+    assert_eq!(keyed_ids, ["fs_comp", "rez", "lull", "fs_cleanq", "fs_shale"]);
+    for e in EXPORTS.iter().filter(|e| keyed_ids.contains(&e.id)) {
+        let params = keyed_params(e.id);
+        let mut d = reference(e, 2, &params);
         let keyed = run_reference(d.as_mut(), true, &input, Some(&key), &[]);
-        let mut d = reference(e, 2, &[]);
+        let mut d = reference(e, 2, &params);
         let unkeyed = run_reference(d.as_mut(), true, &input, None, &[]);
-        assert!(keyed != unkeyed, "the key changes Comp's sound");
+        assert!(keyed != unkeyed, "the key changes {}'s sound", e.id);
         for h in &HOSTS {
             let mut p = host_plugin(h, e);
+            for (id, v) in &params {
+                assert!(p.set_param(&host_param(id), *v), "{} {id}", label(h, e));
+            }
             let got = run_host(p.as_mut(), &input, Some(&key), &[]);
             assert_identical(&format!("{} keyed", label(h, e)), &got, &keyed);
+            // No key routed (the host feeds silence): as with no sidechain at all.
+            let mut p = host_plugin(h, e);
+            for (id, v) in &params {
+                p.set_param(&host_param(id), *v);
+            }
+            let silent = vec![vec![0.0f32; FRAMES]; 2];
+            let got = run_host(p.as_mut(), &input, Some(&silent), &[]);
+            assert_identical(&format!("{} silent key", label(h, e)), &got, &unkeyed);
         }
+    }
+}
+
+/// CleanQ's ceiling and CopyQ's targets (the engine's own state, kept by the shell and saved in
+/// its blob) reach the engine: a blob carrying one sounds like the engine with it loaded.
+#[test]
+fn engine_state_reaches_cleanq_and_copyq() {
+    use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling::flat_ceiling;
+    use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling_state::CeilingState;
+    use soundcraft_dsp::plugins::fs::copyq::profile::{CopyQState, Profile};
+    use soundcraft_plugin_export::core::Shared;
+    let input = signal(FRAMES / 2);
+    let ceiling = CeilingState { shape: flat_ceiling(-60.0), ..CeilingState::default() };
+    let copy = CopyQState { targets: vec![(1.0, Profile::tilt("Bright", 3.0))], source: Some(Profile::tilt("Flat", 0.0)) };
+    let cases: [(&str, Vec<(&'static str, f32)>, Vec<u8>); 2] =
+        [("fs_cleanq", vec![("ceilOn", 1.0)], ceiling.write()), ("fs_copyq", vec![("follow", 0.0)], copy.write())];
+    for (id, params, state) in cases {
+        let e = soundcraft_plugin_export::export(id).unwrap();
+        let mut d = reference_with_state(e, 2, &params, &state);
+        let want = run_reference(d.as_mut(), e.info().unwrap().sidechain, &input, None, &[]);
+        let mut d = reference(e, 2, &params);
+        let without = run_reference(d.as_mut(), e.info().unwrap().sidechain, &input, None, &[]);
+        assert!(want != without, "{id}: the state changes the sound");
+        let shared = Shared::new(e).unwrap();
+        for (p, v) in &params {
+            shared.set_from_outside(shared.info.params.iter().position(|q| q.id == *p).unwrap(), *v);
+        }
+        shared.set_engine_state(state.clone());
+        let blob = shared.save_state(&shared.engine_state());
+        for h in &HOSTS {
+            let mut p = host_plugin(h, e);
+            assert!(p.load_state(&blob), "{}: state refused", label(h, e));
+            let got = run_host(p.as_mut(), &input, None, &[]);
+            assert_identical(&format!("{} with its state", label(h, e)), &got, &want);
+            // Saved again (while processing) it still carries the engine's state.
+            let again = p.save_state().unwrap();
+            let mut q = host_plugin(h, e);
+            assert!(q.load_state(&again));
+            let got = run_host(q.as_mut(), &input, None, &[]);
+            assert_identical(&format!("{} saved while running", label(h, e)), &got, &want);
+        }
+    }
+}
+
+/// Shale's note per hit comes out of the VST3 event output bus and the CLAP note port, at the
+/// samples the engine emits them.
+#[test]
+fn shale_sends_its_midi_notes_to_the_host() {
+    let e = soundcraft_plugin_export::export("fs_shale").unwrap();
+    // Separate hits (bursts with silence between) so the gate opens and closes on each.
+    let input = key_signal(FRAMES);
+    let params: Vec<(&'static str, f32)> = vec![("midiOut", 1.0)];
+    let mut d = reference(e, 2, &params);
+    let mut want = Vec::new();
+    let ftz = soundcraft_sysmem::FlushDenormals::new();
+    let mut ring = soundcraft_dsp::MidiOut::new();
+    let mut start = 0;
+    while start < FRAMES {
+        let n = BLOCK.min(FRAMES - start);
+        d.set_transport(&transport());
+        let mut io: Vec<Vec<f32>> = input.iter().map(|ch| ch[start..start + n].to_vec()).collect();
+        d.process_with_sidechain(&mut io, n, None);
+        ring.clear();
+        d.midi_out(&mut ring);
+        want.extend(ring.events().iter().map(|ev| (start + ev.offset as usize, ev.msg)));
+        start += n;
+    }
+    drop(ftz);
+    assert!(want.iter().filter(|(_, m)| m[0] & 0xF0 == 0x90).count() >= 4, "Shale emits a note per hit: {want:?}");
+    for h in &HOSTS {
+        let mut p = host_plugin(h, e);
+        for (id, v) in &params {
+            p.set_param(&host_param(id), *v);
+        }
+        let mut got = Vec::new();
+        let mut start = 0;
+        while start < FRAMES {
+            let n = BLOCK.min(FRAMES - start);
+            p.set_transport(&transport());
+            let mut io: Vec<Vec<f32>> = input.iter().map(|ch| ch[start..start + n].to_vec()).collect();
+            p.process(&mut io, n);
+            ring.clear();
+            p.midi_out(&mut ring);
+            got.extend(ring.events().iter().map(|ev| (start + ev.offset as usize, ev.msg)));
+            start += n;
+        }
+        assert_eq!(got, want, "{}", label(h, e));
     }
 }
 

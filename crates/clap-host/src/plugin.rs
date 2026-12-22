@@ -63,6 +63,8 @@ pub struct ClapPlugin {
     extra: Vec<(usize, String)>,
     /// Which of `extra` the host takes (bit per entry).
     taken: u32,
+    /// The MIDI the plugin sent during the last `process` (its note output port).
+    midi: soundcraft_dsp::MidiOut,
     /// Each extra output's block (two channels), copied out after each `process` while taken.
     extra_bufs: Vec<[Vec<f32>; 2]>,
 }
@@ -103,6 +105,7 @@ impl ClapPlugin {
             offline: false,
             extra: Vec::new(),
             taken: 0,
+            midi: soundcraft_dsp::MidiOut::new(),
             extra_bufs: Vec::new(),
         }
         .with_extra_outputs()
@@ -202,6 +205,7 @@ impl ClapPlugin {
     /// One `process` call (split into `max_block` pieces): the main input from `io`, the key (when
     /// the plugin has a key port) from `key`, silent without one; the main output back to `io`.
     fn run(&mut self, io: &mut [Vec<f32>], frames: usize, key: Option<&[Vec<f32>]>) {
+        self.midi.clear();
         if !self.inst.is_active() || self.max_block == 0 {
             return;
         }
@@ -244,6 +248,7 @@ impl ClapPlugin {
             let offset = u32::try_from(start).unwrap_or(u32::MAX);
             let events = self.queue.get(..k).unwrap_or(&[]);
             let r = self.inst.process(n, self.steady, &mut self.inputs, &mut self.outputs, events, offset, self.transport.as_ref());
+            self.inst.take_midi_out(&mut self.midi);
             self.queue.drain(..k);
             self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
             if r.is_ok() && self.taken != 0 {
@@ -543,6 +548,11 @@ impl Plugin for ClapPlugin {
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         self.run(io, frames, None);
+    }
+
+    /// The MIDI the plugin sent on its note output port during the last `process`.
+    fn midi_out(&mut self, out: &mut soundcraft_dsp::MidiOut) {
+        out.copy_from(&self.midi);
     }
 
     fn process_with_sidechain(&mut self, io: &mut [Vec<f32>], frames: usize, key: Option<&[Vec<f32>]>) {

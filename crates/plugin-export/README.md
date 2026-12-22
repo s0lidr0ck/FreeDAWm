@@ -1,7 +1,7 @@
 FreeDAWm FireStation plug-ins (VST3 and CLAP)
 =============================================
 
-FreeDAWm's FireStation effects as plug-ins for any DAW that loads VST3 or CLAP:
+FreeDAWm's effects and meters as plug-ins for any DAW that loads VST3 or CLAP:
 
   FreeDAWm Comp         compressor (three lanes, five detector styles, sidechain input)
   FreeDAWm Delay        delay, free or synced to the DAW's tempo
@@ -20,6 +20,20 @@ FreeDAWm's FireStation effects as plug-ins for any DAW that loads VST3 or CLAP:
   FreeDAWm Sift         de-esser that also catches plosives
   FreeDAWm Manners      automatic balance equaliser
   FreeDAWm Vint         vintage EQ and colour boxes
+  FreeDAWm Rez          dynamic resonance suppressor (sidechain input)
+  FreeDAWm Lull         gate and downward expander (sidechain input)
+  FreeDAWm Sprawl       four-band stereo imager
+  FreeDAWm Keel         bass amplifier
+  FreeDAWm Heft         bass enhancer, for low notes heard on small speakers
+  FreeDAWm Spectrum     spectrum analyser (meter: the sound passes through unchanged)
+  FreeDAWm Loudness Meter  loudness meter with loudness range (passes the sound through)
+  FreeDAWm Phase Meter  correlation and stereo scope (passes the sound through)
+  FreeDAWm Tuner        tuner (passes the sound through, or mutes it while you tune)
+  FreeDAWm CleanQ       24-band dynamic EQ with a dynamic ceiling (sidechain input)
+  FreeDAWm CopyQ        match equaliser
+  FreeDAWm LevelUp      LUFS gain-matching leveler with delivery metering and dither
+  FreeDAWm Shale        drum gate, with a MIDI note per hit (sidechain input, MIDI output)
+  FreeDAWm Plumb        pitch correction (choose the key and scale on the plug-in)
 
 Each plug-in is its own file, in two formats: "FreeDAWm Comp.vst3" and "FreeDAWm Comp.clap",
 and so on. Install the format your DAW uses (both is fine; the DAW lists each once per format).
@@ -53,9 +67,20 @@ Good to know
 ------------
 
 - No custom window yet: your DAW shows its own generic controls for every parameter.
-- Each plug-in has a Bypass parameter, which DAWs use as their bypass switch.
-- Comp has a sidechain input: route a track to it in your DAW to key the compressor from it.
+- The FireStation plug-ins (Comp … Vint, CleanQ, CopyQ, LevelUp, Shale) have a Bypass parameter,
+  which DAWs use as their bypass switch; for the others use your DAW's own bypass.
+- Comp, Rez, Lull, CleanQ and Shale have a sidechain input: route a track to it in your DAW.
+  Lull listens to it with Key set to Trigger, Shale with Trigger From set to Sidechain, CleanQ
+  per band with that band's Key switch On.
+- Shale sends a MIDI note for every hit (turn on its MIDI Out switch): record or route the
+  plug-in's MIDI output to an instrument track in your DAW.
+- Plumb: pick the Key and Scale on the plug-in ("Follow the song" means C there, as a plug-in
+  cannot read the song's key).
+- What needs a FreeDAWm session does not work in a plug-in: links between tracks (CopyQ,
+  LevelUp's IN/OUT pair, Shale's kit link: each plug-in works on its own) and LevelUp's
+  reference tracks (none can be loaded yet).
 - Delay, Filter, Reverb (pre-delay), Mod and Swale follow your DAW's tempo when synced.
-- Meters and analysis displays of the FreeDAWm editors (Manners, Sift, Transient, Vint) are
-  not shown: they need the custom window.
+- Meters and analysis displays (Spectrum, Loudness Meter, Phase Meter, Tuner, and the displays
+  of Manners, Sift, Transient, Vint, Rez, CleanQ, CopyQ, LevelUp) need the custom window, which
+  is coming: until then the meter plug-ins pass the sound through and show nothing.
 - Projects save every parameter; reopening a project restores the exact sound.

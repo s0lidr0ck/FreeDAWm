@@ -14,9 +14,9 @@
 //! with the old value, the rest with the new one (sample-accurate automation).
 
 use crate::Export;
-use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Transport, Unit};
-use std::sync::Arc;
+use soundcraft_dsp::{MidiOut, MidiOutEvent, ParamInfo, Plugin, PluginInfo, Taper, Transport, Unit};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Most channels on a main or sidechain bus (mono or stereo).
 pub const MAX_CHANNELS: usize = 2;
@@ -34,6 +34,19 @@ pub const STATE_MAGIC: &[u8; 4] = b"FDWM";
 pub const STATE_VERSION: u32 = 1;
 /// The largest state blob read (hostile input).
 const MAX_STATE: usize = 16 << 20;
+/// Most MIDI events one host block carries out of the plug-in (Shale's note per hit); more are
+/// dropped.
+pub const MAX_MIDI_OUT: usize = 1024;
+
+/// What the engine keeps beside its parameters, worked out for it off the audio thread
+/// (`soundcraft_dsp::prepare_state`: CleanQ's ceiling, CopyQ's target and source) and handed over
+/// between blocks (`Plugin::set_prepared_state`, which copies and never allocates).
+#[derive(Default)]
+struct Prepared {
+    data: Vec<f64>,
+    /// Not yet handed to the engine.
+    fresh: bool,
+}
 
 /// One instance's parameters, shared between the host's threads.
 pub struct Shared {
@@ -50,8 +63,17 @@ pub struct Shared {
     generation: AtomicU32,
     latency: AtomicU32,
     tail: AtomicU32,
-    /// The engine's own state from the last load (applied at the next activation).
     active: AtomicBool,
+    /// The engine's own state (`Plugin::save_state` / `load_state`; empty: the engine's
+    /// default). CleanQ and CopyQ keep one: as in FreeDAWm, where the session's copy is the source
+    /// of truth and the engine only takes it in, the shell's copy here is what is saved, and what
+    /// a new engine is given at activation. Main thread.
+    engine_state: Mutex<Vec<u8>>,
+    /// The engine state made ready for the running engine (see [`Prepared`]).
+    prepared: Mutex<Prepared>,
+    /// One-off actions asked for (`Plugin::action`), bit `n` for `soundcraft_dsp::plugin_actions`
+    /// entry `n`, run before the next block.
+    actions: AtomicU32,
 }
 
 impl Shared {
@@ -75,7 +97,46 @@ impl Shared {
             latency: AtomicU32::new(0),
             tail: AtomicU32::new(0),
             active: AtomicBool::new(false),
+            engine_state: Mutex::new(Vec::new()),
+            prepared: Mutex::new(Prepared::default()),
+            actions: AtomicU32::new(0),
         }))
+    }
+
+    /// The engine's own state (empty: none, the engine's default). Main thread.
+    pub fn engine_state(&self) -> Vec<u8> {
+        self.engine_state.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Replaces the engine's own state (CleanQ's ceiling, CopyQ's targets: what FreeDAWm's editors
+    /// keep as the module's stored state), for the running engine from its next block and for
+    /// every later activation, and saved with the plug-in's state. Main thread (it allocates).
+    pub fn set_engine_state(&self, state: Vec<u8>) {
+        let prepared = soundcraft_dsp::prepare_state(self.export.id, &state);
+        *self.engine_state.lock().unwrap_or_else(PoisonError::into_inner) = state;
+        if let Some(data) = prepared {
+            let mut p = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
+            p.data = data;
+            p.fresh = true;
+        }
+    }
+
+    /// The one-off actions this plug-in's engine takes (`soundcraft_dsp::plugin_actions`: the
+    /// meters' `reset`, CopyQ's `reset_measure`, LevelUp's `reset_delivery`).
+    pub fn actions(&self) -> &'static [&'static str] {
+        soundcraft_dsp::plugin_actions(self.export.id)
+    }
+
+    /// Asks the engine to run action `name` before its next block (any thread; an editor's
+    /// button). `false` for an action this engine does not have.
+    pub fn request_action(&self, name: &str) -> bool {
+        match self.actions().iter().position(|a| *a == name).filter(|i| *i < 32) {
+            Some(i) => {
+                self.actions.fetch_or(1 << i, Ordering::AcqRel);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -311,9 +372,10 @@ impl Shared {
     }
 
     /// Restores a [`Shared::save_state`] blob: every parameter it names (unknown ones are
-    /// skipped, ones it lacks go back to their defaults), for the engine to pick up before its
-    /// next block. Returns the engine's own state. `None` (and nothing changed) for a blob that is
-    /// not this plug-in's, is newer than this build or is malformed. The data is hostile.
+    /// skipped, ones it lacks go back to their defaults) and the engine's own state, for the
+    /// engine to pick up before its next block. Returns the engine's own state. `None` (and
+    /// nothing changed) for a blob that is not this plug-in's, is newer than this build or is
+    /// malformed. The data is hostile.
     pub fn load_state(&self, data: &[u8]) -> Option<Vec<u8>> {
         if data.len() > MAX_STATE {
             return None;
@@ -345,6 +407,7 @@ impl Shared {
         for (i, v) in values.into_iter().enumerate() {
             self.store(i, v);
         }
+        self.set_engine_state(engine_state.clone());
         self.generation.fetch_add(1, Ordering::Release);
         Some(engine_state)
     }
@@ -409,6 +472,14 @@ struct ParamEvent {
     value: f32,
 }
 
+/// A MIDI 1.0 channel message queued for the next block (an instrument's notes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MidiEvent {
+    offset: u32,
+    seq: u32,
+    msg: [u8; 3],
+}
+
 /// The audio-thread side of one instance.
 pub struct Engine {
     shared: Arc<Shared>,
@@ -429,8 +500,12 @@ pub struct Engine {
     key_live: bool,
     /// A panic left the engine in an unknown state: silent until the next activation.
     poisoned: bool,
-    /// The engine's own state to restore at the next activation.
-    pending_engine_state: Vec<u8>,
+    /// MIDI for the next block (instruments), in arrival order.
+    midi_in: Vec<MidiEvent>,
+    /// The engine's MIDI output of one `process` call (the host side of `Plugin::midi_out`).
+    midi_ring: MidiOut,
+    /// The MIDI the engine emitted in the last [`Engine::run`], offsets from that run's start.
+    midi_out: Vec<MidiOutEvent>,
 }
 
 impl Engine {
@@ -451,7 +526,9 @@ impl Engine {
             events: Vec::new(),
             key_live: false,
             poisoned: false,
-            pending_engine_state: Vec::new(),
+            midi_in: Vec::new(),
+            midi_ring: MidiOut::new(),
+            midi_out: Vec::new(),
         }
     }
 
@@ -476,20 +553,6 @@ impl Engine {
         self.dsp.is_some()
     }
 
-    /// The engine's own state to restore at the next activation (from a loaded blob).
-    pub fn set_pending_engine_state(&mut self, state: Vec<u8>) {
-        self.pending_engine_state = state;
-    }
-
-    /// The engine's own state, when it keeps any beyond its parameters (none of the exported
-    /// engines does). Only while inactive: the engine may be processing otherwise.
-    pub fn engine_state(&mut self) -> Vec<u8> {
-        match self.dsp.as_mut() {
-            Some(d) => d.save_state().unwrap_or_default(),
-            None => self.pending_engine_state.clone(),
-        }
-    }
-
     /// Makes a fresh engine for `sample_rate`, blocks of up to `max_block` frames and `channels`
     /// (1 or 2) channels, hands Amp its impulse responses and every current parameter value.
     /// Allocates: never on the audio thread. `false` when the engine cannot be made.
@@ -506,8 +569,12 @@ impl Engine {
                 dsp.set_asset(key, Some(asset));
             }
         }
-        if !self.pending_engine_state.is_empty() {
-            dsp.load_state(&self.pending_engine_state);
+        // The engine's own state (CleanQ, CopyQ): its `load_state` also takes in what
+        // `set_prepared_state` would, so a pending hand-over is done with.
+        let state = self.shared.engine_state();
+        self.shared.prepared.lock().unwrap_or_else(PoisonError::into_inner).fresh = false;
+        if !state.is_empty() {
+            dsp.load_state(&state);
         }
         self.seen_generation = self.shared.generation();
         self.applied = (0..self.shared.count()).map(|i| self.shared.value(i)).collect();
@@ -524,6 +591,9 @@ impl Engine {
         self.work = (0..ch).map(|_| frames()).collect();
         self.work_key = (0..ch).map(|_| frames()).collect();
         self.events = Vec::with_capacity(MAX_EVENTS);
+        self.midi_in = Vec::with_capacity(MAX_EVENTS);
+        self.midi_out = Vec::with_capacity(MAX_MIDI_OUT);
+        self.shared.actions.store(0, Ordering::Release);
         self.channels = ch;
         self.max_block = mb;
         self.key_live = false;
@@ -535,13 +605,9 @@ impl Engine {
         true
     }
 
-    /// Drops the engine (keeping its own state for the next activation). Off the audio thread.
+    /// Drops the engine (its own state lives on in [`Shared`]). Off the audio thread.
     pub fn deactivate(&mut self) {
-        if let Some(mut d) = self.dsp.take()
-            && let Some(s) = d.save_state()
-        {
-            self.pending_engine_state = s;
-        }
+        self.dsp = None;
         self.shared.active.store(false, Ordering::Release);
     }
 
@@ -591,6 +657,22 @@ impl Engine {
         }
     }
 
+    /// Queues a MIDI 1.0 channel message `offset` frames into the next block (an instrument's
+    /// note on/off, controller, pitch bend…), delivered with the parameter changes' block
+    /// splitting so it lands on its sample. Dropped when the queue is full. Audio thread.
+    pub fn queue_midi(&mut self, offset: u32, msg: [u8; 3]) {
+        if self.midi_in.len() < self.midi_in.capacity() {
+            let seq = u32::try_from(self.midi_in.len()).unwrap_or(u32::MAX);
+            self.midi_in.push(MidiEvent { offset, seq, msg });
+        }
+    }
+
+    /// The MIDI the engine emitted in the last [`Engine::run`] (Shale's note per hit), offsets
+    /// from that run's first frame, in order.
+    pub fn midi_out(&self) -> &[MidiOutEvent] {
+        &self.midi_out
+    }
+
     /// Runs `frames` (at most `max_block`) frames from the staged input to the output, applying
     /// the queued changes at their offsets. `key` says the host connected the sidechain bus and
     /// staged it: the engine is keyed from it once it has carried any signal since activation
@@ -607,14 +689,34 @@ impl Engine {
             self.key_live = self.key.iter().take(ch).any(|k| k.iter().take(n).any(|s| *s != 0.0));
         }
         let use_key = key && self.key_live;
+        self.midi_out.clear();
         let Some(dsp) = self.dsp.as_mut().filter(|_| !self.poisoned) else {
             for o in &mut self.output {
                 o.iter_mut().take(n).for_each(|s| *s = 0.0);
             }
             self.events.clear();
+            self.midi_in.clear();
             return;
         };
         let params = self.shared.info.params;
+        // The engine's own state, made ready off the audio thread (never blocks: a hand-over
+        // being written now is taken at the next block).
+        if let Ok(mut p) = self.shared.prepared.try_lock()
+            && p.fresh
+        {
+            p.fresh = false;
+            dsp.set_prepared_state(&p.data);
+        }
+        // Actions asked for since the last block.
+        let mut asked = self.shared.actions.swap(0, Ordering::AcqRel);
+        while asked != 0 {
+            let i = asked.trailing_zeros() as usize;
+            asked &= asked - 1;
+            if let Some(name) = soundcraft_dsp::plugin_actions(self.shared.export.id).get(i) {
+                dsp.action(name);
+            }
+        }
+        let midi_out = self.shared.info.midi_out;
         // Values changed from outside the audio thread (a state load).
         let g = self.shared.generation();
         if g != self.seen_generation {
@@ -630,7 +732,9 @@ impl Engine {
             }
         }
         self.events.sort_unstable_by_key(|e| (e.offset, e.seq));
+        self.midi_in.sort_unstable_by_key(|e| (e.offset, e.seq));
         let mut next = 0usize;
+        let mut next_midi = 0usize;
         let mut pos = 0usize;
         while pos < n {
             while let Some(e) = self.events.get(next).filter(|e| e.offset as usize <= pos) {
@@ -648,6 +752,11 @@ impl Engine {
             }
             let end = self.events.get(next).map_or(n, |e| (e.offset as usize).clamp(pos + 1, n));
             let len = end - pos;
+            // This stretch's MIDI, at offsets within it (earlier offsets than `pos` land at 0).
+            while let Some(e) = self.midi_in.get(next_midi).filter(|e| (e.offset as usize) < end) {
+                dsp.midi_raw((e.offset as usize).saturating_sub(pos), e.msg);
+                next_midi += 1;
+            }
             for (w, i) in self.work.iter_mut().zip(&self.input).take(ch) {
                 if let (Some(d), Some(s)) = (w.get_mut(..len), i.get(pos..end)) {
                     d.copy_from_slice(s);
@@ -684,6 +793,16 @@ impl Engine {
             if poisoned {
                 dsp.reset();
             }
+            if midi_out {
+                self.midi_ring.clear();
+                dsp.midi_out(&mut self.midi_ring);
+                for e in self.midi_ring.events() {
+                    if self.midi_out.len() < self.midi_out.capacity() {
+                        let offset = e.offset.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
+                        self.midi_out.push(MidiOutEvent { offset, msg: e.msg });
+                    }
+                }
+            }
             pos = end;
         }
         if last {
@@ -702,11 +821,21 @@ impl Engine {
                 next += 1;
             }
             self.events.clear();
+            // MIDI past the block's end starts the next block.
+            while let Some(e) = self.midi_in.get(next_midi) {
+                dsp.midi_raw(0, e.msg);
+                next_midi += 1;
+            }
+            self.midi_in.clear();
         } else {
             // The rest belong to the following chunks: drop the applied ones, shift the others.
             self.events.drain(..next.min(self.events.len()));
+            self.midi_in.drain(..next_midi.min(self.midi_in.len()));
             let shift = u32::try_from(n).unwrap_or(u32::MAX);
             for e in &mut self.events {
+                e.offset = e.offset.saturating_sub(shift);
+            }
+            for e in &mut self.midi_in {
                 e.offset = e.offset.saturating_sub(shift);
             }
         }
@@ -725,7 +854,11 @@ mod tests {
         for e in &EXPORTS {
             let s = Shared::new(e).unwrap_or_else(|| panic!("{}", e.id));
             assert!(s.count() > 0);
-            assert_eq!(s.bypass_index().map(|i| s.info.params[i].id), Some("bypass"), "{}", e.id);
+            // The FireStation engines have their own bypass switch (the host's bypass); FreeDAWm's
+            // other designs have none, and hosts bypass them themselves.
+            let has_bypass = s.info.params.iter().any(|p| p.id == "bypass");
+            assert_eq!(s.bypass_index().is_some(), has_bypass, "{}", e.id);
+            assert_eq!(has_bypass, e.id.starts_with("fs_"), "{}", e.id);
         }
     }
 
@@ -763,6 +896,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn engine_state_rides_with_the_blob_and_actions_queue() {
+        let e = crate::export("fs_copyq").unwrap();
+        let s = Shared::new(e).unwrap();
+        assert!(s.engine_state().is_empty());
+        s.set_engine_state(b"not a CopyQ state".to_vec());
+        assert!(s.prepared.lock().unwrap().fresh, "prepared for the running engine");
+        let blob = s.save_state(&s.engine_state());
+        let t = Shared::new(e).unwrap();
+        assert_eq!(t.load_state(&blob).as_deref(), Some(&b"not a CopyQ state"[..]));
+        assert_eq!(t.engine_state(), b"not a CopyQ state");
+        assert!(t.request_action("reset_measure"));
+        assert!(!t.request_action("reset"));
+        assert_eq!(t.actions.load(Ordering::Relaxed), 1);
     }
 
     #[test]

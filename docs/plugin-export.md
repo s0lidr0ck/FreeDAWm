@@ -8,8 +8,13 @@ pilot exported five: **Comp** (`fs_comp`), **Delay** (`fs_delay`), **Dist** (`fs
 have no ties to a FreeDAWm session: **Sat** (`fs_sat`), **Tape** (`fs_tape`), **Filter**
 (`fs_filter`), **Reverb** (`fs_reverb`), **ChamberMade** (`fs_chamber`), **Mod** (`fs_mod`),
 **Pitch** (`fs_pitch`), **Transient** (`fs_transient`), **Swale** (`fs_swale`), **Sift**
-(`fs_sift`), **Manners** (`fs_manners`) and **Vint** (`fs_vint`). The list is `EXPORTS` in
-`src/lib.rs` (the CI workflow names them too).
+(`fs_sift`), **Manners** (`fs_manners`) and **Vint** (`fs_vint`). The third group adds
+**Rez** (`rez`), **Lull** (`lull`), **Sprawl** (`sprawl`), **Keel** (`keel`), **Heft** (`heft`)
+and the meters **Spectrum** (`spectrum`), **Loudness Meter** (`loudness`), **Phase Meter**
+(`phase_meter`) and **Tuner** (`tuner`); the fourth the FireStation engines with session ties,
+each made to work standalone (see *Standalone* below): **CleanQ** (`fs_cleanq`), **CopyQ**
+(`fs_copyq`), **LevelUp** (`fs_levelup`), **Shale** (`fs_shale`), and **Plumb** (`autopitch`).
+The list is `EXPORTS` in `src/lib.rs` (the CI workflow names them too).
 
 The plug-in side of both formats is written here by hand: no plug-in framework, no SDK files.
 The VST3 interfaces are declared in `src/vst3.rs` from the SDK's documented ABI; CLAP uses the
@@ -54,8 +59,9 @@ Bundle layouts (per the VST3 SDK and CLAP conventions):
 
 `.github/workflows/plugins.yml` (run by hand: Actions › Plug-ins) builds Windows x64, macOS arm64
 and Linux x64 and uploads each plug-in as its own artifact (`FreeDAWm-Comp-windows-x64`, …,
-`FreeDAWm-FireStation-<os>`), each with both formats and the README. It builds 18 variants, each
-a relink of the crate after the first full build. GitHub's artifact zips do not
+`FreeDAWm-FireStation-<os>`; a name with spaces gets hyphens: `FreeDAWm-Loudness-Meter-<os>`),
+each with both formats and the README. It builds 32 variants, each a relink of the crate after
+the first full build. GitHub's artifact zips do not
 keep file modes; loading a plug-in does not need the executable bit.
 
 Each binary is about 12 MB (debug-info free): `soundcraft_dsp::create` reaches every engine, so
@@ -86,7 +92,7 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   `SingleComponentEffect`). With no editor in another process there is nothing to gain from the
   split model's messaging; hosts query the component for `IEditController` first. CLAP: one
   plug-in object with the `params`, `state`, `audio-ports`, `latency`, `tail` and `render`
-  extensions.
+  extensions, and `note-ports` for a plug-in with a MIDI output (Shale).
 - **Engine lifetime.** Activation (`setActive(true)` / `activate`) makes a fresh engine
   (`soundcraft_dsp::create`), prepares it for the host's sample rate, largest block and channel
   count, gives Amp its impulse responses, and sets every parameter that differs from the
@@ -99,7 +105,10 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   the parameter group as its `module`. Value → text is FreeDAWm's own formatting
   (`ParamInfo::format`); text → value reads list labels, On/Off, or the number (searching the
   displayed values for parameters with custom displays). Each engine's own `bypass` switch is the
-  host's bypass (`kIsBypass` / `CLAP_PARAM_IS_BYPASS`).
+  host's bypass (`kIsBypass` / `CLAP_PARAM_IS_BYPASS`). Only the FireStation engines (`fs_*`)
+  have one; the shell adds none for the others (Rez, Lull, Sprawl, Keel, Heft, the meters,
+  Plumb), whose hosts bypass them with their own switch (a parameter the engine lacks would be
+  saved and automated with no sound behind it).
 - **Automation, sample-accurate.** The engines take no timed changes themselves, so the shell
   splits a block at each change's offset (VST3 `IParamValueQueue` points, CLAP event times):
   the part before runs with the old value, the rest with the new. A VST3 controller value set
@@ -107,17 +116,35 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   which follows the processor's parameter changes, so a late UI echo never pulls automated
   audio back.
 - **State**: a versioned little-endian blob (`FDWM`, version 1, the engine id, every parameter by
-  its `soundcraft-dsp` id with its value, then the engine's own state, empty for every export (tested),
-  which keep nothing beyond their parameters). Unknown parameters are skipped, missing ones
-  take their defaults, another plug-in's, a newer version's or a malformed blob is refused. The
-  VST3 controller keeps no state of its own. Factory presets exist in `soundcraft-dsp`
+  its `soundcraft-dsp` id with its value, then the engine's own state). Only CleanQ (its ceiling,
+  `CeilingState`) and CopyQ (its targets and source, `CopyQState`) keep anything beyond their
+  parameters (tested). The shell keeps the authoritative copy of that state (`Shared`): a blob
+  loaded while processing reaches the engine as the app hands it over, prepared off the audio
+  thread (`soundcraft_dsp::prepare_state` → `set_prepared_state`, taken with a `try_lock` in
+  `process`), and on the next activation through `load_state`; saving never asks the live engine
+  (the app does not either: the session is the source of truth there). The future editor changes
+  it with `Shared::set_engine_state`. Unknown parameters are skipped, missing ones take their
+  defaults, another plug-in's, a newer version's or a malformed blob is refused. The VST3
+  controller keeps no state of its own. Factory presets exist in `soundcraft-dsp`
   (`plugins::fs::factory_presets`) but are not exposed yet (VST3 program lists / CLAP preset
   discovery).
-- **Buses**: stereo in/out; VST3 also mono in/out (CLAP: stereo). Comp, whose `PluginInfo`
-  has a sidechain, gets a second (aux, not main) stereo input feeding
-  `process_with_sidechain`. A connected but silent sidechain (most hosts feed silence when
-  nothing is routed) leaves Comp keyed from its own input, as an unrouted sidechain should
-  sound; from the first non-silent key sample after activation, Comp is keyed externally.
+- **Buses**: stereo in/out; VST3 also mono in/out (CLAP: stereo). Every plug-in whose
+  `PluginInfo` has a sidechain (Comp, Rez, Lull, CleanQ, Shale) gets a second (aux, not main)
+  stereo input feeding `process_with_sidechain`. A connected but silent sidechain (most hosts
+  feed silence when nothing is routed) sounds as with no key at all (`None`), as an unrouted
+  sidechain should; from the first non-silent key sample after activation the key is passed on
+  (tested for each: keyed and silent-key output bit-identical to the engine with and without
+  the key). Each engine decides what it does with a key (Lull's Key: Trigger, Shale's Trigger
+  From: Sidechain, CleanQ's per-band Key switch).
+- **MIDI out** (Shale, `PluginInfo::midi_out`): what the engine pushes to `Plugin::midi_out`
+  each block goes out at its sample offset, on a VST3 event output bus ("MIDI Out": note on/off
+  as note events, poly pressure, controllers / channel pressure / pitch bend as
+  `LegacyMIDICCOutEvent`) and a CLAP note output port (dialects CLAP and MIDI, preferring CLAP:
+  notes as `CLAP_EVENT_NOTE_ON/OFF`, anything else as `CLAP_EVENT_MIDI`). The engine's output
+  ring is drained into a buffer made at activation (1024 events a block); nothing allocates.
+- **Actions** (`Plugin::action`: Loudness's and Phase Meter's reset, CopyQ's reset measure,
+  LevelUp's reset delivery) are not parameters: `Shared::request_action(name)` queues one for the
+  next block, for the editor to call.
 - **Latency and tail** are reported from the engine (`latency()`, `tail_samples()`). When the
   latency changes, CLAP asks the host to restart (`request_restart`, from the audio thread);
   VST3 calls `restartComponent(kLatencyChanged)` from the next controller call on the host's
@@ -134,14 +161,26 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   made at activation; the queue holds 4096 changes a block, more are dropped), and runs under
   flush-to-zero / denormals-are-zero (`soundcraft_sysmem::FlushDenormals`), as FreeDAWm's own
   audio threads do.
-- **Standalone, without a FreeDAWm session.** None of the exported engines has a sidechain except
-  Comp; none follows the song key or the song's chords, uses links between tracks, loop points or
-  extra outputs, and none but Amp needs assets (checked against `soundcraft-dsp`: none of the
-  others implements `set_asset`, `set_sample`, `follows_song_key`/`set_song_keys`, `set_link`,
-  `set_loop` or `extra_outputs`). Tempo sync (Delay, Filter, Reverb's pre-delay, Mod, Swale)
-  comes from the host's transport. What does not carry over is display only: the meters and
-  analysis curves Manners, Sift, Transient and Vint hand to their FreeDAWm editors
-  (`Plugin::analysis`) are not shown, as there is no editor; the sound is the same.
+- **Standalone, without a FreeDAWm session.** Tempo sync (Delay, Filter, Reverb's pre-delay, Mod,
+  Swale) comes from the host's transport. The session ties, and what each export does without
+  them (the shell never calls `set_link`, `set_song_keys`, `set_asset` but for Amp, `set_sample`
+  or `set_loop`; none of groups 1 to 4 has `extra_outputs`):
+
+  | Plug-in | Needs from a FreeDAWm session | Standalone |
+  |---|---|---|
+  | every export with an editor display (Manners, Sift, Transient, Vint, Rez, CleanQ, CopyQ, LevelUp, Shale, Plumb, the four meters) | its `Plugin::analysis` / `readouts`, shown by its editor | not shown until the editor lands (the GUI branch publishes them from the shared store); the sound is the same |
+  | Spectrum, Loudness Meter, Phase Meter, Tuner | (meters: their value is the readout) | pass the audio through untouched (Tuner: or mutes it, its Mute switch); show nothing yet; Loudness's and Phase Meter's Reset are actions for the editor |
+  | Plumb (`autopitch`) | the song's Key ruler (`follows_song_key`, `set_song_keys`) | its own **Key** (13 choices) and **Scale** parameters; Key = "Follow the song" (the default) has no song to follow and corrects to C in the chosen Scale. Choose a key on the plug-in |
+  | CopyQ | link groups (`set_link`: one track's measurement matched on others) | unlinked: works as a single module on its own measurement and its saved targets (its own state, saved in the blob) |
+  | LevelUp | the IN/OUT pair through a link group; reference tracks (`set_asset` `ref0`..`ref3`, decoded by the app from session audio) | unlinked: an instance with Role IN or OUT behaves as Off (no pair); no reference can be loaded, so the reference slots and Ref Slot do nothing (a file chosen in the editor could feed them later) |
+  | Shale | link groups (bleed handling across a kit) | unlinked: each instance gates on its own (sidechain and MIDI out work) |
+  | CleanQ | its ceiling, edited in its editor (session state) | works from the ceiling in the plug-in's state (saved in the blob); the editor will set it |
+  | Amp | impulse responses chosen in the app | two of the app's IRs compiled in (see below) |
+
+  Making instances of one plug-in file share a link group (chosen by a parameter, through a
+  process-wide slab) was considered and not built: it needs a registry shared between instances
+  that a DAW may run on different threads, sample rates and block sizes, and a link role that
+  orders their processing, which a DAW does not guarantee.
 - **Amp's cabinets** work standalone: two of the app's impulse responses
   (`assets/amp-irs`, attributed in `ATTRIBUTION.md`) are compiled into the binary (`src/irs.rs`):
   the Fender Twin response for the four Fender-style amps and the Marshall response for the
@@ -157,8 +196,11 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
 - `tests/hosts.rs`: the all-in-one bundle loaded by **FreeDAWm's own VST3 host and CLAP host**;
   for each export: listing (names, vendor, categories, features), parameters (names,
   ranges, defaults, units, labels), and output **bit-identical** to the engine run directly on a
-  drum-and-chord signal: defaults, every parameter set plus automation at mid-block offsets,
-  state saved and loaded into a new instance, Comp's sidechain, VST3 mono, latency and tail.
+  drum-and-chord signal: defaults, every parameter set plus automation at mid-block offsets
+  (a meter's output equals its input instead), state saved and loaded into a new instance,
+  every sidechain (keyed and silent key), CleanQ's and CopyQ's own state in the blob (also saved
+  while processing), Shale's MIDI notes received by both hosts at the engine's offsets, VST3
+  mono, latency and tail. Reference runs use flush-to-zero, as the shell and the app do.
 - `tests/single.rs`: builds `FreeDAWm Comp` alone (`FREEDAWM_PLUGIN_EXPORT=fs_comp`, a nested
   cargo build, about a minute and a half), checks it lists only Comp under the bundle's ids and
   sounds the same, then loads the bundle into the same process and runs both side by side.

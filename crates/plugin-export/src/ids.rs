@@ -133,6 +133,20 @@ mod tests {
             ("fs_sift", "8B3C5ED642AAD757484F3BE0B65A3310"),
             ("fs_manners", "457D444C24E4EDB5E74A248CF992BEB0"),
             ("fs_vint", "9726ACFFE5A56016B01A55B6C36E53E9"),
+            ("rez", "EE2910485ADBA86068210E1B10984E27"),
+            ("lull", "934F125C7C975808FC0DE773714F4495"),
+            ("sprawl", "BACD577F26C94076F38C4F6D537AAE23"),
+            ("keel", "D2566620C753FDA642CE53496C20D6BB"),
+            ("heft", "A38A1E39C25830A682C16B506977A9AB"),
+            ("spectrum", "B192B4C0A17CB234E663FAE36ADD96C5"),
+            ("loudness", "0A510D4BA91118D069AF77467D1588FD"),
+            ("phase_meter", "51E76AE5E8E26110338A2064349AA87B"),
+            ("tuner", "1C11C94A9CCE7EC5BD7868EAEA342072"),
+            ("fs_cleanq", "619F9037DBF79A49D49FCE140892763E"),
+            ("fs_copyq", "01B5870C37BB40B3787BCF29D3D74096"),
+            ("fs_levelup", "A62658C24C3F9504129E3901335406B1"),
+            ("fs_shale", "67CC0D088CE619EE960CBEDCEA1CBA97"),
+            ("autopitch", "9BCE679383ED0AE6D0EBE30AA26493C1"),
         ];
         for (engine, class) in want {
             assert_eq!(class_id_string(engine), class, "{engine}");

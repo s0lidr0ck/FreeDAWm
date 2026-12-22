@@ -161,6 +161,11 @@ pub fn run_host(p: &mut dyn Plugin, input: &[Vec<f32>], key: Option<&[Vec<f32>]>
 /// A `soundcraft_dsp` engine set up exactly as the shell sets it up: made, prepared, Amp's
 /// built-in impulse responses, then every parameter that differs from the engine's own value.
 pub fn reference(e: &Export, channels: usize, params: &[(&'static str, f32)]) -> Box<dyn Plugin> {
+    reference_with_state(e, channels, params, &[])
+}
+
+/// [`reference`] with the engine's own state (CleanQ's ceiling, CopyQ's targets) loaded first.
+pub fn reference_with_state(e: &Export, channels: usize, params: &[(&'static str, f32)], state: &[u8]) -> Box<dyn Plugin> {
     let mut d = soundcraft_dsp::create(e.id).unwrap();
     d.set_offline(false);
     d.prepare(RATE, BLOCK, channels);
@@ -168,6 +173,9 @@ pub fn reference(e: &Export, channels: usize, params: &[(&'static str, f32)]) ->
         for (k, a) in soundcraft_plugin_export::irs::amp_assets(f64::from(RATE)) {
             d.set_asset(k, Some(a));
         }
+    }
+    if !state.is_empty() {
+        assert!(d.load_state(state), "{}: the engine refuses the state", e.id);
     }
     let info = soundcraft_dsp::plugin_info(e.id).unwrap();
     for p in info.params {
@@ -183,6 +191,8 @@ pub fn reference(e: &Export, channels: usize, params: &[(&'static str, f32)]) ->
 
 /// Runs a reference engine the way the shell runs it: `BLOCK` blocks split at each change.
 pub fn run_reference(d: &mut dyn Plugin, sidechain: bool, input: &[Vec<f32>], key: Option<&[Vec<f32>]>, changes: &[Change]) -> Vec<Vec<f32>> {
+    // As FreeDAWm's audio threads and the shell run (denormals flushed to zero).
+    let _ftz = soundcraft_sysmem::FlushDenormals::new();
     let frames = input[0].len();
     let info = d.info();
     let mut out = vec![Vec::with_capacity(frames); input.len()];

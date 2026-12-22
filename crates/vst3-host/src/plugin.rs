@@ -94,6 +94,8 @@ pub struct Vst3Plugin {
     extra: Vec<(usize, String)>,
     /// Which of `extra` the host takes (bit per entry).
     taken: u32,
+    /// The MIDI the plug-in sent during the last `process` (its event output bus).
+    midi: soundcraft_dsp::MidiOut,
     /// Each extra output's block (two channels), copied out after `process` while taken.
     extra_bufs: Vec<[Vec<f32>; 2]>,
 }
@@ -156,6 +158,7 @@ impl Vst3Plugin {
             offline: false,
             extra: Vec::new(),
             taken: 0,
+            midi: soundcraft_dsp::MidiOut::new(),
             extra_bufs: Vec::new(),
             ids,
             maps,
@@ -482,9 +485,15 @@ impl Plugin for Vst3Plugin {
         self.process_with_sidechain(io, frames, None);
     }
 
+    /// The MIDI the plug-in sent on its event output bus during the last `process`.
+    fn midi_out(&mut self, out: &mut soundcraft_dsp::MidiOut) {
+        out.copy_from(&self.midi);
+    }
+
     /// The key (when the plugin has a sidechain bus) goes to that bus, a mono key to every one
     /// of its channels; no key leaves the bus silent.
     fn process_with_sidechain(&mut self, io: &mut [Vec<f32>], frames: usize, key: Option<&[Vec<f32>]>) {
+        self.midi.clear();
         if !self.inst.is_active() || self.max_block == 0 {
             return;
         }
@@ -543,6 +552,7 @@ impl Plugin for Vst3Plugin {
                 self.position,
                 self.transport.as_ref(),
             );
+            self.inst.take_midi_out(offset, &mut self.midi);
             self.pending.clear();
             self.notes.drain(..k);
             self.position = self.position.saturating_add(i64::try_from(n).unwrap_or(0));
