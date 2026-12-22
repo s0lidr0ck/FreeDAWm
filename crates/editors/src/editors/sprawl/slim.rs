@@ -6,7 +6,7 @@
 //! editor's own code.
 
 use super::{AXIS_H, Editor, LANE_H, PALETTE, SCALE_W, band_dials, band_pos_in, bands_ui, dial_ui, header_pills, prelude, preset_strip_ui, scope_ui};
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::Host;
 use crate::editor_kit::controls::{PillStyle, pill_height};
 use crate::editor_kit::family;
@@ -40,7 +40,7 @@ pub fn slim_band_pos(frame: Rect, at: &[f32; SPLITS], i: usize, width: f32) -> P
     band_pos_in(slim_bands_rect(frame), at, i, width)
 }
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     // Scripts: `ui.mix.drawer {tab: "More"}` opens the More section.
     if family::take_drawer_tab(app, host, &mut st.fam).as_deref() == Some("More") {
         st.slim_more = true;

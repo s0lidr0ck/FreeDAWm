@@ -3,7 +3,6 @@
 //! segmented switches (every change goes through `mix.module_params`) and the display, drawn
 //! from the module's streams and live values while the session plays.
 
-use crate::SoundApp;
 use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, dial, pill_ex, segmented_ex};
 use crate::editor_kit::look::{font, paint_background, paint_panel, paint_title};
@@ -13,8 +12,6 @@ use egui::{Align2, Color32, Pos2, Rect, Stroke, Ui, Vec2, pos2, vec2};
 use soundcraft_dsp::analysis::Analysis;
 use soundcraft_dsp::plugins::meters as dsp;
 use soundcraft_dsp::spectrum::{Analyzer, bin_hz};
-use soundcraft_mix::StripMeter;
-use soundcraft_model::{ModuleId, Track};
 use std::sync::Arc;
 
 /// The meters' accent: instrument teal.
@@ -32,7 +29,7 @@ fn analysis(host: &Host) -> Option<Arc<Analysis>> {
 }
 
 /// A choice parameter as a segmented switch in `r`.
-fn choice_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, id: &'static str) {
+fn choice_row(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, id: &'static str) {
     let Some(p) = host.info.params.iter().find(|p| p.id == id) else { return };
     let opts: Vec<&str> = p.choices.to_vec();
     let sel = param(host, id).round().max(0.0) as usize;
@@ -42,7 +39,7 @@ fn choice_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, id: &'stati
 }
 
 /// A toggle parameter as a pill in `r`.
-fn toggle_pill(app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, id: &'static str, text: &str) {
+fn toggle_pill(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, id: &'static str, text: &str) {
     let on = param(host, id) > 0.5;
     if pill_ex(ui, r, id, &PALETTE, text, on, PillStyle::Small, PillLook::default()).clicked() {
         set_params(app, host, &[(id, if on { 0.0 } else { 1.0 })]);
@@ -78,7 +75,7 @@ const SPEC_H: f32 = 300.0;
 const FFT: usize = 8192;
 
 #[derive(Clone, Default)]
-pub(crate) struct SpectrumEditor {
+pub struct SpectrumEditor {
     an: Analyzer,
     l: Vec<f32>,
     r: Vec<f32>,
@@ -90,10 +87,6 @@ pub(crate) struct SpectrumEditor {
     hold: [Vec<f32>; 2],
 }
 
-pub(crate) fn draw_spectrum(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    crate::editor_kit::run_with::<SpectrumEditor>(app, ui, track, module, meters, |_, _| {});
-}
-
 impl VstEditor for SpectrumEditor {
     const PLUGIN: &'static str = "spectrum";
 
@@ -102,7 +95,6 @@ impl VstEditor for SpectrumEditor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         let body = frame(ui, host, "Spectrum", "Analyser");
         let row1 = Rect::from_min_size(body.min, vec2(body.width(), ROW_H));
         choice_row(app, ui, host, row1, "view");
@@ -217,12 +209,8 @@ impl SpectrumEditor {
 const HIST_H: f32 = 200.0;
 
 #[derive(Clone, Default)]
-pub(crate) struct LoudnessEditor {
+pub struct LoudnessEditor {
     hist: Vec<f32>,
-}
-
-pub(crate) fn draw_loudness(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    crate::editor_kit::run_with::<LoudnessEditor>(app, ui, track, module, meters, |_, _| {});
 }
 
 impl VstEditor for LoudnessEditor {
@@ -233,7 +221,6 @@ impl VstEditor for LoudnessEditor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         let body = frame(ui, host, "Loudness", "Meter");
         let row = Rect::from_min_size(body.min, vec2(body.width() - 90.0, ROW_H));
         choice_row(app, ui, host, row, "target");
@@ -313,13 +300,9 @@ const SCOPE: f32 = 260.0;
 const SCOPE_POINTS: usize = 2048;
 
 #[derive(Clone, Default)]
-pub(crate) struct PhaseEditor {
+pub struct PhaseEditor {
     l: Vec<f32>,
     r: Vec<f32>,
-}
-
-pub(crate) fn draw_phase(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    crate::editor_kit::run_with::<PhaseEditor>(app, ui, track, module, meters, |_, _| {});
 }
 
 impl VstEditor for PhaseEditor {
@@ -330,7 +313,6 @@ impl VstEditor for PhaseEditor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         let body = frame(ui, host, "Phase", "Meter");
         choice_row(app, ui, host, Rect::from_min_size(body.min, vec2(200.0, ROW_H)), "scope");
         if button(ui, Rect::from_min_size(pos2(body.right() - 110.0, body.top()), vec2(110.0, ROW_H)), "reset", "Reset hold") {
@@ -405,15 +387,11 @@ const TUNER_H: f32 = 170.0;
 const TUNER_SAMPLES: usize = 4096;
 
 #[derive(Clone, Default)]
-pub(crate) struct TunerEditor {
+pub struct TunerEditor {
     buf: Vec<f32>,
     /// The needle, smoothed (cents), and the last note read.
     cents: f32,
     last: Option<dsp::TunerReading>,
-}
-
-pub(crate) fn draw_tuner(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    crate::editor_kit::run_with::<TunerEditor>(app, ui, track, module, meters, |_, _| {});
 }
 
 impl VstEditor for TunerEditor {
@@ -424,7 +402,6 @@ impl VstEditor for TunerEditor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         let body = frame(ui, host, "Tuner", "");
         let a4 = param(host, "reference");
         let knob = Rect::from_min_size(body.min, vec2(70.0, 70.0));

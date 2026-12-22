@@ -10,20 +10,17 @@
 //!
 //! Every change goes through `mix.module_params`; a drag is one undo step.
 
-use crate::SoundApp;
 use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, pill_ex, pill_height};
 use crate::editor_kit::family::{self, Family, FamilyState};
 use crate::editor_kit::look::{CAPTION_SIZE, TINY_SIZE, paint_background, paint_panel, paint_title};
 use crate::editor_kit::palette::al;
 use crate::editor_kit::presets;
-use crate::editor_kit::{Host, VstEditor, VstPalette, argb, end_gesture, param, readouts, run_with};
+use crate::editor_kit::{Host, VstEditor, VstPalette, argb, end_gesture, param, readouts};
 use crate::module_graphs::freq_to_x;
 use crate::theme::regular;
 use egui::{Align2, Color32, Rect, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use soundcraft_dsp::plugins::keel as dsp;
-use soundcraft_mix::StripMeter;
-use soundcraft_model::{ModuleId, Track};
 
 // ============================================================================ layout
 
@@ -46,7 +43,7 @@ pub const ACCENT: u32 = 0xFFE0_A85A;
 pub const PALETTE: VstPalette = VstPalette::engine_look(argb(ACCENT));
 
 /// A/B and Undo walk every parameter.
-pub(crate) const FAMILY: Family = Family::new("Keel", &[]);
+pub const FAMILY: Family = Family::new("Keel", &[]);
 
 /// The widths of the four control groups (they fill the editor with [`GAP`] between them).
 const GROUP_W: [f32; 4] = [230.0, 230.0, 180.0, 130.0];
@@ -70,16 +67,12 @@ fn value_text(host: &Host, id: &str) -> String {
 // ============================================================================ the editor
 
 #[derive(Clone, Default)]
-pub(crate) struct Editor {
+pub struct Editor {
     init: bool,
     fam: FamilyState,
     /// The curve as last computed, and the settings it was computed for.
     curve: Vec<f32>,
     curve_for: Vec<f32>,
-}
-
-pub(crate) fn draw(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    run_with::<Editor>(app, ui, track, module, meters, |_, _| {});
 }
 
 impl VstEditor for Editor {
@@ -90,7 +83,6 @@ impl VstEditor for Editor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         editor_ui(self, app, ui, host);
     }
 }
@@ -100,7 +92,7 @@ fn keep_centre(r: Rect, w: f32, h: f32) -> Rect {
 }
 
 /// A row of small dials centred in `r`.
-fn dial_row(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, dials: &[(&str, &str)]) {
+fn dial_row(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, r: Rect, dials: &[(&str, &str)]) {
     let cell_w = (r.width() / dials.len().max(1) as f32).trunc();
     for (i, (id, label)) in dials.iter().enumerate() {
         let cell = Rect::from_min_size(pos2(r.left() + cell_w * i as f32, r.top()), vec2(cell_w, r.height()));
@@ -114,7 +106,7 @@ fn group_label(p: &egui::Painter, panel: Rect, text: &str) {
     p.text(pos2(panel.left() + 12.0, panel.top() + 13.0), Align2::LEFT_CENTER, text.to_uppercase(), regular(TINY_SIZE), PALETTE.text_faint);
 }
 
-fn header_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, header: Rect) {
+fn header_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, header: Rect) {
     let pal = &PALETTE;
     let title_w = paint_title(ui.painter(), header, "Keel", "Bass Amp", pal);
     let h = pill_height(PillStyle::Small);
@@ -188,7 +180,7 @@ fn curve_ui(st: &mut Editor, ui: &mut Ui, host: &Host, panel: Rect) {
     p.add(egui::Shape::line(pts, Stroke::new(2.0, pal.accent)));
 }
 
-fn controls_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, row: Rect) {
+fn controls_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, row: Rect) {
     let pal = &PALETTE;
     let mut x = row.left();
     let panels: Vec<Rect> = GROUP_W
@@ -229,7 +221,7 @@ fn controls_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, ro
     dial_row(app, ui, host, &mut st.fam, dials(b), &[("squeeze", "Squeeze"), ("output", "Output")]);
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     // Scripts: `ui.mix.drawer {tab: "Presets"}` opens the browser (the editor has no other tab).
     let _ = family::take_drawer_tab(app, host, &mut st.fam);
     if !st.init {
