@@ -11,6 +11,7 @@
 //! whether or not an editor is open). Interaction inventory: `docs/superpowers/editors/delay.md`.
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, led};
 use crate::editor_kit::controls::{PillLook, PillStyle, SelectionStyle, pill_ex};
 use crate::editor_kit::family::{self, Family, FamilyState, dial_attached, pill_param, segmented_param};
@@ -148,7 +149,7 @@ impl VstEditor for Editor {
         if self.slim { crate::editor_kit::slim::size(self.slim_h) } else { vec2(K_DEFAULT_WIDTH, required_height(ins)) }
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -160,18 +161,18 @@ impl VstEditor for Editor {
 // ---------------------------------------------------------------------------- the tempo
 
 /// `processor.getHostBpm()`: the session's tempo (`0` when it has none worth the name).
-fn host_bpm(host: &Host) -> f32 {
-    let t = host.session.tempo.tempo_at_tick(0) as f32;
+fn host_bpm(app: &dyn EditorHost) -> f32 {
+    let t = app.tempo_bpm();
     if t.is_finite() { t } else { 0.0 }
 }
 
 /// `processor.getEffectiveBpm()`: the engine's tempo in force (readout `[2]`) while it plays,
 /// else what it would take: the session's on Host (20 BPM or more), else the Manual BPM.
-fn effective_bpm(host: &Host, ro: Option<[f32; 8]>) -> f32 {
+fn effective_bpm(app: &dyn EditorHost, host: &Host, ro: Option<[f32; 8]>) -> f32 {
     if let Some(b) = ro.map(|r| r[2]).filter(|b| b.is_finite() && *b > 0.0) {
         return b;
     }
-    let hb = host_bpm(host);
+    let hb = host_bpm(app);
     if param(host, "tempoSrc") < 0.5 && hb >= 20.0 { hb } else { dd::knob_to_bpm(param(host, "tempo")) }
 }
 
@@ -273,7 +274,7 @@ pub fn tempo_readout(want_host: bool, host_bpm: f32, bpm: f32) -> String {
     }
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host) {
     let pal = &PALETTE;
     let r = host.rect;
     let p = ui.painter().clone();
@@ -297,7 +298,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
     let style = model(ins, "style");
     let l = layout(r, a.heads);
     let ro = readouts(host);
-    let bpm = effective_bpm(host, ro);
+    let bpm = effective_bpm(app, host, ro);
 
     // ---- paint(): the title (drawn by the header), the blurb, the panel, the help, the tempo.
     p.text(pos2(l.blurb.left(), l.blurb.center().y), Align2::LEFT_CENTER, dc::style_blurb(style), font(BLURB_SIZE, false), pal.text_body);
@@ -318,7 +319,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
     }
 
     // ---- main dials: Time and Note share the first slot.
-    let dial = |app: &mut SoundApp, ui: &mut Ui, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, small: bool| {
+    let dial = |app: &mut dyn EditorHost, ui: &mut Ui, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, small: bool| {
         dial_ctl(app, ui, host, fam, rect, id, label, small, bpm);
     };
     let cols = columns(l.main, 4);
@@ -413,7 +414,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
     pill_param(app, ui, host, &mut st.fam, &FAM, at(f.right() - 62.0, 62.0), pal, "freeze", "Freeze", PLAIN);
     pill_param(app, ui, host, &mut st.fam, &FAM, at(f.right() - 62.0 - 6.0 - 70.0, 70.0), pal, "reverse", "Reverse", PLAIN);
     let readout = Rect::from_min_max(pos2(f.left() + 54.0 + 6.0 + 46.0 + 12.0, f.top()), pos2(f.right() - 62.0 - 6.0 - 70.0 - 12.0, f.bottom()));
-    let text = tempo_readout(param(host, "tempoSrc") < 0.5, host_bpm(host), bpm);
+    let text = tempo_readout(param(host, "tempoSrc") < 0.5, host_bpm(app), bpm);
     p.with_clip_rect(readout).text(pos2(readout.left(), readout.center().y), Align2::LEFT_CENTER, text, font(CAPTION_SIZE, false), pal.text_faint);
 
     // The timer (gate lamp, tempo readouts) runs while the engine plays.
@@ -424,7 +425,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
 
 /// A dial bound to `id` (`attachDial` / `attachSteppedDial`) with its `formatValue` readout.
 #[allow(clippy::too_many_arguments)]
-fn dial_ctl(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, small: bool, bpm: f32) {
+fn dial_ctl(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, fam: &mut FamilyState, rect: Rect, id: &str, label: &str, small: bool, bpm: f32) {
     let text = value_text(host, id, param(host, id), bpm);
     let o = DialOpts { label, value_text: &text, small, ..DialOpts::default() };
     dial_attached(app, ui, host, fam, &FAM, rect, &PALETTE, id, &o);
@@ -432,7 +433,7 @@ fn dial_ctl(app: &mut SoundApp, ui: &mut Ui, host: &Host, fam: &mut FamilyState,
 
 /// The Tap pill in `r` (`tap()`): Tap at 1, back to 0 after 60 ms (a parameter is only seen per
 /// block), one undo step.
-fn tap_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn tap_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     let held = st.tap_since.is_some();
     if pill_ex(ui, r, "tap", &PALETTE, "Tap", false, PillStyle::Small, PLAIN).clicked() && !held {
         end_gesture(app);

@@ -13,7 +13,7 @@ use super::{
     ACCENT, BIG_IDS, Editor, HeaderRects, LANE_ON, PALETTE, SMALL_IDS, curve, gr_meter, header_controls, knob_laid, lane_param, param, pick_style,
     prelude, small_w, style_of, style_short_name, values,
 };
-use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, LabelLayout, PillStyle, dial, pill_height};
 use crate::editor_kit::look::{paint_background, paint_title};
 use crate::editor_kit::palette::al;
@@ -29,7 +29,7 @@ const DISPLAY_H: f32 = 158.0;
 const SLOT_KNOB: f32 = 38.0;
 const XOVER_H: f32 = 50.0;
 
-pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+pub(super) fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let ed = host.rect;
     if prelude(st, app, ui, host) {
         return;
@@ -153,7 +153,7 @@ pub(super) fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: 
 /// The dry and lane slots, side by side in `r` (its top; returns the bottom): the lane's letter
 /// (a press selects it, as the mixer's header), its On button, its level as a knob, and its
 /// circuit and level under it. The same commands and undo steps as the lane mixer.
-fn slots(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect, split: i64) -> f32 {
+fn slots(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect, split: i64) -> f32 {
     let multiband = split == dsp::comp_engine_dsp::SPLIT_MULTIBAND;
     let serial = split == dsp::comp_engine_dsp::SPLIT_SERIAL;
     let col_w = (r.width() / 4.0).floor();
