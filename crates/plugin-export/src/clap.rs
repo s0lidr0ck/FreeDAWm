@@ -15,12 +15,14 @@ use crate::{Export, VENDOR, VERSION};
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE,
-    CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, clap_event_header,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
+    CLAP_EVENT_TRANSPORT, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, clap_event_header, clap_event_midi, clap_event_note,
     clap_event_param_value, clap_event_transport, clap_input_events, clap_output_events,
 };
 use clap_sys::ext::audio_ports::{CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_STEREO, clap_audio_port_info, clap_plugin_audio_ports};
 use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_plugin_latency};
+use clap_sys::ext::note_ports::{CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI, clap_note_port_info, clap_plugin_note_ports};
 use clap_sys::ext::params::{
     CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_BYPASS, CLAP_PARAM_IS_ENUM, CLAP_PARAM_IS_STEPPED, CLAP_PARAM_RESCAN_TEXT,
     CLAP_PARAM_RESCAN_VALUES, clap_host_params, clap_param_info, clap_plugin_params,
@@ -288,6 +290,10 @@ unsafe extern "C" fn plugin_activate(p: *const clap_plugin, sample_rate: f64, _m
     let ok = guard(false, || {
         engine.set_offline(i.offline.load(Ordering::Acquire));
         let max = (max as usize).clamp(1, MAX_BLOCK);
+        // A CLAP host hands over a buffer for every output port: each extra output is taken.
+        for k in 0..i.shared.extra_outputs().len() {
+            i.shared.set_output_taken(k, true);
+        }
         if !engine.activate(sample_rate, max, 2) {
             return false;
         }
@@ -393,6 +399,67 @@ unsafe fn read_events(shared: &Shared, engine: &mut Engine, events: *const clap_
             // SAFETY: the header says it is a transport event of that size.
             let t = unsafe { &*h.cast::<clap_event_transport>() };
             engine.set_transport(&transport_of(t));
+        } else if !shared.info.is_instrument {
+            // Notes only reach an instrument.
+        } else if (head.type_ == CLAP_EVENT_NOTE_ON || head.type_ == CLAP_EVENT_NOTE_OFF || head.type_ == CLAP_EVENT_NOTE_CHOKE)
+            && head.size as usize >= std::mem::size_of::<clap_event_note>()
+        {
+            // SAFETY: the header says it is a note event of that size.
+            let e = unsafe { &*h.cast::<clap_event_note>() };
+            // A key or channel of -1 (a wildcard) has no MIDI note: skipped.
+            let (Ok(key), Ok(ch)) = (u8::try_from(e.key), u8::try_from(e.channel)) else { continue };
+            if key > 127 || e.port_index > 0 {
+                continue;
+            }
+            let vel = if e.velocity.is_finite() { (e.velocity.clamp(0.0, 1.0) * 127.0).round() as u8 } else { 0 };
+            let msg = match head.type_ {
+                // Velocity 0 would be a note off in MIDI: the softest note instead.
+                CLAP_EVENT_NOTE_ON => [0x90 | (ch & 0x0F), key, vel.max(1)],
+                CLAP_EVENT_NOTE_OFF => [0x80 | (ch & 0x0F), key, vel],
+                _ => [0x80 | (ch & 0x0F), key, 0],
+            };
+            engine.queue_midi(head.time, msg);
+        } else if head.type_ == CLAP_EVENT_MIDI && head.size as usize >= std::mem::size_of::<clap_event_midi>() {
+            // SAFETY: the header says it is a MIDI event of that size.
+            let e = unsafe { &*h.cast::<clap_event_midi>() };
+            if e.port_index == 0 && (0x80..0xF0).contains(&e.data[0]) {
+                engine.queue_midi(head.time, e.data);
+            }
+        }
+    }
+}
+
+/// Pushes the MIDI the engine emitted in its last run (`start` frames into the host block) to the
+/// host: notes as CLAP note events, anything else as a MIDI event.
+///
+/// # Safety
+/// `events` is null or a live host output event list.
+unsafe fn send_midi(events: *const clap_output_events, engine: &Engine, start: usize) {
+    // SAFETY: the caller's contract.
+    let Some(push) = (unsafe { events.as_ref() }).and_then(|l| l.try_push) else { return };
+    for e in engine.midi_out() {
+        let time = u32::try_from(start.saturating_add(e.offset as usize)).unwrap_or(u32::MAX);
+        let [status, d1, d2] = e.msg;
+        let head = |type_: u16, size: usize| clap_event_header { size: size as u32, time, space_id: CLAP_CORE_EVENT_SPACE_ID, type_, flags: 0 };
+        match status & 0xF0 {
+            0x80 | 0x90 => {
+                let on = status & 0xF0 == 0x90 && d2 > 0;
+                let note = clap_event_note {
+                    header: head(if on { CLAP_EVENT_NOTE_ON } else { CLAP_EVENT_NOTE_OFF }, std::mem::size_of::<clap_event_note>()),
+                    note_id: -1,
+                    port_index: 0,
+                    channel: i16::from(status & 0x0F),
+                    key: i16::from(d1 & 0x7F),
+                    velocity: f64::from(d2 & 0x7F) / 127.0,
+                };
+                // SAFETY: a live list; the event is a local the host copies.
+                unsafe { push(events, &raw const note.header) };
+            }
+            _ => {
+                let midi = clap_event_midi { header: head(CLAP_EVENT_MIDI, std::mem::size_of::<clap_event_midi>()), port_index: 0, data: e.msg };
+                // SAFETY: as above.
+                unsafe { push(events, &raw const midi.header) };
+            }
         }
     }
 }
@@ -435,13 +502,16 @@ unsafe extern "C" fn plugin_process(p: *const clap_plugin, process: *const clap_
         unsafe {
             gui::push_edits(&i.shared, pr.out_events)
         };
-        let main_in = if pr.audio_inputs_count > 0 { pr.audio_inputs } else { std::ptr::null() };
-        let key_in = if pr.audio_inputs_count > 1 && i.shared.info.sidechain && !pr.audio_inputs.is_null() {
-            // SAFETY: more than one input buffer.
-            unsafe { pr.audio_inputs.add(1) }
+        let instrument = i.shared.info.is_instrument;
+        let main_in = if pr.audio_inputs_count > 0 && !instrument { pr.audio_inputs } else { std::ptr::null() };
+        let key_port = usize::from(!instrument);
+        let key_in = if pr.audio_inputs_count as usize > key_port && i.shared.info.sidechain && !pr.audio_inputs.is_null() {
+            // SAFETY: more than `key_port` input buffers.
+            unsafe { pr.audio_inputs.add(key_port) }
         } else {
             std::ptr::null()
         };
+        let extra_outs = (pr.audio_outputs_count as usize).saturating_sub(1).min(i.shared.extra_outputs().len());
         // SAFETY: the host's sidechain buffer (or null).
         let has_key = !unsafe { channel(key_in, 0) }.is_null();
         let ch = engine.channels();
@@ -473,12 +543,30 @@ unsafe extern "C" fn plugin_process(p: *const clap_plugin, process: *const clap_
                 }
             }
             engine.run(n, has_key, start + n >= frames);
+            if i.shared.info.midi_out {
+                // SAFETY: the host's output event list (or null), live for this call.
+                unsafe { send_midi(pr.out_events, engine, start) };
+            }
             for c in 0..out_ch {
                 // SAFETY: the host's output buffer.
                 let dst = unsafe { channel(out, c) };
                 if let (Some(src), false) = (engine.output(c.min(ch.saturating_sub(1))).and_then(|s| s.get(..n)), dst.is_null()) {
                     // SAFETY: `start + n` <= `frames` samples, written after reading the input.
                     unsafe { std::slice::from_raw_parts_mut(dst.add(start), n) }.copy_from_slice(src);
+                }
+            }
+            for k in 0..extra_outs {
+                // SAFETY: more than `k + 1` output buffers.
+                let port = unsafe { pr.audio_outputs.add(k + 1) }.cast_const();
+                // SAFETY: the host's buffer.
+                let port_ch = unsafe { port.as_ref() }.map_or(0, |b| b.channel_count as usize);
+                for c in 0..port_ch.min(2) {
+                    // SAFETY: the host's buffer, `frames` samples per channel.
+                    let dst = unsafe { channel(port, c) };
+                    if let (Some(src), false) = (engine.extra_output(k, c).and_then(|s| s.get(..n)), dst.is_null()) {
+                        // SAFETY: `start + n` <= `frames` samples of a host channel.
+                        unsafe { std::slice::from_raw_parts_mut(dst.add(start), n) }.copy_from_slice(src);
+                    }
                 }
             }
             start += n;
@@ -529,6 +617,8 @@ unsafe extern "C" fn plugin_get_extension(p: *const clap_plugin, id: *const c_ch
             (&raw const TAIL).cast()
         } else if id == CLAP_EXT_RENDER {
             (&raw const RENDER).cast()
+        } else if id == CLAP_EXT_NOTE_PORTS {
+            (&raw const NOTE_PORTS).cast()
         } else {
             std::ptr::null()
         }
@@ -1147,13 +1237,7 @@ unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostre
         // SAFETY: a plug-in we made; the host's stream (or null).
         let (Some(i), Some(s)) = (unsafe { inst(p) }, unsafe { stream.as_ref() }) else { return false };
         let Some(write) = s.write else { return false };
-        let engine_state = if i.shared.is_active() {
-            Vec::new()
-        } else {
-            // SAFETY: inactive: no audio-thread call runs.
-            unsafe { i.engine() }.engine_state()
-        };
-        let blob = i.shared.save_state(&engine_state);
+        let blob = i.shared.save_state(&i.shared.engine_state());
         let mut at = 0usize;
         while at < blob.len() {
             let rest = blob.get(at..).unwrap_or(&[]);
@@ -1187,10 +1271,8 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
                 return false;
             }
         }
-        let Some(engine_state) = i.shared.load_state(&data) else { return false };
-        if !i.shared.is_active() {
-            // SAFETY: inactive: no audio-thread call runs.
-            unsafe { i.engine() }.set_pending_engine_state(engine_state);
+        if i.shared.load_state(&data).is_none() {
+            return false;
         }
         i.rescan_values();
         true
@@ -1205,7 +1287,12 @@ unsafe extern "C" fn ports_count(p: *const clap_plugin, is_input: bool) -> u32 {
     guard(0, || {
         // SAFETY: a plug-in we made.
         let Some(i) = (unsafe { inst(p) }) else { return 0 };
-        if is_input { 1 + u32::from(i.shared.info.sidechain) } else { 1 }
+        let n = if is_input {
+            usize::from(!i.shared.info.is_instrument) + usize::from(i.shared.info.sidechain)
+        } else {
+            1 + i.shared.extra_outputs().len()
+        };
+        u32::try_from(n).unwrap_or(0)
     })
 }
 
@@ -1213,10 +1300,15 @@ unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool
     guard(false, || {
         // SAFETY: a plug-in we made; the host's writable info (or null).
         let (Some(i), Some(info)) = (unsafe { inst(p) }, unsafe { info.as_mut() }) else { return false };
+        let instrument = i.shared.info.is_instrument;
+        let key_port = u32::from(!instrument);
+        let extra = index.checked_sub(1).and_then(|k| i.shared.extra_outputs().get(k as usize));
         let (id, name, flags, pair) = match (is_input, index) {
-            (true, 0) => (0, "Input", CLAP_AUDIO_PORT_IS_MAIN, 1),
-            (true, 1) if i.shared.info.sidechain => (2, "Sidechain", 0, CLAP_INVALID_ID),
-            (false, 0) => (1, "Output", CLAP_AUDIO_PORT_IS_MAIN, 0),
+            (true, 0) if !instrument => (0, "Input", CLAP_AUDIO_PORT_IS_MAIN, 1),
+            (true, k) if k == key_port && i.shared.info.sidechain => (2, "Sidechain", 0, CLAP_INVALID_ID),
+            (false, 0) => (1, "Output", CLAP_AUDIO_PORT_IS_MAIN, if instrument { CLAP_INVALID_ID } else { 0 }),
+            // An instrument's extra outputs: ids 3 and up.
+            (false, k) if extra.is_some() => (2 + k, extra.map_or("", String::as_str), 0, CLAP_INVALID_ID),
             _ => return false,
         };
         info.id = id;
@@ -1225,6 +1317,33 @@ unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool
         info.channel_count = 2;
         info.port_type = CLAP_PORT_STEREO.as_ptr();
         info.in_place_pair = pair;
+        true
+    })
+}
+
+static NOTE_PORTS: clap_plugin_note_ports = clap_plugin_note_ports { count: Some(note_ports_count), get: Some(note_ports_get) };
+
+/// An instrument's note input, Shale's MIDI out: one note port each.
+unsafe extern "C" fn note_ports_count(p: *const clap_plugin, is_input: bool) -> u32 {
+    guard(0, || {
+        // SAFETY: a plug-in we made.
+        let Some(i) = (unsafe { inst(p) }) else { return 0 };
+        u32::from(if is_input { i.shared.info.is_instrument } else { i.shared.info.midi_out })
+    })
+}
+
+unsafe extern "C" fn note_ports_get(p: *const clap_plugin, index: u32, is_input: bool, info: *mut clap_note_port_info) -> bool {
+    guard(false, || {
+        // SAFETY: a plug-in we made; the host's writable info (or null).
+        let (Some(i), Some(info)) = (unsafe { inst(p) }, unsafe { info.as_mut() }) else { return false };
+        let has = if is_input { i.shared.info.is_instrument } else { i.shared.info.midi_out };
+        if index != 0 || !has {
+            return false;
+        }
+        info.id = 0;
+        info.supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
+        info.preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+        put_c8(&mut info.name, if is_input { "MIDI In" } else { "MIDI Out" });
         true
     })
 }

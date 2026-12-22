@@ -1,4 +1,4 @@
-//! The plug-ins' own editors: FreeDAWm's FireStation editors (`soundcraft_ui_egui`'s
+//! The plug-ins' own editors: FreeDAWm's FireStation editors (`soundcraft_editors`'s
 //! [`StandaloneEditor`]) drawn with egui in the host's window (`soundcraft_plugin_window`),
 //! against an [`EditorHost`] made of the instance's [`Shared`] store. The VST3 view and the CLAP
 //! `clap.gui` extension (in `vst3.rs` / `clap.rs`) are thin shells over [`Gui`]; this module has
@@ -19,12 +19,12 @@
 
 use crate::core::Shared;
 use serde_json::{Map, Value};
-use soundcraft_mix::{ModuleMeter, StripMeter};
+use soundcraft_editors::editor_kit::presets::DirtyRef;
+use soundcraft_editors::editor_kit::standalone::{StandaloneEditor, fonts_and_theme};
+use soundcraft_editors::editor_kit::{EditorHost, GestureEvent, Host, ParamGestures};
+use soundcraft_editors::meters::{Meters, ModuleMeter};
 use soundcraft_model::{Insert, ModuleId};
 use soundcraft_plugin_window::{Driver, PluginWindow, RawParent, ResizeFn, UiFn, WindowOptions, egui, request_resize};
-use soundcraft_ui_egui::editor_kit::presets::DirtyRef;
-use soundcraft_ui_egui::editor_kit::standalone::{StandaloneEditor, fonts_and_theme};
-use soundcraft_ui_egui::editor_kit::{EditorHost, GestureEvent, Host, ParamGestures};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 /// The plug-ins that open their FreeDAWm editor; every other one shows the host's generic
 /// parameter editor. Adding one is a line here, once its editor runs standalone
-/// (`soundcraft_ui_egui::editor_kit::standalone::PLUGINS`).
+/// (`soundcraft_editors::editor_kit::standalone::PLUGINS`).
 pub const EDITORS: &[&str] = &[
     "fs_comp",
     "fs_delay",
@@ -263,7 +263,7 @@ impl EditorHost for PlugHost {
     }
 
     fn set_ui_state(&mut self, _host: &Host, entries: &[(&str, Value)]) {
-        let mut m = soundcraft_ui_egui::editor_kit::ui_state(&self.ins);
+        let mut m = soundcraft_editors::editor_kit::ui_state(&self.ins);
         for (k, v) in entries {
             m.insert((*k).to_string(), v.clone());
         }
@@ -329,14 +329,14 @@ struct Frame {
 
 impl Frame {
     /// The live values as FreeDAWm's meters carry them (`None` before the engine ever ran).
-    fn meters(&self) -> Option<StripMeter> {
+    fn meters(&self) -> Option<Meters> {
         let r = self.host.shared.meters.take();
         if r.blocks == 0 {
             return None;
         }
-        let m = ModuleMeter { module: MODULE, in_peak: r.in_peak, out_peak: r.out_peak, gr_db: r.gr, readouts: r.readouts, failed: false, load: 0.0 };
+        let m = ModuleMeter { module: MODULE, in_peak: r.in_peak, out_peak: r.out_peak, gr_db: r.gr, readouts: r.readouts };
         let analysis = self.host.shared.analysis().map(|a| vec![(MODULE, a)]).unwrap_or_default();
-        Some(StripMeter { peak: r.peak, peaks: r.peak.to_vec(), gain_reduction_db: r.gr_max, modules: vec![m], analysis, ..StripMeter::default() })
+        Some(Meters { modules: vec![m], analysis })
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -620,11 +620,11 @@ mod tests {
     fn every_editor_runs_standalone_and_every_other_plug_in_has_none() {
         for e in &crate::EXPORTS {
             let s = Shared::new(e).unwrap();
-            let want = soundcraft_ui_egui::editor_kit::standalone::PLUGINS.contains(&e.id) && has_editor(e.id);
+            let want = soundcraft_editors::editor_kit::standalone::PLUGINS.contains(&e.id) && has_editor(e.id);
             assert_eq!(wanted_size(&s, 1.0).is_some(), want, "{}", e.id);
         }
         for id in EDITORS {
-            assert!(soundcraft_ui_egui::editor_kit::standalone::PLUGINS.contains(id), "{id} is not a standalone editor");
+            assert!(soundcraft_editors::editor_kit::standalone::PLUGINS.contains(id), "{id} is not a standalone editor");
         }
     }
 

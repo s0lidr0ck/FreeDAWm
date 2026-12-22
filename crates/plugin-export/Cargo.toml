@@ -18,16 +18,15 @@ crate-type = ["cdylib", "rlib"]
 # window). Without it every plug-in shows the host's generic parameter editor; `xtask` builds
 # without it (it reads only the export table).
 default = ["editor"]
-editor = ["dep:soundcraft-ui-egui", "dep:soundcraft-plugin-window", "dep:soundcraft-model", "dep:soundcraft-mix", "dep:serde_json", "dep:egui"]
+editor = ["dep:soundcraft-editors", "dep:soundcraft-plugin-window", "dep:soundcraft-model", "dep:serde_json", "dep:egui"]
 
 [dependencies]
 soundcraft-dsp.workspace = true
 soundcraft-sysmem.workspace = true
 clap-sys = "0.5"
-soundcraft-ui-egui = { workspace = true, optional = true }
+soundcraft-editors = { workspace = true, optional = true }
 soundcraft-plugin-window = { workspace = true, optional = true }
 soundcraft-model = { workspace = true, optional = true }
-soundcraft-mix = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
 

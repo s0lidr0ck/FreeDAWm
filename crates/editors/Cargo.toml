@@ -1,0 +1,19 @@
+[package]
+name = "soundcraft-editors"
+description = "SoundCraft's VST-faithful plug-in editors and their kit, drawn against EditorHost (the app or a plug-in wrapper)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.95"
+repository.workspace = true
+
+[dependencies]
+soundcraft-dsp.workspace = true
+soundcraft-model.workspace = true
+egui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

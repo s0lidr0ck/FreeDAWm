@@ -19,6 +19,7 @@ mod display;
 mod slim;
 
 use crate::SoundApp;
+use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, dial, pill_ex, segmented_ex, segmented_id, tip};
 use crate::editor_kit::family::{self, Family, FamilyState, preset_name};
 use crate::editor_kit::look::{font, tracked_text, tracked_width};
@@ -184,7 +185,8 @@ impl VstEditor for Editor {
             .unwrap_or(0.0);
     }
 
-    fn ui(&mut self, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+    fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
+        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -695,7 +697,8 @@ fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host
 /// parameter as the knob).
 fn display_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
     let module_key = crate::module_graphs::module_key(host.track.0, host.ins.id.0);
-    let streams = crate::chain_view::streams_for(ui, host.track, host.ins, host.meters);
+    let streams =
+        soundcraft_editors::chain_view::streams_for(ui, host.track, host.ins, crate::module_graphs::graph_kind(&host.ins.plugin), host.meters);
     let empty = VecDeque::new();
     let live_bins = streams.as_deref().map_or(&empty, |s| &s.shale);
     let thresh_db = sd::knob_to_thresh_db(param(host, "threshold"));

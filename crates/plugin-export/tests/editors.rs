@@ -301,7 +301,7 @@ mod linux {
                     let input = signal(FRAMES / 8);
                     let mut a = reference(e, 2, &[(param, v)]);
                     let mut b = reference(e, 2, &[]);
-                    if run_reference(a.as_mut(), false, &input, None, &[]) != run_reference(b.as_mut(), false, &input, None, &[]) {
+                    if run_reference(a.as_mut(), false, &input, None, &[], &[]) != run_reference(b.as_mut(), false, &input, None, &[], &[]) {
                         return at;
                     }
                     eprintln!("{}: {param} at {at:?} is not audible with the defaults; looking on", e.id);
@@ -337,7 +337,7 @@ mod linux {
 
         // The audio from here on, then the engine with the dial's value from the start.
         let input = signal(FRAMES / 8);
-        let got = run_host(p.as_mut(), &input, None, &[]);
+        let got = run_host(p.as_mut(), &input, None, &[], &[]);
         // CLAP reports the editor's gestures from `process` (the plug-in's output events).
         g.extend(ed.take_gestures());
         let (host_id, last) = one_gesture(&g).unwrap_or_else(|| panic!("{what}: no begin, values, end for one parameter: {g:?}"));
@@ -346,9 +346,9 @@ mod linux {
         let padded: Vec<Vec<f32>> = input.iter().map(|c| [vec![0.0f32; BLOCK], c.clone()].concat()).collect();
         let tail = |o: Vec<Vec<f32>>| -> Vec<Vec<f32>> { o.into_iter().map(|c| c[BLOCK..].to_vec()).collect() };
         let mut want = reference(e, 2, &[]);
-        let want = tail(run_reference(want.as_mut(), false, &padded, None, &[Change { at: BLOCK, param, value: last }]));
+        let want = tail(run_reference(want.as_mut(), false, &padded, None, &[Change { at: BLOCK, param, value: last }], &[]));
         let mut plain = reference(e, 2, &[]);
-        let plain = tail(run_reference(plain.as_mut(), false, &padded, None, &[]));
+        let plain = tail(run_reference(plain.as_mut(), false, &padded, None, &[], &[]));
         assert!(got != plain, "{what}: the drag on {param} changed nothing audible");
         assert!(got == want, "{what}: the audio is not bit-identical to the engine with {param} = {last}");
         eprintln!(
@@ -408,9 +408,9 @@ mod linux {
             assert!(x.editor_windows(e.name).is_empty(), "{}: windows left after 20 cycles", h.name());
             // Still a working plug-in.
             let input = signal(BLOCK * 8);
-            let got = run_host(p.as_mut(), &input, None, &[]);
+            let got = run_host(p.as_mut(), &input, None, &[], &[]);
             let mut want = reference(e, 2, &[]);
-            assert!(got == run_reference(want.as_mut(), false, &input, None, &[]), "{}: audio after 20 editor cycles", h.name());
+            assert!(got == run_reference(want.as_mut(), false, &input, None, &[], &[]), "{}: audio after 20 editor cycles", h.name());
         }
     }
 

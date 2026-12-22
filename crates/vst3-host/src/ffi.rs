@@ -1992,6 +1992,41 @@ impl NoteEvent {
     }
 }
 
+/// A plug-in's output event as a MIDI 1.0 channel message (`None` for kinds MIDI has no message
+/// for).
+fn midi_of_event(e: &sv::Event) -> Option<[u8; 3]> {
+    let seven = |v: f32| (v.clamp(0.0, 1.0) * 127.0).round() as u8;
+    let ch = |c: i16| u8::try_from(c).unwrap_or(0) & 0x0F;
+    let t = u32::from(e.r#type);
+    // SAFETY: the union member read is the one the event's type names.
+    unsafe {
+        if t == sv::Event_::EventTypes_::kNoteOnEvent as u32 {
+            let n = e.__field0.noteOn;
+            let vel = seven(n.velocity);
+            // A note on at velocity 0 is a note off in MIDI: send the softest note instead.
+            Some([0x90 | ch(n.channel), u8::try_from(n.pitch).ok()? & 0x7F, vel.max(1)])
+        } else if t == sv::Event_::EventTypes_::kNoteOffEvent as u32 {
+            let n = e.__field0.noteOff;
+            Some([0x80 | ch(n.channel), u8::try_from(n.pitch).ok()? & 0x7F, seven(n.velocity)])
+        } else if t == sv::Event_::EventTypes_::kPolyPressureEvent as u32 {
+            let n = e.__field0.polyPressure;
+            Some([0xA0 | ch(n.channel), u8::try_from(n.pitch).ok()? & 0x7F, seven(n.pressure)])
+        } else if t == sv::Event_::EventTypes_::kLegacyMIDICCOutEvent as u32 {
+            let c = e.__field0.midiCCOut;
+            let chan = u8::try_from(c.channel).unwrap_or(0) & 0x0F;
+            let (v1, v2) = (u8::try_from(c.value).unwrap_or(0) & 0x7F, u8::try_from(c.value2).unwrap_or(0) & 0x7F);
+            match c.controlNumber {
+                n @ 0..=127 => Some([0xB0 | chan, n, v1]),
+                128 => Some([0xD0 | chan, v1, 0]),
+                129 => Some([0xE0 | chan, v1, v2]),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+}
+
 /// Planar f32 buffers for every audio bus in one direction, with the pointer tables VST3 needs.
 /// Allocated in `new`; `process` only rewrites pointers in place (no allocation).
 pub(crate) struct BusBuffers {
@@ -2553,6 +2588,11 @@ impl Instance {
             // SAFETY: valid component; event input bus 0 exists.
             unsafe { self.component.activateBus(event as sv::MediaType, din as sv::BusDirection, 0, 1) };
         }
+        if self.bus_count(event, dout) > 0 {
+            // A MIDI output (a drum gate's note per hit, an arpeggiator): on, so it sends.
+            // SAFETY: valid component; event output bus 0 exists.
+            unsafe { self.component.activateBus(event as sv::MediaType, dout as sv::BusDirection, 0, 1) };
+        }
         self.event_in = layout.event_input;
         let sample32 = sv::SymbolicSampleSizes_::kSample32 as i32;
         // SAFETY: valid processor.
@@ -2617,6 +2657,21 @@ impl Instance {
     /// `controls` (time, id, value) one point at their time when it falls in this call (the last
     /// one wins per parameter), and `notes` (sorted by time) have their times made relative to
     /// `offset`; a SysEx among them points into `sysex`.
+    /// The MIDI the plug-in sent in the last [`Instance::process`] (note on/off, poly pressure and
+    /// legacy MIDI CC output events), as MIDI 1.0 messages at `offset` plus their sample offset.
+    /// Audio thread: no allocation.
+    pub fn take_midi_out(&self, offset: u32, out: &mut soundcraft_dsp::MidiOut) {
+        self.out_events.with(|v| {
+            for e in v.iter() {
+                let at = offset.saturating_add(u32::try_from(e.sampleOffset).unwrap_or(0));
+                if let Some(msg) = midi_of_event(e) {
+                    out.push(at, msg);
+                }
+            }
+            v.clear();
+        });
+    }
+
     pub fn process(
         &mut self,
         frames: usize,

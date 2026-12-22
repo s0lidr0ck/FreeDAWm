@@ -8,6 +8,8 @@
 //! FireStation engine's lanes, bands, sections) shows the groups as tabs, one group at a time.
 //! A drag is one undo step. Third-party modules have no drawer: their own window opens instead.
 
+pub use soundcraft_editors::module_drawer::*;
+
 use crate::SoundApp;
 use crate::chain_view::{cleanq_drag, knobs_menu, live_values, streams_for};
 use crate::engine_ui::engine_ui;
@@ -22,8 +24,6 @@ use soundcraft_mix::StripMeter;
 use soundcraft_model::{Insert, ModuleId, Session, Track, TrackId};
 use std::collections::{HashMap, VecDeque};
 
-/// Width of the drawer column.
-pub const DRAWER_W: f32 = 280.0;
 /// Gain-reduction points kept per drawer: four seconds, one every [`GR_TICK`].
 pub const GR_HISTORY_LEN: usize = 240;
 /// Seconds between gain-reduction points, whatever the frame rate.
@@ -214,12 +214,6 @@ pub fn drawer_groups_for(info: &PluginInfo, ins: &Insert) -> Vec<&'static str> {
 pub enum Switch {
     Show { label: &'static str, opts: &'static [&'static str] },
     Hide,
-}
-
-/// The current value of a choice parameter of `ins` as a whole index (its default when unset).
-pub(crate) fn model_index(ins: &Insert, pid: &str) -> i32 {
-    let p = soundcraft_dsp::plugin_info(&ins.plugin).and_then(|i| i.param(pid));
-    p.map_or(0, |p| p.clamp(ins.params.get(pid).copied().unwrap_or(p.default)).round() as i32)
 }
 
 /// Whether the hero knob does anything in the engine's current model (`EngineUi::hero_applies`:
@@ -1010,24 +1004,6 @@ pub(crate) fn drawer(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: Mod
             }
         }
     });
-}
-
-/// A cabinet impulse response's name as the drawer shows it: a bundled Fender IR by its mic and
-/// position ("Twin 2x12 · R121 1 - Cap"), a Marshall one by its name, a file by its stem.
-pub fn ir_label(reference: &str) -> String {
-    const FENDER: &str = "1971 Fender Twin Reverb 2x12 Oxford 12T6-10 - ";
-    match reference.strip_prefix("bundled:") {
-        Some(name) => {
-            let (folder, file) = name.split_once('/').unwrap_or(("", name));
-            let stem = file.strip_suffix(".wav").unwrap_or(file);
-            match stem.strip_prefix(FENDER) {
-                Some(rest) => format!("Twin 2x12 · {rest}"),
-                None if folder.is_empty() => stem.to_string(),
-                None => format!("{folder} · {stem}"),
-            }
-        }
-        None => std::path::Path::new(reference).file_stem().and_then(|s| s.to_str()).unwrap_or(reference).to_string(),
-    }
 }
 
 /// The bundled IRs as the picker groups them: (folder, mic, position, name). A Marshall IR has no

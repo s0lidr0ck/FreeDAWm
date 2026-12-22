@@ -13,7 +13,7 @@ pub mod brand_art;
 pub mod browser;
 pub mod capture_progress;
 pub mod chain_view;
-pub mod chamber_plan;
+pub use soundcraft_editors::chamber_plan;
 pub mod channel_width;
 pub mod chord_pads;
 pub mod cleanq_ceiling;
@@ -21,7 +21,7 @@ pub mod control;
 pub mod control_room;
 pub mod crash_notice;
 pub mod credits;
-pub mod curve_worker;
+pub use soundcraft_editors::curve_worker;
 pub mod dawproject_report;
 pub mod device_return;
 pub mod dialogs;
@@ -39,7 +39,7 @@ pub mod fs_presets;
 pub mod fullscreen;
 pub mod gild_panel;
 pub mod gild_worker;
-pub mod hardware_credit;
+pub use soundcraft_editors::hardware_credit;
 pub mod hearing_ui;
 pub mod hit_picker;
 mod hw_insert_ui;
@@ -141,7 +141,7 @@ pub mod toolbar;
 pub mod tour;
 pub mod track_notes;
 pub mod user_files;
-pub mod value_entry;
+pub use soundcraft_editors::value_entry;
 mod vault_ui;
 pub mod video_track;
 pub mod video_window;
@@ -841,10 +841,7 @@ pub struct Services {
     pub crash: Option<soundcraft_sysmem::crash::CrashMarker>,
 }
 
-/// File-system-safe folder name for a plugin id (`clap:com.x.y` → `clap_com.x.y`).
-pub fn preset_folder_name(plugin: &str) -> String {
-    plugin.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect()
-}
+pub use soundcraft_editors::preset_folder_name;
 
 /// On the first frame, maximizes a window too big for the screen it opened on (sized on a larger
 /// monitor) instead of letting it run off the edge; its saved size is kept for that monitor.
