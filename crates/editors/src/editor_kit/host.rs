@@ -72,6 +72,12 @@ pub trait EditorHost {
     fn pick_open(&mut self, purpose: &str, exts: &[&str]) -> Option<String>;
     /// A scripted request for one of the editor's tabs or panels ("Presets", "Lane B"), taken once.
     fn take_script_tab(&mut self, host: &Host) -> Option<String>;
+    /// Whether the host is a whole session whose modules link across tracks (Shale's Kit Link,
+    /// CopyQ's and LevelUp's links): FreeDAWm. A plug-in host is not (the default); there the
+    /// editors show their link controls inactive and the module unlinked.
+    fn links(&self) -> bool {
+        false
+    }
     /// How many channels the plug-in processes (CompEngine shows its surround controls above 2).
     fn channels(&self, host: &Host) -> usize;
     /// The host tempo in BPM (DelayEngine's synced times).

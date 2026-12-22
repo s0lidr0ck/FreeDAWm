@@ -7,7 +7,6 @@
 pub mod cleanq;
 pub mod copyq;
 pub mod levelup;
-pub mod shale;
 
 /// The editors drawn against [`crate::editor_kit::EditorHost`] (`soundcraft-editors`), each
 /// with the app's draw entry (`draw`) next to its re-exported module.
@@ -33,8 +32,8 @@ macro_rules! hosted {
 }
 
 hosted!(
-    amp, autopitch, chamber, comp, delay, dist, filter, heft, keel, lull, manners, mod_engine, pitch, reverb, rez, sat, sift, sprawl, swale, tape,
-    transient, twine, vint
+    amp, autopitch, chamber, comp, delay, dist, filter, heft, keel, lull, manners, mod_engine, pitch, reverb, rez, sat, shale, sift, sprawl, swale,
+    tape, transient, twine, vint
 );
 
 /// The meters (Spectrum, Loudness, Phase, Tuner): four editors in one module.

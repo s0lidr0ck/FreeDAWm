@@ -32,11 +32,14 @@ struct FakeHost {
     events: Vec<GestureEvent>,
     dirty: Option<DirtyRef>,
     status: Vec<String>,
+    /// Whether to act as a session that links modules (as the app does), for the pixel match;
+    /// a plug-in host does not.
+    links: bool,
 }
 
 impl FakeHost {
     fn new(ins: Insert) -> Self {
-        Self { ins, gestures: ParamGestures::default(), events: Vec::new(), dirty: None, status: Vec::new() }
+        Self { ins, gestures: ParamGestures::default(), events: Vec::new(), dirty: None, status: Vec::new(), links: false }
     }
 
     fn put(&mut self, list: &[(&str, f32)]) {
@@ -93,6 +96,9 @@ impl EditorHost for FakeHost {
     }
     fn action(&mut self, _host: &Host, name: &str) {
         self.status.push(format!("action {name}"));
+    }
+    fn links(&self) -> bool {
+        self.links
     }
     fn set_bypass(&mut self, _host: &Host, on: bool) {
         self.ins.bypass = on;
@@ -462,6 +468,8 @@ fn standalone_editors_draw_as_in_the_app() {
         let fresh = feed(&ins_now);
         assert_eq!(fresh.modules.first().map(|m| m.readouts.map(f32::to_bits)), strip.modules.first().map(|m| m.readouts.map(f32::to_bits)));
         let mut hs = plug_harness(plugin, ins_now, Some(fresh), rect.min, true);
+        // Drawn as in the app's session, which links modules (Kit Link and the other links).
+        hs.state_mut().host.links = true;
         hs.input_mut().max_texture_side = Some(8192);
         settle(&mut hs);
         let srect = hs.state().rect;

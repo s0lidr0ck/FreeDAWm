@@ -18,7 +18,6 @@
 mod display;
 mod slim;
 
-use crate::SoundApp;
 use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{DialOpts, PillLook, PillStyle, SelectionStyle, dial, pill_ex, segmented_ex, segmented_id, tip};
 use crate::editor_kit::family::{self, Family, FamilyState, preset_name};
@@ -29,8 +28,7 @@ use crate::shale_ui;
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use soundcraft_dsp::analysis::REPORT_LEN;
 use soundcraft_dsp::plugins::fs::shale::{shale_align, shale_config as sc, shale_dsp as sd};
-use soundcraft_mix::StripMeter;
-use soundcraft_model::{Insert, ModuleId, Track};
+use soundcraft_model::Insert;
 use std::collections::VecDeque;
 
 const K_ACCENT: Color32 = rgb(0xC8A06A);
@@ -85,7 +83,7 @@ pub const PRESET_PARAMS: [&str; 19] = [
 ];
 
 /// The preset facts: `storageKey`, and what `getPresetParams` leaves out besides Bypass.
-pub(crate) const FAM: Family = Family::new(
+pub const FAM: Family = Family::new(
     "Shale",
     &[
         "threshold",
@@ -108,7 +106,7 @@ pub(crate) const FAM: Family = Family::new(
 
 /// The editor's own state.
 #[derive(Clone, Default)]
-pub(crate) struct Editor {
+pub struct Editor {
     fam: FamilyState,
     /// `showMore`.
     pub more: bool,
@@ -142,10 +140,6 @@ impl std::fmt::Debug for Editor {
     }
 }
 
-pub(crate) fn draw(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    crate::editor_kit::run_with::<Editor>(app, ui, track, module, meters, |st, app| st.slim = app.ui.slim_editors);
-}
-
 /// `requiredHeight()`: 637, or 896 with More.
 pub fn required_height(more: bool) -> f32 {
     let h = K_PAD_Y
@@ -167,6 +161,10 @@ pub fn required_height(more: bool) -> f32 {
 }
 
 impl VstEditor for Editor {
+    fn set_slim(&mut self, slim: bool) {
+        self.slim = slim;
+    }
+
     const PLUGIN: &'static str = "fs_shale";
 
     fn size(&self, _ins: &Insert) -> Vec2 {
@@ -186,7 +184,6 @@ impl VstEditor for Editor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         if self.slim {
             slim::editor_ui(self, app, ui, host);
         } else {
@@ -457,7 +454,7 @@ pub fn parse_offset(text: &str, sr: f64) -> Option<f64> {
 // ---------------------------------------------------------------------------- the editor
 
 /// `moreButton.onClick`: `showMore = ! showMore; processor.setMorePanelOpen (showMore)`.
-fn toggle_more(st: &mut Editor, app: &mut SoundApp, host: &Host) {
+fn toggle_more(st: &mut Editor, app: &mut dyn EditorHost, host: &Host) {
     st.more = !st.more;
     crate::editor_kit::set_ui_state(app, host, &[("more", serde_json::json!(st.more))]);
 }
@@ -470,7 +467,7 @@ fn panel(p: &egui::Painter, a: Rect, line: Color32) {
 
 /// `attachSegmented` (letter-spaced): a pick pushes the editor's Undo and is one DAW step.
 #[allow(clippy::too_many_arguments)]
-fn seg(fam: &mut FamilyState, app: &mut SoundApp, ui: &mut Ui, host: &Host, rect: Rect, id: &str, rows: usize, help: &str) {
+fn seg(fam: &mut FamilyState, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, rect: Rect, id: &str, rows: usize, help: &str) {
     let Some(info) = host.info.params.iter().find(|p| p.id == id) else { return };
     let sel = param(host, id).round().max(0.0) as usize;
     if let Some(i) = segmented_ex(ui, rect, id, &PALETTE, info.choices, rows, Some(sel), SelectionStyle::Filled, true) {
@@ -480,7 +477,7 @@ fn seg(fam: &mut FamilyState, app: &mut SoundApp, ui: &mut Ui, host: &Host, rect
 }
 
 /// A choice set from a pick: the editor's Undo, then one DAW step.
-fn set_choice(fam: &mut FamilyState, app: &mut SoundApp, host: &Host, id: &str, v: f32) {
+fn set_choice(fam: &mut FamilyState, app: &mut dyn EditorHost, host: &Host, id: &str, v: f32) {
     family::push_undo(fam, host, &FAM);
     end_gesture(app);
     set_params(app, host, &[(id, v)]);
@@ -490,7 +487,7 @@ fn set_choice(fam: &mut FamilyState, app: &mut SoundApp, host: &Host, id: &str, 
 #[allow(clippy::too_many_arguments)]
 fn pill(
     fam: &mut FamilyState,
-    app: &mut SoundApp,
+    app: &mut dyn EditorHost,
     ui: &mut Ui,
     host: &Host,
     rect: Rect,
@@ -512,7 +509,7 @@ fn pill(
 
 /// `attachDial`: the editor's Undo on the drag start, one merged DAW step per gesture.
 #[allow(clippy::too_many_arguments)]
-fn knob(fam: &mut FamilyState, app: &mut SoundApp, ui: &mut Ui, host: &Host, rect: Rect, id: &str, label: &str, o: DialOpts, help: &str) {
+fn knob(fam: &mut FamilyState, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, rect: Rect, id: &str, label: &str, o: DialOpts, help: &str) {
     let Some(info) = host.info.params.iter().find(|p| p.id == id) else { return };
     let v = param(host, id);
     let text = shale_ui::value_text(host.ins, info, v);
@@ -578,7 +575,7 @@ const MORE_DIALS: [(&str, &str, bool, &str); 10] = [
 
 /// What both layouts do first: the editor's Undo setup, the display span, the scripted drawer
 /// tabs, and the preset browser, which covers the whole editor while it is open (then `true`).
-fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) -> bool {
+fn prelude(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host) -> bool {
     st.fam.undo_cap = Some(32);
     st.fam.snapshot_all = true;
     st.fam.undo_on_load = true;
@@ -588,7 +585,7 @@ fn prelude(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) -> boo
     if st.seconds <= 0.0 {
         st.seconds = shale_ui::span(ui.ctx(), module_key);
     }
-    if let Some((_, _, tab)) = app.ui.drawer_tab.take_if(|(t, m, _)| *t == host.track && *m == host.ins.id) {
+    if let Some(tab) = app.take_script_tab(host) {
         match tab.as_str() {
             "Presets" => presets::open(app, host, &mut st.fam.presets),
             "More" if st.slim => st.slim_more = true,
@@ -656,7 +653,7 @@ pub struct HeaderRects {
 }
 
 /// The header's controls: the preset name, `<` `>`, Undo, More, Bypass.
-fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, h: &HeaderRects) {
+fn header_controls(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, h: &HeaderRects) {
     let pal = &PALETTE;
     st.fam.presets.not_in_presets = FAM.not_in_presets;
     let dirty = presets::is_dirty(app, host, &mut st.fam.presets);
@@ -695,10 +692,9 @@ fn header_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host
 
 /// The display in `r`: the scope, its span and Freeze buttons, and the threshold line (the same
 /// parameter as the knob).
-fn display_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: Rect) {
+fn display_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: Rect) {
     let module_key = crate::module_graphs::module_key(host.track.0, host.ins.id.0);
-    let streams =
-        soundcraft_editors::chain_view::streams_for(ui, host.track, host.ins, crate::module_graphs::graph_kind(&host.ins.plugin), host.meters);
+    let streams = crate::chain_view::streams_for(ui, host.track, host.ins, crate::module_graphs::GraphKind::Shale, host.meters);
     let empty = VecDeque::new();
     let live_bins = streams.as_deref().map_or(&empty, |s| &s.shale);
     let thresh_db = sd::knob_to_thresh_db(param(host, "threshold"));
@@ -747,14 +743,14 @@ fn display_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: 
 }
 
 /// The five main dials in `rects`, in [`MAIN`]'s order.
-fn main_dials(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, rects: &[Rect; 5]) {
+fn main_dials(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, rects: &[Rect; 5]) {
     for (rect, (id, label, help)) in rects.iter().zip(MAIN) {
         knob(&mut st.fam, app, ui, host, *rect, id, label, DialOpts::default(), help);
     }
 }
 
 /// The behaviour row's controls: Ghost Notes, Close, DeBleed mode, Lookahead, Monitor.
-fn behaviour_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: [Rect; 5]) {
+fn behaviour_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: [Rect; 5]) {
     let fam = &mut st.fam;
     pill(
         fam,
@@ -819,23 +815,36 @@ pub struct LinkRects {
     pub reject: Rect,
 }
 
+/// Kit Link on: switched on, in a host that links modules ([`EditorHost::links`]).
+fn linked(app: &dyn EditorHost, host: &Host) -> bool {
+    app.links() && param(host, "link") > 0.5
+}
+
 /// Kit Link's switch row: Kit Link, the group, the role, Align To (a menu of the twelve names),
 /// and Reject.
-fn link_switches(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, r: &LinkRects) {
+fn link_switches(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, r: &LinkRects) {
     let pal = &PALETTE;
-    let link_on = param(host, "link") > 0.5;
-    pill(
-        &mut st.fam,
-        app,
-        ui,
-        host,
-        r.link_pill,
-        "link",
-        "Kit Link",
-        Some(K_LINK_BLUE),
-        false,
-        "Kit Link: Shale instances on different mics talk to each other. When another mic heard the same hit louder, this one knows the hit was not its drum and stays shut.",
-    );
+    let link_on = linked(app, host);
+    if app.links() {
+        pill(
+            &mut st.fam,
+            app,
+            ui,
+            host,
+            r.link_pill,
+            "link",
+            "Kit Link",
+            Some(K_LINK_BLUE),
+            false,
+            "Kit Link: Shale instances on different mics talk to each other. When another mic heard the same hit louder, this one knows the hit was not its drum and stays shut.",
+        );
+    } else {
+        // a plug-in host: no other mics to talk to
+        let _ = inactive_scope(ui, true, |ui| {
+            pill_ex(ui, r.link_pill, ("inactive", "link"), pal, "Kit Link", false, PillStyle::Small, look(Some(K_LINK_BLUE), false))
+        })
+        .on_hover_text("Kit Link works between Shale instances inside FreeDAWm.");
+    }
     inactive_scope(ui, !link_on, |ui| {
         if link_on {
             seg(
@@ -915,7 +924,10 @@ fn link_switches(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, 
 }
 
 /// The link status line (`shale_ui::link_status`) and whether it is the "unavailable" warning.
-fn link_status(host: &Host, report: Option<[f32; REPORT_LEN]>) -> (String, bool) {
+fn link_status(app: &dyn EditorHost, host: &Host, report: Option<[f32; REPORT_LEN]>) -> (String, bool) {
+    if !app.links() {
+        return ("Kit Link needs FreeDAWm · this gate decides on its own".into(), false);
+    }
     use soundcraft_dsp::plugins::fs::shale as s;
     let no_slot = report.is_some_and(|r| r[s::REPORT_MARK] == s::REPORT_VALID && r[s::REPORT_NO_SLOT] > 0.5);
     let (status, _warn) = shale_ui::link_status(&host.session, host.track, host.ins, no_slot);
@@ -934,10 +946,17 @@ pub struct PhaseRects {
 
 /// The phase row: Phase Ref, and where this mic measures, Align, Line Up, Align Offset's box and
 /// Flip. Returns the phase status and whether it is a fresh measurement.
-fn phase_row(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, report: Option<[f32; REPORT_LEN]>, r: &PhaseRects) -> (String, bool) {
+fn phase_row(
+    st: &mut Editor,
+    app: &mut dyn EditorHost,
+    ui: &mut Ui,
+    host: &Host,
+    report: Option<[f32; REPORT_LEN]>,
+    r: &PhaseRects,
+) -> (String, bool) {
     let pal = &PALETTE;
     let ins = host.ins;
-    let link_on = param(host, "link") > 0.5;
+    let link_on = linked(app, host);
     let sr = host.sr;
     let is_ref = param(host, "phaseRef") > 0.5;
     inactive_scope(ui, !link_on, |ui| {
@@ -986,8 +1005,12 @@ fn phase_row(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, repo
             && let Some(rep) = report
         {
             family::push_undo(&mut st.fam, host, &FAM);
-            if let Err(e) = shale_ui::line_up(&mut app.engine, host.track, ins.id, rep) {
-                app.ui.status = e;
+            match shale_ui::line_up_values(rep) {
+                Some(values) => {
+                    end_gesture(app);
+                    app.set_params(host, &values);
+                }
+                None => app.status("Line Up: nothing measured to use yet".into()),
             }
         }
         let _ =
@@ -1016,7 +1039,7 @@ fn phase_row(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, repo
 /// `narrow` (the slim layout): a dial Auto Band locks is drawn inactive, without the "· LINKED"
 /// its label carries in the full editor (the layout says it once instead).
 #[allow(clippy::too_many_arguments)]
-fn more_controls(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, dials: &[Rect; 10], row: &[Rect; 4], narrow: bool) {
+fn more_controls(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, dials: &[Rect; 10], row: &[Rect; 4], narrow: bool) {
     let auto_band = param(host, "autoBand") > 0.5;
     for (rect, (id, label, lockable, help)) in dials.iter().zip(MORE_DIALS) {
         let held = lockable && auto_band;
@@ -1076,7 +1099,7 @@ fn timer(st: &Editor, ui: &Ui, ro: Option<[f32; 8]>) {
     }
 }
 
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host) {
     if prelude(st, app, ui, host) {
         return;
     }
@@ -1087,7 +1110,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
     let report: Option<[f32; REPORT_LEN]> = host.meters.and_then(|m| m.analysis.iter().find(|(id, _)| *id == ins.id)).map(|(_, a)| a.report());
     let now = ui.input(|i| i.time);
     let (ro, defers) = tick(st, host, now);
-    let link_on = param(host, "link") > 0.5;
+    let link_on = linked(app, host);
 
     // ---- paint(): the title, the link and More panels, the lamp
     title_ui(st, &p, l.header, now);
@@ -1117,7 +1140,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
     link_switches(st, app, ui, host, &lr);
 
     // ---- the link status
-    let (status, unavailable) = link_status(host, report);
+    let (status, unavailable) = link_status(app, host, report);
     let fitted = fit_tracked(&p, &status, l.link_status.width(), 10.0, 0.05);
     tracked_text(&p, l.link_status, Align2::LEFT_CENTER, &fitted, 10.0, 0.05, false, false, if unavailable { K_BYPASS_RED } else { pal.text_dim });
 
@@ -1151,13 +1174,13 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host) {
 /// 12 with Shift) as one gesture, the wheel one sample per step, double-click to type samples or
 /// "1.2 ms" (Enter or losing focus commits, Esc cancels). Setting it switches Align on.
 #[allow(clippy::too_many_arguments)]
-fn offset_box(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host, rect: Rect, align_on: bool, sr: f64) {
+fn offset_box(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, rect: Rect, align_on: bool, sr: f64) {
     let pal = &PALETTE;
     let applied = shale_align::knob_to_offset_ms(f64::from(param(host, "alignOffset"))) * 0.001 * sr;
     let id = ui.id().with("shale-offset");
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     let to_knob = |samples: f64| shale_align::offset_ms_to_knob(samples / sr * 1000.0) as f32;
-    let set = |app: &mut SoundApp, samples: f64, merged: bool| {
+    let set = |app: &mut dyn EditorHost, samples: f64, merged: bool| {
         let mut list = vec![("alignOffset", to_knob(samples))];
         if param(host, "align") < 0.5 {
             list.push(("align", 1.0));

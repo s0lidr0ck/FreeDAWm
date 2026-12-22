@@ -136,6 +136,10 @@ impl EditorHost for SoundApp {
         self.services.pick_open.as_ref().and_then(|open| open(purpose, exts))
     }
 
+    fn links(&self) -> bool {
+        true
+    }
+
     fn take_script_tab(&mut self, host: &Host) -> Option<String> {
         self.ui.drawer_tab.take_if(|(t, m, _)| *t == host.track && *m == host.ins.id).map(|(_, _, tab)| tab)
     }
