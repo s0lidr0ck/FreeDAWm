@@ -187,7 +187,7 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
 
   | Plug-in | Needs from a FreeDAWm session | Standalone |
   |---|---|---|
-  | every export with an editor display (Manners, Sift, Transient, Vint, Rez, CleanQ, CopyQ, LevelUp, Shale, Plumb, the four meters) | its `Plugin::analysis` / `readouts`, shown by its editor | not shown until the editor lands (the GUI branch publishes them from the shared store); the sound is the same |
+  | every export with an editor display (Manners, Sift, Transient, Vint, Rez, CleanQ, CopyQ, LevelUp, Shale, Plumb, the four meters) | its `Plugin::analysis` / `readouts`, shown by its editor | shown in the plug-in's editor, published from the audio thread through the shared store (CleanQ, CopyQ and LevelUp have no editor in the plug-in yet); the sound is the same |
   | Spectrum, Loudness Meter, Phase Meter, Tuner | (meters: their value is the readout) | pass the audio through untouched (Tuner: or mutes it, its Mute switch); show nothing yet; Loudness's and Phase Meter's Reset are actions for the editor |
   | Plumb (`autopitch`) | the song's Key ruler (`follows_song_key`, `set_song_keys`) | its own **Key** (13 choices) and **Scale** parameters; Key = "Follow the song" (the default) has no song to follow and corrects to C in the chosen Scale. Choose a key on the plug-in |
   | CopyQ | link groups (`set_link`: one track's measurement matched on others) | unlinked: works as a single module on its own measurement and its saved targets (its own state, saved in the blob) |
