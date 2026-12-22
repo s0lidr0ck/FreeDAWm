@@ -74,6 +74,7 @@ const IPROCESSCONTEXTREQUIREMENTS_IID: Tuid = uid(0x2A65_4303, 0xEF76_4E3D, 0x95
 
 // Media types, bus directions and types, flags (ivstcomponent.h, ivstaudioprocessor.h).
 const MEDIA_AUDIO: i32 = 0;
+const MEDIA_EVENT: i32 = 1;
 const DIR_INPUT: i32 = 0;
 const DIR_OUTPUT: i32 = 1;
 const BUS_MAIN: i32 = 0;
@@ -235,7 +236,160 @@ struct ProcessData {
     process_context: *mut ProcessContext,
 }
 
+/// `Event` (`ivstevents.h`): a note or other event at a sample offset in the block.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Event {
+    bus_index: i32,
+    sample_offset: i32,
+    ppq_position: f64,
+    flags: u16,
+    event_type: u16,
+    data: EventData,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union EventData {
+    note_on: NoteOnEvent,
+    note_off: NoteOffEvent,
+    poly_pressure: PolyPressureEvent,
+    midi_cc: LegacyMidiCcOutEvent,
+    /// The union's size and alignment (its largest members hold a pointer).
+    raw: [u64; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NoteOnEvent {
+    channel: i16,
+    pitch: i16,
+    tuning: f32,
+    velocity: f32,
+    length: i32,
+    note_id: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NoteOffEvent {
+    channel: i16,
+    pitch: i16,
+    velocity: f32,
+    note_id: i32,
+    tuning: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PolyPressureEvent {
+    channel: i16,
+    pitch: i16,
+    pressure: f32,
+    note_id: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LegacyMidiCcOutEvent {
+    control_number: u8,
+    channel: i8,
+    value: i8,
+    value2: i8,
+}
+
+const EVENT_NOTE_ON: u16 = 0;
+const EVENT_NOTE_OFF: u16 = 1;
+const EVENT_POLY_PRESSURE: u16 = 3;
+const EVENT_LEGACY_MIDI_CC_OUT: u16 = 65535;
+const EVENT_IS_LIVE: u16 = 1;
+/// `LegacyMIDICCOutEvent` control numbers past the 128 controllers.
+const CC_AFTERTOUCH: u8 = 128;
+const CC_PITCH_BEND: u8 = 129;
+
+impl Event {
+    /// The event as a MIDI 1.0 channel message (`None` for kinds MIDI has none for).
+    fn to_midi(self) -> Option<[u8; 3]> {
+        let seven = |v: f32| if v.is_finite() { (v.clamp(0.0, 1.0) * 127.0).round() as u8 } else { 0 };
+        let ch = |c: i16| u8::try_from(c).unwrap_or(0) & 0x0F;
+        let key = |p: i16| u8::try_from(p).ok().filter(|p| *p < 128);
+        // SAFETY: the union member read is the one the event's type names (plain data).
+        unsafe {
+            match self.event_type {
+                EVENT_NOTE_ON => {
+                    let n = self.data.note_on;
+                    // Velocity 0 would be a note off in MIDI: the softest note instead.
+                    Some([0x90 | ch(n.channel), key(n.pitch)?, seven(n.velocity).max(1)])
+                }
+                EVENT_NOTE_OFF => {
+                    let n = self.data.note_off;
+                    Some([0x80 | ch(n.channel), key(n.pitch)?, seven(n.velocity)])
+                }
+                EVENT_POLY_PRESSURE => {
+                    let n = self.data.poly_pressure;
+                    Some([0xA0 | ch(n.channel), key(n.pitch)?, seven(n.pressure)])
+                }
+                EVENT_LEGACY_MIDI_CC_OUT => {
+                    let c = self.data.midi_cc;
+                    let chan = (c.channel as u8) & 0x0F;
+                    let (v1, v2) = ((c.value as u8) & 0x7F, (c.value2 as u8) & 0x7F);
+                    match c.control_number {
+                        n @ 0..=127 => Some([0xB0 | chan, n, v1]),
+                        CC_AFTERTOUCH => Some([0xD0 | chan, v1, 0]),
+                        CC_PITCH_BEND => Some([0xE0 | chan, v1, v2]),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// A MIDI 1.0 channel message as a VST3 event (notes as note events, controllers, channel
+    /// pressure and pitch bend as legacy MIDI CC events); `None` for others.
+    fn from_midi(offset: i32, msg: [u8; 3]) -> Option<Event> {
+        let [status, d1, d2] = msg;
+        let ch = i16::from(status & 0x0F);
+        let unit = |v: u8| f32::from(v & 0x7F) / 127.0;
+        let (event_type, data) = match status & 0xF0 {
+            0x90 if d2 > 0 => (
+                EVENT_NOTE_ON,
+                EventData {
+                    note_on: NoteOnEvent { channel: ch, pitch: i16::from(d1 & 0x7F), tuning: 0.0, velocity: unit(d2), length: 0, note_id: -1 },
+                },
+            ),
+            0x80 | 0x90 => (
+                EVENT_NOTE_OFF,
+                EventData { note_off: NoteOffEvent { channel: ch, pitch: i16::from(d1 & 0x7F), velocity: unit(d2), note_id: -1, tuning: 0.0 } },
+            ),
+            0xA0 => (
+                EVENT_POLY_PRESSURE,
+                EventData { poly_pressure: PolyPressureEvent { channel: ch, pitch: i16::from(d1 & 0x7F), pressure: unit(d2), note_id: -1 } },
+            ),
+            0xB0 | 0xD0 | 0xE0 => {
+                let (control_number, value, value2) = match status & 0xF0 {
+                    0xB0 => (d1 & 0x7F, d2 & 0x7F, 0),
+                    0xD0 => (CC_AFTERTOUCH, d1 & 0x7F, 0),
+                    _ => (CC_PITCH_BEND, d1 & 0x7F, d2 & 0x7F),
+                };
+                let cc = LegacyMidiCcOutEvent { control_number, channel: (status & 0x0F) as i8, value: value as i8, value2: value2 as i8 };
+                (EVENT_LEGACY_MIDI_CC_OUT, EventData { midi_cc: cc })
+            }
+            _ => return None,
+        };
+        Some(Event { bus_index: 0, sample_offset: offset, ppq_position: 0.0, flags: EVENT_IS_LIVE, event_type, data })
+    }
+}
+
 // ---- host interfaces we call ---------------------------------------------------------------
+
+#[repr(C)]
+struct IEventListVtbl {
+    unknown: FUnknownVtbl,
+    get_event_count: unsafe extern "system" fn(*mut c_void) -> i32,
+    get_event: unsafe extern "system" fn(*mut c_void, i32, *mut Event) -> TResult,
+    add_event: unsafe extern "system" fn(*mut c_void, *mut Event) -> TResult,
+}
 
 #[repr(C)]
 struct FUnknownVtbl {
@@ -550,6 +704,8 @@ struct Instance {
     engine: UnsafeCell<Engine>,
     setup: UnsafeCell<Setup>,
     key_active: AtomicBool,
+    /// The event output bus (Shale's MIDI out) is on.
+    midi_out_active: AtomicBool,
     /// The host's `IComponentHandler` (one reference held), or null.
     handler: AtomicPtr<c_void>,
     /// The latency last reported to the host.
@@ -573,6 +729,7 @@ impl Instance {
             setup: UnsafeCell::new(Setup { sample_rate: 48_000.0, max_block: 1024, offline: false, channels: 2, key_channels: 2 }),
             shared,
             key_active: AtomicBool::new(false),
+            midi_out_active: AtomicBool::new(true),
             handler: AtomicPtr::new(std::ptr::null_mut()),
             reported_latency: AtomicU32::new(0),
         }
@@ -580,6 +737,21 @@ impl Instance {
 
     fn has_key_bus(&self) -> bool {
         self.shared.info.sidechain
+    }
+
+    /// An instrument: no audio input, an event (MIDI) input.
+    fn is_instrument(&self) -> bool {
+        self.shared.info.is_instrument
+    }
+
+    /// Audio input buses: main (none for an instrument) and the sidechain.
+    fn audio_inputs(&self) -> usize {
+        usize::from(!self.is_instrument()) + usize::from(self.has_key_bus())
+    }
+
+    /// Audio output buses: main and an instrument's extra outputs.
+    fn audio_outputs(&self) -> usize {
+        1 + self.shared.extra_outputs().len()
     }
 
     fn release_handler(&self) {
@@ -736,8 +908,10 @@ unsafe extern "system" fn get_bus_count(this: *mut c_void, media: i32, dir: i32)
         // SAFETY: our component pointer.
         let Some(i) = (unsafe { inst::<OFF_COMPONENT>(this) }) else { return 0 };
         match (media, dir) {
-            (MEDIA_AUDIO, DIR_INPUT) => 1 + i32::from(i.has_key_bus()),
-            (MEDIA_AUDIO, DIR_OUTPUT) => 1,
+            (MEDIA_AUDIO, DIR_INPUT) => i32::try_from(i.audio_inputs()).unwrap_or(0),
+            (MEDIA_AUDIO, DIR_OUTPUT) => i32::try_from(i.audio_outputs()).unwrap_or(1),
+            (MEDIA_EVENT, DIR_INPUT) => i32::from(i.is_instrument()),
+            (MEDIA_EVENT, DIR_OUTPUT) => i32::from(i.shared.info.midi_out),
             _ => 0,
         }
     })
@@ -750,10 +924,16 @@ unsafe extern "system" fn get_bus_info(this: *mut c_void, media: i32, dir: i32, 
         // SAFETY: setup is only written by processing-setup calls, which the host does not run
         // concurrently with bus queries.
         let setup = unsafe { &*i.setup.get() };
+        let extra = usize::try_from(index).ok().and_then(|k| k.checked_sub(1)).and_then(|k| i.shared.extra_outputs().get(k));
         let (name, bus_type, channels, flags) = match (media, dir, index) {
-            (MEDIA_AUDIO, DIR_INPUT, 0) => ("Input", BUS_MAIN, setup.channels, BUS_DEFAULT_ACTIVE),
-            (MEDIA_AUDIO, DIR_INPUT, 1) if i.has_key_bus() => ("Sidechain", BUS_AUX, setup.key_channels, 0),
+            (MEDIA_AUDIO, DIR_INPUT, 0) if !i.is_instrument() => ("Input", BUS_MAIN, setup.channels, BUS_DEFAULT_ACTIVE),
+            (MEDIA_AUDIO, DIR_INPUT, k) if i.has_key_bus() && usize::try_from(k).ok() == Some(i.audio_inputs() - 1) => {
+                ("Sidechain", BUS_AUX, setup.key_channels, 0)
+            }
             (MEDIA_AUDIO, DIR_OUTPUT, 0) => ("Output", BUS_MAIN, setup.channels, BUS_DEFAULT_ACTIVE),
+            (MEDIA_AUDIO, DIR_OUTPUT, _) if extra.is_some() => (extra.map_or("", String::as_str), BUS_AUX, 2, 0),
+            (MEDIA_EVENT, DIR_INPUT, 0) if i.is_instrument() => ("MIDI In", BUS_MAIN, 16, BUS_DEFAULT_ACTIVE),
+            (MEDIA_EVENT, DIR_OUTPUT, 0) if i.shared.info.midi_out => ("MIDI Out", BUS_MAIN, 16, BUS_DEFAULT_ACTIVE),
             _ => return INVALID_ARGUMENT,
         };
         bus.media_type = media;
@@ -779,7 +959,17 @@ unsafe extern "system" fn activate_bus(this: *mut c_void, media: i32, dir: i32, 
                 i.key_active.store(state != 0, Ordering::Release);
                 OK
             }
-            (MEDIA_AUDIO, DIR_INPUT | DIR_OUTPUT, 0) => OK,
+            (MEDIA_AUDIO, DIR_INPUT, 0) if !i.is_instrument() => OK,
+            (MEDIA_AUDIO, DIR_OUTPUT, 0) => OK,
+            (MEDIA_AUDIO, DIR_OUTPUT, k) if usize::try_from(k).is_ok_and(|k| k >= 1 && k < i.audio_outputs()) => {
+                i.shared.set_output_taken(usize::try_from(k - 1).unwrap_or(usize::MAX), state != 0);
+                OK
+            }
+            (MEDIA_EVENT, DIR_INPUT, 0) if i.is_instrument() => OK,
+            (MEDIA_EVENT, DIR_OUTPUT, 0) if i.shared.info.midi_out => {
+                i.midi_out_active.store(state != 0, Ordering::Release);
+                OK
+            }
             _ => INVALID_ARGUMENT,
         }
     })
@@ -854,16 +1044,10 @@ unsafe fn write_stream(stream: *mut c_void, data: &[u8]) -> bool {
     true
 }
 
-/// Loads a state blob into the instance (any thread: values go through the atomics; the
-/// engine's own state is kept for its next activation).
+/// Loads a state blob into the instance (any thread: values go through the atomics, the
+/// engine's own state through [`Shared::set_engine_state`]).
 fn load_blob(i: &Instance, data: &[u8]) -> bool {
-    let Some(engine_state) = i.shared.load_state(data) else { return false };
-    if !i.shared.is_active() {
-        // SAFETY: inactive: no processing call is running (the host does not activate and load
-        // a state at the same time).
-        unsafe { &mut *i.engine.get() }.set_pending_engine_state(engine_state);
-    }
-    true
+    i.shared.load_state(data).is_some()
 }
 
 unsafe extern "system" fn component_set_state(this: *mut c_void, stream: *mut c_void) -> TResult {
@@ -880,13 +1064,7 @@ unsafe extern "system" fn component_get_state(this: *mut c_void, stream: *mut c_
     guard(FALSE, || {
         // SAFETY: our component pointer.
         let Some(i) = (unsafe { inst::<OFF_COMPONENT>(this) }) else { return INVALID_ARGUMENT };
-        let engine_state = if i.shared.is_active() {
-            Vec::new()
-        } else {
-            // SAFETY: inactive: no processing call is running.
-            unsafe { &mut *i.engine.get() }.engine_state()
-        };
-        let blob = i.shared.save_state(&engine_state);
+        let blob = i.shared.save_state(&i.shared.engine_state());
         // SAFETY: the host's stream.
         if unsafe { write_stream(stream, &blob) } { OK } else { FALSE }
     })
@@ -931,16 +1109,32 @@ unsafe extern "system" fn set_bus_arrangements(this: *mut c_void, ins: *mut Spea
     guard(FALSE, || {
         // SAFETY: our processor pointer.
         let Some(i) = (unsafe { inst::<OFF_PROCESSOR>(this) }) else { return INVALID_ARGUMENT };
-        let want_ins = 1 + usize::from(i.has_key_bus());
         let (Ok(ni), Ok(no)) = (usize::try_from(n_ins), usize::try_from(n_outs)) else { return INVALID_ARGUMENT };
-        if ins.is_null() || outs.is_null() || ni == 0 || ni > want_ins || no != 1 {
+        if outs.is_null() || no != i.audio_outputs() || ni > i.audio_inputs() || (ni > 0 && ins.is_null()) {
             return FALSE;
         }
         // SAFETY: the host passes `n_ins` and `n_outs` readable arrangements.
-        let (ins, outs) = unsafe { (std::slice::from_raw_parts(ins, ni), std::slice::from_raw_parts(outs, no)) };
-        let (Some(&main_in), Some(&main_out)) = (ins.first(), outs.first()) else { return FALSE };
-        let Some(ch) = speaker_channels(main_in).filter(|_| main_in == main_out) else { return FALSE };
-        let key = match ins.get(1) {
+        let outs = unsafe { std::slice::from_raw_parts(outs, no) };
+        // SAFETY: as above (`ins` checked non-null when `n_ins` > 0).
+        let ins = if ni == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(ins, ni) } };
+        let Some(&main_out) = outs.first() else { return FALSE };
+        // An instrument's extra outputs are stereo (a mono one hears the left side).
+        if outs.iter().skip(1).any(|&a| speaker_channels(a).is_none()) {
+            return FALSE;
+        }
+        let (ch, key_arr) = if i.is_instrument() {
+            match speaker_channels(main_out) {
+                Some(c) => (c, ins.first()),
+                None => return FALSE,
+            }
+        } else {
+            let Some(&main_in) = ins.first() else { return FALSE };
+            match speaker_channels(main_in).filter(|_| main_in == main_out) {
+                Some(c) => (c, ins.get(1)),
+                None => return FALSE,
+            }
+        };
+        let key = match key_arr {
             Some(&k) => match speaker_channels(k) {
                 Some(c) => c,
                 None => return FALSE,
@@ -964,9 +1158,12 @@ unsafe extern "system" fn get_bus_arrangement(this: *mut c_void, dir: i32, index
         }
         // SAFETY: setup is not written concurrently with this query.
         let setup = unsafe { &*i.setup.get() };
-        let ch = match (dir, index) {
-            (DIR_INPUT | DIR_OUTPUT, 0) => setup.channels,
-            (DIR_INPUT, 1) if i.has_key_bus() => setup.key_channels,
+        let k = usize::try_from(index).unwrap_or(usize::MAX);
+        let ch = match (dir, k) {
+            (DIR_INPUT, 0) if !i.is_instrument() => setup.channels,
+            (DIR_OUTPUT, 0) => setup.channels,
+            (DIR_INPUT, _) if i.has_key_bus() && k + 1 == i.audio_inputs() => setup.key_channels,
+            (DIR_OUTPUT, _) if k < i.audio_outputs() => 2,
             _ => return INVALID_ARGUMENT,
         };
         // SAFETY: the host's writable out-pointer.
@@ -1060,6 +1257,30 @@ unsafe fn bus_channel(bus: *const AudioBusBuffers, c: usize) -> *mut f32 {
     unsafe { b.buffers.add(c.min(n - 1)).read() }
 }
 
+/// Queues the block's notes from the host's `IEventList` (an instrument's event input) as MIDI 1.0
+/// messages at their sample offsets: note on/off, poly pressure, and the controllers, channel
+/// pressure and pitch bend some hosts send as `LegacyMIDICCOutEvent`.
+///
+/// # Safety
+/// `events` is null or a live `IEventList`.
+unsafe fn queue_notes(engine: &mut Engine, events: *mut c_void) {
+    // SAFETY: the caller's contract.
+    let Some(v) = (unsafe { vtbl::<IEventListVtbl>(events) }) else { return };
+    // SAFETY: a live list.
+    let n = unsafe { (v.get_event_count)(events) }.clamp(0, 65_536);
+    for k in 0..n {
+        // SAFETY: plain data; all-zero is a valid `Event`.
+        let mut e: Event = unsafe { std::mem::zeroed() };
+        // SAFETY: index below the count; `e` is writable.
+        if unsafe { (v.get_event)(events, k, &mut e) } != OK || e.bus_index != 0 {
+            continue;
+        }
+        if let Some(msg) = e.to_midi() {
+            engine.queue_midi(u32::try_from(e.sample_offset).unwrap_or(0), msg);
+        }
+    }
+}
+
 /// Queues the block's parameter changes from the host's `IParameterChanges`.
 ///
 /// # Safety
@@ -1084,6 +1305,23 @@ unsafe fn queue_changes(shared: &Shared, engine: &mut Engine, changes: *mut c_vo
             if unsafe { (qv.get_point)(queue, p, &mut offset, &mut value) } == OK {
                 engine.queue_change(u32::try_from(offset).unwrap_or(0), index, shared.plain(index, value));
             }
+        }
+    }
+}
+
+/// Adds the MIDI the engine emitted in its last run (`start` frames into the host block) to the
+/// host's output event list.
+///
+/// # Safety
+/// `events` is null or a live `IEventList`.
+unsafe fn send_midi(events: *mut c_void, engine: &Engine, start: usize) {
+    // SAFETY: the caller's contract.
+    let Some(v) = (unsafe { vtbl::<IEventListVtbl>(events) }) else { return };
+    for e in engine.midi_out() {
+        let offset = i32::try_from(start.saturating_add(e.offset as usize)).unwrap_or(i32::MAX);
+        if let Some(mut ev) = Event::from_midi(offset, e.msg) {
+            // SAFETY: a live list; the event is a local the host copies.
+            unsafe { (v.add_event)(events, &mut ev) };
         }
     }
 }
@@ -1117,18 +1355,28 @@ unsafe extern "system" fn process(this: *mut c_void, data: *mut ProcessData) -> 
     let r = guard(Err(()), || {
         // SAFETY: the host's parameter changes for this block.
         unsafe { queue_changes(&i.shared, engine, d.input_parameter_changes) };
+        if i.is_instrument() {
+            // SAFETY: the host's input events for this block (or null).
+            unsafe { queue_notes(engine, d.input_events) };
+        }
         // SAFETY: the host's process context (or null).
         if let Some(c) = unsafe { d.process_context.as_ref() } {
             engine.set_transport(&transport_of(c));
         }
         let ch = engine.channels();
-        let main_in = if d.num_inputs > 0 { d.inputs } else { std::ptr::null_mut() };
-        let key_in = if d.num_inputs > 1 && i.key_active.load(Ordering::Acquire) && !d.inputs.is_null() {
-            // SAFETY: `num_inputs` > 1 buses.
-            unsafe { d.inputs.add(1) }
+        let main_in = if d.num_inputs > 0 && !i.is_instrument() { d.inputs } else { std::ptr::null_mut() };
+        let key_bus = i.audio_inputs().saturating_sub(1);
+        let key_in = if i.has_key_bus()
+            && usize::try_from(d.num_inputs).is_ok_and(|n| n > key_bus)
+            && i.key_active.load(Ordering::Acquire)
+            && !d.inputs.is_null()
+        {
+            // SAFETY: `num_inputs` > `key_bus` buses.
+            unsafe { d.inputs.add(key_bus) }
         } else {
             std::ptr::null_mut()
         };
+        let extra_outs = usize::try_from(d.num_outputs).unwrap_or(0).saturating_sub(1).min(i.shared.extra_outputs().len());
         if frames == 0 || !engine.is_active() {
             // A parameter flush (or nothing to run): apply the changes.
             engine.run(0, false, true);
@@ -1163,6 +1411,10 @@ unsafe extern "system" fn process(this: *mut c_void, data: *mut ProcessData) -> 
                 }
             }
             engine.run(n, has_key, start + n >= frames);
+            if i.midi_out_active.load(Ordering::Relaxed) {
+                // SAFETY: the host's output event list (or null), live for this call.
+                unsafe { send_midi(d.output_events, engine, start) };
+            }
             for c in 0..out_ch {
                 // SAFETY: the host's output bus (`out_ch` channels).
                 let dst = unsafe { bus_channel(main_out, c) };
@@ -1172,15 +1424,35 @@ unsafe extern "system" fn process(this: *mut c_void, data: *mut ProcessData) -> 
                     unsafe { std::slice::from_raw_parts_mut(dst.add(start), n) }.copy_from_slice(src);
                 }
             }
+            for k in 0..extra_outs {
+                // SAFETY: `num_outputs` > `k + 1` buses.
+                let bus = unsafe { d.outputs.add(k + 1) };
+                // SAFETY: the host's bus.
+                let bus_ch = unsafe { bus.as_ref() }.map_or(0, |b| usize::try_from(b.num_channels).unwrap_or(0));
+                for c in 0..bus_ch.min(2) {
+                    // SAFETY: the host's bus, `frames` samples per channel.
+                    let dst = unsafe { bus_channel(bus, c) };
+                    if let (Some(src), false) = (engine.extra_output(k, c).and_then(|s| s.get(..n)), dst.is_null()) {
+                        // SAFETY: `start + n` <= `frames` samples of a host channel.
+                        unsafe { std::slice::from_raw_parts_mut(dst.add(start), n) }.copy_from_slice(src);
+                    }
+                }
+            }
             start += n;
         }
-        if !engine.is_active() {
-            // SAFETY: the host's output bus.
-            unsafe { silence(main_out, out_ch, frames) };
-        }
-        // SAFETY: the host's output bus.
-        if let Some(b) = unsafe { main_out.as_mut() } {
-            b.silence_flags = 0;
+        for k in 0..usize::try_from(d.num_outputs).unwrap_or(0) {
+            // SAFETY: `num_outputs` > `k` buses (`outputs` is non-null when it is positive).
+            let bus = unsafe { d.outputs.add(k) };
+            // SAFETY: the host's bus.
+            let bus_ch = unsafe { bus.as_ref() }.map_or(0, |b| usize::try_from(b.num_channels).unwrap_or(0));
+            if !engine.is_active() || (k > 0 && k > extra_outs) {
+                // SAFETY: the host's bus.
+                unsafe { silence(bus, bus_ch, frames) };
+            }
+            // SAFETY: the host's bus.
+            if let Some(b) = unsafe { bus.as_mut() } {
+                b.silence_flags = 0;
+            }
         }
         Ok(())
     });
@@ -1439,5 +1711,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<ProcessSetup>(), 24);
         assert_eq!(std::mem::size_of::<AudioBusBuffers>(), 24);
         assert_eq!(std::mem::size_of::<ProcessData>(), 24 + 7 * 8);
+        assert_eq!(std::mem::size_of::<Event>(), 48);
+        assert_eq!(std::mem::offset_of!(Event, data), 24);
+        assert_eq!(std::mem::size_of::<NoteOnEvent>(), 20);
+        assert_eq!(std::mem::size_of::<NoteOffEvent>(), 16);
     }
 }

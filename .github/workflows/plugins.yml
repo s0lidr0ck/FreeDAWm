@@ -30,8 +30,8 @@ jobs:
   build:
     name: plug-ins (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    # 18 variants: each relinks the crate (thin LTO) after the first full build.
-    timeout-minutes: 120
+    # 38 variants: each relinks the crate (thin LTO) after the first full build.
+    timeout-minutes: 210
     strategy:
       fail-fast: false
       matrix:
@@ -67,9 +67,11 @@ jobs:
       - name: One folder per plug-in
         shell: bash
         run: |
-          for n in Comp Delay Dist Twine Amp Sat Tape Filter Reverb ChamberMade Mod Pitch Transient Swale Sift Manners Vint FireStation; do
-            mkdir -p "dist/upload/FreeDAWm-$n"
-            cp -R "dist/plugins/FreeDAWm $n.vst3" "dist/plugins/FreeDAWm $n.clap" dist/plugins/README.txt "dist/upload/FreeDAWm-$n/"
+          # A name with spaces ("Loudness Meter") gets hyphens in its folder and artifact name.
+          for n in Comp Delay Dist Twine Amp Sat Tape Filter Reverb ChamberMade Mod Pitch Transient Swale Sift Manners Vint Rez Lull Sprawl Keel Heft Spectrum "Loudness Meter" "Phase Meter" Tuner CleanQ CopyQ LevelUp Shale Plumb Burley Steeple Cicada Lift Pantry Juke FireStation; do
+            slug="${n// /-}"
+            mkdir -p "dist/upload/FreeDAWm-$slug"
+            cp -R "dist/plugins/FreeDAWm $n.vst3" "dist/plugins/FreeDAWm $n.clap" dist/plugins/README.txt "dist/upload/FreeDAWm-$slug/"
           done
       - uses: actions/upload-artifact@v7
         with:
@@ -139,6 +141,86 @@ jobs:
         with:
           name: FreeDAWm-Vint-${{ matrix.name }}
           path: dist/upload/FreeDAWm-Vint
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Rez-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Rez
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Lull-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Lull
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Sprawl-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Sprawl
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Keel-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Keel
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Heft-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Heft
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Spectrum-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Spectrum
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Loudness-Meter-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Loudness-Meter
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Phase-Meter-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Phase-Meter
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Tuner-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Tuner
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-CleanQ-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-CleanQ
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-CopyQ-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-CopyQ
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-LevelUp-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-LevelUp
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Shale-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Shale
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Plumb-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Plumb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Burley-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Burley
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Steeple-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Steeple
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Cicada-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Cicada
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Lift-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Lift
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Pantry-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Pantry
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FreeDAWm-Juke-${{ matrix.name }}
+          path: dist/upload/FreeDAWm-Juke
       - uses: actions/upload-artifact@v7
         with:
           name: FreeDAWm-FireStation-${{ matrix.name }}

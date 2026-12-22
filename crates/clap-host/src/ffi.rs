@@ -354,7 +354,7 @@ impl Bundle {
             gui: Arc::new(GuiLink::default()),
             raw: Vec::with_capacity(EVENT_CAP),
             sysex: Vec::with_capacity(SYSEX_ARENA),
-            out_params: Vec::with_capacity(EVENT_CAP),
+            out: OutSink { params: Vec::with_capacity(EVENT_CAP), midi: soundcraft_dsp::MidiOut::new(), offset: 0 },
             active: false,
             processing: false,
             max_frames: 0,
@@ -1173,27 +1173,48 @@ unsafe extern "C" fn in_events_get(list: *const clap_input_events, index: u32) -
     v.and_then(|v| v.get(index as usize)).map_or(std::ptr::null(), RawEvent::header)
 }
 
+/// Where a plugin's output events of one `process` go: parameter values and MIDI.
+struct OutSink {
+    params: Vec<(u32, f64)>,
+    midi: soundcraft_dsp::MidiOut,
+    /// The block's first frame within the host's `process` call (added to event times).
+    offset: u32,
+}
+
 unsafe extern "C" fn out_events_try_push(list: *const clap_output_events, event: *const clap_event_header) -> bool {
     // Plugin → host events are accepted. Parameter values (typically edits in the plugin's GUI)
-    // are kept, while there is room, so the UI can write them into the session; the rest is
-    // ignored.
+    // are kept, while there is room, so the UI can write them into the session; notes and MIDI
+    // (a drum gate's note per hit) are kept for `Plugin::midi_out`; the rest is ignored.
     if list.is_null() || event.is_null() {
         return true;
     }
     // SAFETY: CLAP passes a valid event header for the duration of the call.
     let h = unsafe { &*event };
-    if h.space_id != CLAP_CORE_EVENT_SPACE_ID || h.type_ != CLAP_EVENT_PARAM_VALUE || (h.size as usize) < size_of::<clap_event_param_value>() {
+    // SAFETY: `ctx` is null or the instance's preallocated `OutSink`, which `process` borrows
+    // exclusively for the duration of the plugin call.
+    let Some(sink) = (unsafe { ((*list).ctx as *mut OutSink).as_mut() }) else { return true };
+    if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
         return true;
     }
-    // SAFETY: the header says this is a complete `clap_event_param_value` (type and size checked).
-    let e = unsafe { &*event.cast::<clap_event_param_value>() };
-    // SAFETY: `ctx` is null or the instance's preallocated `out_params` Vec, which `process`
-    // borrows exclusively for the duration of the plugin call.
-    if let Some(v) = unsafe { ((*list).ctx as *mut Vec<(u32, f64)>).as_mut() }
-        && v.len() < v.capacity()
-        && e.value.is_finite()
-    {
-        v.push((e.param_id, e.value));
+    let at = sink.offset.saturating_add(h.time);
+    let size = h.size as usize;
+    if h.type_ == CLAP_EVENT_PARAM_VALUE && size >= size_of::<clap_event_param_value>() {
+        // SAFETY: the header says this is a complete `clap_event_param_value` (type and size checked).
+        let e = unsafe { &*event.cast::<clap_event_param_value>() };
+        if sink.params.len() < sink.params.capacity() && e.value.is_finite() {
+            sink.params.push((e.param_id, e.value));
+        }
+    } else if (h.type_ == CLAP_EVENT_NOTE_ON || h.type_ == CLAP_EVENT_NOTE_OFF) && size >= size_of::<clap_event_note>() {
+        // SAFETY: a complete `clap_event_note` (type and size checked).
+        let e = unsafe { &*event.cast::<clap_event_note>() };
+        let (Ok(key), Ok(ch)) = (u8::try_from(e.key), u8::try_from(e.channel)) else { return true };
+        let vel = if e.velocity.is_finite() { (e.velocity.clamp(0.0, 1.0) * 127.0).round() as u8 } else { 0 };
+        let msg = if h.type_ == CLAP_EVENT_NOTE_ON { [0x90 | (ch & 0x0F), key & 0x7F, vel.max(1)] } else { [0x80 | (ch & 0x0F), key & 0x7F, vel] };
+        sink.midi.push(at, msg);
+    } else if h.type_ == CLAP_EVENT_MIDI && size >= size_of::<clap_event_midi>() {
+        // SAFETY: a complete `clap_event_midi` (type and size checked).
+        let e = unsafe { &*event.cast::<clap_event_midi>() };
+        sink.midi.push(at, e.data);
     }
     true
 }
@@ -1748,8 +1769,8 @@ pub(crate) struct Instance {
     raw: Vec<RawEvent>,
     /// The bytes of the SysEx events queued (see [`Instance::stage_sysex`]); never grows.
     sysex: Vec<u8>,
-    /// Parameter values the plugin reported through output events in the current `process`.
-    out_params: Vec<(u32, f64)>,
+    /// What the plugin reported through output events in the current `process`.
+    out: OutSink,
     active: bool,
     processing: bool,
     max_frames: usize,
@@ -2027,6 +2048,12 @@ impl Instance {
         Some((at, u32::try_from(data.len()).ok()?))
     }
 
+    /// The MIDI the plugin sent in the last [`Instance::process`] (note and MIDI output events),
+    /// moved into `out` with their times within the host's block. Audio thread: no allocation.
+    pub fn take_midi_out(&mut self, out: &mut soundcraft_dsp::MidiOut) {
+        out.take_from(&mut self.out.midi);
+    }
+
     pub fn process(
         &mut self,
         frames: usize,
@@ -2066,9 +2093,10 @@ impl Instance {
             size: Some(in_events_size),
             get: Some(in_events_get),
         };
-        self.out_params.clear();
-        let out_events =
-            clap_output_events { ctx: (&mut self.out_params as *mut Vec<(u32, f64)>).cast::<c_void>(), try_push: Some(out_events_try_push) };
+        self.out.params.clear();
+        self.out.midi.clear();
+        self.out.offset = offset;
+        let out_events = clap_output_events { ctx: (&mut self.out as *mut OutSink).cast::<c_void>(), try_push: Some(out_events_try_push) };
         let transport = transport.map(transport_event);
         let p = clap_process {
             steady_time,
@@ -2090,20 +2118,20 @@ impl Instance {
         self.state.crumb(kind::PROCESS);
         // SAFETY: as above.
         let status = unsafe { process(self.plugin, &p) };
-        if !self.out_params.is_empty() {
+        if !self.out.params.is_empty() {
             self.state.crumb(kind::OUTPUT_PARAM);
         }
-        if !self.out_params.is_empty()
+        if !self.out.params.is_empty()
             && let Ok(mut edits) = self.state.edits.try_lock()
         {
             // Never blocks or grows: a busy UI or a full queue drops the edits.
-            for &e in &self.out_params {
+            for &e in &self.out.params {
                 if edits.len() < edits.capacity() {
                     edits.push(e);
                 }
             }
         }
-        self.out_params.clear();
+        self.out.params.clear();
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
 }

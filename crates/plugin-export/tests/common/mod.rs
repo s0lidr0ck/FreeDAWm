@@ -132,7 +132,7 @@ pub struct Change {
 
 /// Runs a host-side plug-in (ids are host ids) over `input` in `BLOCK` blocks; changes go in
 /// with `set_param_at` at their offsets.
-pub fn run_host(p: &mut dyn Plugin, input: &[Vec<f32>], key: Option<&[Vec<f32>]>, changes: &[Change]) -> Vec<Vec<f32>> {
+pub fn run_host(p: &mut dyn Plugin, input: &[Vec<f32>], key: Option<&[Vec<f32>]>, changes: &[Change], notes: &[Note]) -> Vec<Vec<f32>> {
     let frames = input[0].len();
     let mut out = vec![Vec::with_capacity(frames); input.len()];
     let mut start = 0;
@@ -140,6 +140,9 @@ pub fn run_host(p: &mut dyn Plugin, input: &[Vec<f32>], key: Option<&[Vec<f32>]>
         let n = BLOCK.min(frames - start);
         for c in changes.iter().filter(|c| (start..start + n).contains(&c.at)) {
             assert!(p.set_param_at(c.at - start, &host_param(c.param), c.value), "set_param_at {}", c.param);
+        }
+        for (at, msg) in notes.iter().filter(|(at, _)| (start..start + n).contains(at)) {
+            p.midi_raw(at - start, *msg);
         }
         p.set_transport(&transport());
         let mut io: Vec<Vec<f32>> = input.iter().map(|ch| ch[start..start + n].to_vec()).collect();
@@ -161,6 +164,11 @@ pub fn run_host(p: &mut dyn Plugin, input: &[Vec<f32>], key: Option<&[Vec<f32>]>
 /// A `soundcraft_dsp` engine set up exactly as the shell sets it up: made, prepared, Amp's
 /// built-in impulse responses, then every parameter that differs from the engine's own value.
 pub fn reference(e: &Export, channels: usize, params: &[(&'static str, f32)]) -> Box<dyn Plugin> {
+    reference_with_state(e, channels, params, &[])
+}
+
+/// [`reference`] with the engine's own state (CleanQ's ceiling, CopyQ's targets) loaded first.
+pub fn reference_with_state(e: &Export, channels: usize, params: &[(&'static str, f32)], state: &[u8]) -> Box<dyn Plugin> {
     let mut d = soundcraft_dsp::create(e.id).unwrap();
     d.set_offline(false);
     d.prepare(RATE, BLOCK, channels);
@@ -168,6 +176,15 @@ pub fn reference(e: &Export, channels: usize, params: &[(&'static str, f32)]) ->
         for (k, a) in soundcraft_plugin_export::irs::amp_assets(f64::from(RATE)) {
             d.set_asset(k, Some(a));
         }
+    }
+    if !state.is_empty() {
+        assert!(d.load_state(state), "{}: the engine refuses the state", e.id);
+    }
+    // An instrument's extra outputs are taken, as both hosts take them (every VST3 aux bus is
+    // activated, every CLAP port gets a buffer).
+    let extra = d.extra_outputs().len();
+    if extra > 0 {
+        d.set_outputs_taken((1u32 << extra) - 1);
     }
     let info = soundcraft_dsp::plugin_info(e.id).unwrap();
     for p in info.params {
@@ -182,7 +199,46 @@ pub fn reference(e: &Export, channels: usize, params: &[(&'static str, f32)]) ->
 }
 
 /// Runs a reference engine the way the shell runs it: `BLOCK` blocks split at each change.
-pub fn run_reference(d: &mut dyn Plugin, sidechain: bool, input: &[Vec<f32>], key: Option<&[Vec<f32>]>, changes: &[Change]) -> Vec<Vec<f32>> {
+/// A MIDI message at an absolute frame (an instrument's notes).
+pub type Note = (usize, [u8; 3]);
+
+/// The notes an instrument plays in the tests (none for an effect): a few hits (Juke's kick,
+/// snare and closed hat) or chords with releases, at offsets that are not block edges.
+pub fn melody(e: &Export) -> Vec<Note> {
+    let info = soundcraft_dsp::plugin_info(e.id).unwrap();
+    if !info.is_instrument {
+        return Vec::new();
+    }
+    let mut v = Vec::new();
+    if e.id == "juke" {
+        for (k, at) in [100usize, 6_101, 12_345, 18_000, 24_777, 31_000, 37_123, 42_500].into_iter().enumerate() {
+            let key = [36u8, 42, 38, 42, 36, 46, 38, 49][k];
+            v.push((at, [0x99, key, 40 + 10 * k as u8]));
+            v.push((at + 3_000, [0x89, key, 0]));
+        }
+    } else {
+        for (k, at) in [100usize, 9_037, 20_001, 31_313].into_iter().enumerate() {
+            for (j, key) in [48u8, 55, 60, 64].into_iter().enumerate() {
+                let key = key + 2 * k as u8;
+                v.push((at + 13 * j, [0x90, key, 60 + 15 * j as u8]));
+                v.push((at + 6_000 + 7 * j, [0x80, key, 0]));
+            }
+        }
+    }
+    v.sort_by_key(|n| n.0);
+    v
+}
+
+pub fn run_reference(
+    d: &mut dyn Plugin,
+    sidechain: bool,
+    input: &[Vec<f32>],
+    key: Option<&[Vec<f32>]>,
+    changes: &[Change],
+    notes: &[Note],
+) -> Vec<Vec<f32>> {
+    // As FreeDAWm's audio threads and the shell run (denormals flushed to zero).
+    let _ftz = soundcraft_sysmem::FlushDenormals::new();
     let frames = input[0].len();
     let info = d.info();
     let mut out = vec![Vec::with_capacity(frames); input.len()];
@@ -205,6 +261,10 @@ pub fn run_reference(d: &mut dyn Plugin, sidechain: bool, input: &[Vec<f32>], ke
             }
             let end = cuts.get(k).map_or(start + n, |c| c.at);
             let len = end - pos;
+            // As the shell hands them over: each stretch's notes just before it runs.
+            for (at, msg) in notes.iter().filter(|(at, _)| (pos..end).contains(at)) {
+                d.midi_raw(at - pos, *msg);
+            }
             let mut io: Vec<Vec<f32>> = input.iter().map(|ch| ch[pos..end].to_vec()).collect();
             if let Some(kk) = key {
                 let kb: Vec<Vec<f32>> = kk.iter().map(|ch| ch[pos..end].to_vec()).collect();
