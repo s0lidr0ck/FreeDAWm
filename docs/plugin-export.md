@@ -20,8 +20,9 @@ The fifth group is the instruments: **Burley** (`subtractive_synth`), **Steeple*
 
 The plug-in side of both formats is written here by hand: no plug-in framework, no SDK files.
 The VST3 interfaces are declared in `src/vst3.rs` from the SDK's documented ABI; CLAP uses the
-`clap-sys` bindings FreeDAWm's CLAP host already uses. The 17 FireStation effects open
-**FreeDAWm's own editors** inside the DAW (see [Editors](#editors)); the others show the host's generic
+`clap-sys` bindings FreeDAWm's CLAP host already uses. The 17 FireStation effects,
+Rez, Lull, Sprawl, Keel, Heft and the four meters (Spectrum, Loudness Meter, Phase Meter, Tuner)
+open **FreeDAWm's own editors** inside the DAW (see [Editors](#editors)); the others show the host's generic
 parameter controls until their editor is wired (one line each, `EDITORS` in `src/editor.rs`).
 
 ## Building
@@ -221,7 +222,8 @@ table). They come from `soundcraft-editors` (the editors split out of the app's 
 without the app's engine, playback, networking or ML); everything that touches it is
 `src/editor.rs`.
 
-- **Which plug-ins**: `EDITORS` in `src/editor.rs` (the 17 FireStation effects). Adding one
+- **Which plug-ins**: `EDITORS` in `src/editor.rs` (26 plug-ins: the 17 FireStation effects, Rez, Lull, Sprawl, Keel, Heft, Spectrum, Loudness
+  Meter, Phase Meter, Tuner). Adding one
   whose editor is on `EditorHost` is one line there; the others return no view (VST3
   `createView` gives null, CLAP has no `gui` extension) and hosts show generic controls.
 - **VST3**: `IEditController::createView("editor")` returns an `IPlugView` (with
@@ -243,6 +245,8 @@ without the app's engine, playback, networking or ML); everything that touches i
   parameter store (atomics), read at the next block start: the audio thread never locks or
   allocates for it. Host automation and host-side changes land in the same store and the editor
   reads it every frame, so dials follow automation.
+- **Editor actions** (a meter's Reset, …) go to the engine through `Shared::request_action`
+  and run before its next block.
 - **Meters, readouts and analysis** are published by the audio thread through atomics (running
   peaks, gain reduction, the engine's readouts) and the engine's own lock-free `Analysis`
   handle, the same values FreeDAWm's editors read.
@@ -279,7 +283,8 @@ without the app's engine, playback, networking or ML); everything that touches i
   editor's size and shows the drawn editor, the same picture in both formats; an XTEST drag on
   a dial reaches the host as gesture begin, values, end and the audio after it is bit-identical
   to the engine run with the dial's new value; host automation redraws the dial and setting it
-  back restores it; 20 open/close cycles per host; three editors open at once, a drag reaching
+  back restores it (after the live displays settle); the four meters' displays follow the audio
+  they hear and their audio is the engine's; 20 open/close cycles per host; three editors open at once, a drag reaching
   only its own plug-in; the other plug-ins offer no editor.
 - `tests/single.rs`: builds `FreeDAWm Comp` alone (`FREEDAWM_PLUGIN_EXPORT=fs_comp`, a nested
   cargo build, about a minute and a half), checks it lists only Comp under the bundle's ids and

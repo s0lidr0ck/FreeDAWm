@@ -52,6 +52,15 @@ pub const EDITORS: &[&str] = &[
     "fs_sift",
     "fs_manners",
     "fs_vint",
+    "rez",
+    "lull",
+    "sprawl",
+    "keel",
+    "heft",
+    "spectrum",
+    "loudness",
+    "phase_meter",
+    "tuner",
 ];
 
 /// The module id the editor's snapshot carries (a plug-in has one module).
@@ -272,7 +281,10 @@ impl EditorHost for PlugHost {
     }
 
     fn action(&mut self, _host: &Host, name: &str) {
-        self.status(format!("{name}: not available in the plug-in"));
+        // The engine's one-off actions (a meter's reset…) run before its next block.
+        if !self.shared.request_action(name) {
+            self.status(format!("{name}: not available in the plug-in"));
+        }
     }
 
     fn load_impulse(&mut self, _host: &Host, _amp: usize, _path: &str) {

@@ -278,6 +278,10 @@ mod linux {
         info.params.iter().find(|p| host_param(p.id) == host_id).map(|p| p.id).unwrap_or_else(|| panic!("{}: no parameter {host_id}", e.id))
     }
 
+    /// The meters: their output is their input, whatever their controls say; their editors are
+    /// displays (checked by [`meter_in_host`]).
+    const METERS: [&str; 4] = ["spectrum", "loudness", "phase_meter", "tuner"];
+
     /// Where the dials are, per plug-in (window coordinates), found once with the VST3 host by
     /// the same scan the standalone editor test uses: the first spot a drag begins, moves and
     /// ends one parameter's edit.
@@ -361,18 +365,26 @@ mod linux {
         );
 
         // Host automation: another value redraws the dial, the old one restores it.
-        let settled = drawn(ed.as_mut(), &what);
+        // Live displays (levels, spectra) fed by the run above decay first: a second of silence.
+        let quiet = |p: &mut dyn Plugin, ed: &mut dyn PluginEditor| {
+            let mut block = vec![vec![0.0f32; BLOCK]; 2];
+            for _ in 0..(RATE as usize / BLOCK) {
+                p.set_transport(&transport());
+                p.process(&mut block, BLOCK);
+                block.iter_mut().for_each(|c| c.fill(0.0));
+            }
+            pump(ed, 400);
+            drawn(ed, "quiet")
+        };
+        let settled = quiet(p.as_mut(), ed.as_mut());
         let info = soundcraft_dsp::plugin_info(e.id).expect("info");
         let pi = info.param(param).expect("param");
         let other = if (last - pi.min).abs() > (pi.max - last).abs() { pi.min } else { pi.max };
-        let mut block = vec![vec![0.0f32; BLOCK]; 2];
         assert!(p.set_param(&host_id, other), "{what}: set_param");
-        p.process(&mut block, BLOCK);
-        let moved = drawn(ed.as_mut(), &what);
+        let moved = quiet(p.as_mut(), ed.as_mut());
         assert!(differ(&settled, &moved, cx, cy, r) > 0.002, "{what}: automation of {param} to {other} did not redraw the dial");
         assert!(p.set_param(&host_id, last), "{what}: set_param back");
-        p.process(&mut block, BLOCK);
-        let back = drawn(ed.as_mut(), &what);
+        let back = quiet(p.as_mut(), ed.as_mut());
         let d = differ(&settled, &back, cx, cy, r);
         assert!(d < 0.01, "{what}: setting {param} back did not restore the dial ({d})");
 
@@ -383,14 +395,42 @@ mod linux {
         first
     }
 
+    /// A meter's editor: it opens and draws, its display follows the audio the plug-in hears
+    /// (the shared meters and analysis), and the audio passes through as the engine passes it.
+    fn meter_in_host(x: &X, h: Host, e: &Export) -> Picture {
+        let what = format!("{} via {}", e.id, h.name());
+        let mut p = host_plugin(h, e);
+        let mut ed = p.editor().unwrap_or_else(|| panic!("{what}: no editor"));
+        ed.open().unwrap_or_else(|err| panic!("{what}: open: {err}"));
+        let first = drawn(ed.as_mut(), &what);
+        assert_eq!((first.0, first.1), expected_size(e), "{what}: the window is the editor's size");
+        let input = signal(FRAMES / 2);
+        let got = run_host(p.as_mut(), &input, None, &[], &[]);
+        let mut want = reference(e, 2, &[]);
+        assert!(got == run_reference(want.as_mut(), false, &input, None, &[], &[]), "{what}: the audio is not the engine's");
+        pump(ed.as_mut(), 300);
+        let live = drawn(ed.as_mut(), &what);
+        let (w, hh) = (live.0 as i32, live.1 as i32);
+        let d = differ(&first, &live, w / 2, hh / 2, w.max(hh));
+        assert!(d > 0.002, "{what}: the display did not follow the audio ({d})");
+        eprintln!("{what}: the display follows the audio ({:.1}% of the editor changed), audio as the engine's", d * 100.0);
+        ed.close();
+        pump(ed.as_mut(), 50);
+        assert!(x.editor_windows(e.name).is_empty(), "{what}: the window outlived close");
+        first
+    }
+
     fn every_editor(x: &X) {
         // `EDITOR_TEST_ONLY=fs_sift,…` narrows the run (for debugging one editor).
         let only = std::env::var("EDITOR_TEST_ONLY").unwrap_or_default();
         for &id in editor::EDITORS.iter().filter(|id| only.is_empty() || only.split(',').any(|o| o == **id)) {
             let e = export(id);
-            let at = find_dial(x, e);
-            let v = editor_in_host(x, Host::Vst3, e, at);
-            let c = editor_in_host(x, Host::Clap, e, at);
+            let (v, c) = if METERS.contains(&id) {
+                (meter_in_host(x, Host::Vst3, e), meter_in_host(x, Host::Clap, e))
+            } else {
+                let at = find_dial(x, e);
+                (editor_in_host(x, Host::Vst3, e, at), editor_in_host(x, Host::Clap, e, at))
+            };
             let (w, h) = (v.0 as i32, v.1 as i32);
             let d = differ(&v, &c, w / 2, h / 2, w.max(h));
             assert!(d < 0.01, "{id}: the VST3 and CLAP editors draw differently ({d})");

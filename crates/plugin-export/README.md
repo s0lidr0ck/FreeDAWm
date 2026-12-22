@@ -75,8 +75,9 @@ Then rescan plug-ins in your DAW. They appear under the vendor "FreeDAWm".
 Good to know
 ------------
 
-- The 17 FireStation effects (Comp … Vint) open the same editor window as in FreeDAWm. The
-  other plug-ins show your DAW's own generic controls for now.
+- The FireStation effects (Comp … Vint), Rez, Lull, Sprawl, Keel, Heft, Spectrum, Loudness
+  Meter, Phase Meter and Tuner open the same editor window as in FreeDAWm. The other plug-ins
+  show your DAW's own generic controls for now.
 - Your user presets are saved in FreeDAWm's preset folder, so they show up in FreeDAWm too.
 - Amp's "Load IR" file picker is not available in the plug-in yet.
 - On Linux the editors need a working OpenGL/Vulkan driver (Mesa is fine).
@@ -102,8 +103,7 @@ Good to know
   own samples onto pads needs the custom window, which is coming.
 - Lift and Pantry play samples you load, and loading needs the custom window, which is coming:
   until then they are silent.
-- Meters and analysis displays of Manners, Sift, Transient and Vint show in their editors. The
-  displays of Spectrum, Loudness Meter, Phase Meter, Tuner, Rez, CleanQ, CopyQ and LevelUp need
-  their custom window, which is coming: until then the meter plug-ins pass the sound through
-  and show nothing.
+- Meters and analysis displays show in the editors above (Spectrum, Loudness Meter, Phase
+  Meter, Tuner, Rez, Manners, Sift, Transient, Vint). CleanQ, CopyQ and LevelUp's displays need
+  their window, which is coming.
 - Projects save every parameter; reopening a project restores the exact sound.
