@@ -46,3 +46,8 @@ type_complexity = "allow"
 [[test]]
 name = "x11_embed"
 harness = false
+
+# Windows/macOS: a top-level window of the test stands in for the DAW's; runs on the main thread.
+[[test]]
+name = "desktop_smoke"
+harness = false

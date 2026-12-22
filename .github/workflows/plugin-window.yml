@@ -1,0 +1,68 @@
+# soundcraft-plugin-window (the exported plug-ins' editor window) on all three desktop OSes:
+# clippy -D warnings and its tests. On Linux the x11_embed test opens real X11 windows under Xvfb
+# and drives them with XTEST, once on Vulkan (lavapipe) and once on GL (llvmpipe through EGL); on
+# Windows and macOS desktop_smoke opens editors in a real top-level window of the test.
+#
+# Run by hand (Actions › plugin-window › Run workflow, or
+# `gh api -X POST repos/s0lidr0ck/FreeDAWm/actions/workflows/plugin-window.yml/dispatches -f ref=<branch>`).
+name: plugin-window
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_TOOLCHAIN: "1.97.1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  plugin-window:
+    name: plugin-window (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: System packages (Linux)
+        # Xvfb and XTEST for the test's X server; Mesa's software Vulkan (lavapipe) and GL
+        # (llvmpipe, EGL) for wgpu; libxcb, which the window loads at run time.
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libxcb1 libx11-xcb1 mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: clippy
+        run: cargo clippy --locked -p soundcraft-plugin-window --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --locked -p soundcraft-plugin-window
+
+      - name: test on wgpu's GL backend (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --locked -p soundcraft-plugin-window --test x11_embed
+        env:
+          WGPU_BACKEND: gl

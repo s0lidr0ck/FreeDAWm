@@ -535,8 +535,9 @@ mod linux {
             let w = open(parent, (400, 300), Driver::Internal, &state);
             wait("frame", 20, || w.frames_drawn() > 0);
         }
+        let cycles: usize = std::env::var("PLUGIN_WINDOW_CYCLES").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
         let before = rss_kb();
-        for i in 0..20 {
+        for i in 0..cycles {
             let w = open(parent, (400, 300), if i % 2 == 0 { Driver::Internal } else { Driver::Host }, &state);
             let t = Instant::now();
             while w.frames_drawn() == 0 && t.elapsed() < Duration::from_secs(20) {
@@ -551,10 +552,17 @@ mod linux {
                 drop(w);
             }
             assert!(x.children(parent).is_empty(), "cycle {i} left no window behind");
+            if i % 20 == 19 {
+                println!("  after {} cycles: RSS {} kB", i + 1, rss_kb());
+            }
         }
         let after = rss_kb();
-        println!("  RSS {before} kB → {after} kB over 20 cycles");
-        assert!(after < before + 60_000, "memory grew by {} kB over 20 open/close cycles", after.saturating_sub(before));
+        println!("  RSS {before} kB → {after} kB over {cycles} cycles");
+        assert!(
+            after < before + 60_000 + 2_000 * (cycles as u64).saturating_sub(20),
+            "memory grew by {} kB over {cycles} open/close cycles",
+            after.saturating_sub(before)
+        );
         x.conn.destroy_window(parent).unwrap();
         x.conn.flush().unwrap();
     }
