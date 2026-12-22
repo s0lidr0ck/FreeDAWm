@@ -655,6 +655,24 @@ pub trait PluginEditor: Send {
     fn capture(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
+    /// The editor's edit gestures since the last call, in order (VST3 `beginEdit` /
+    /// `performEdit` / `endEdit`, CLAP gesture begin / value / gesture end), for an undo step per
+    /// gesture and for tests. Values are in SoundCraft units. Bounded; empty when the format
+    /// reports none.
+    fn take_gestures(&mut self) -> Vec<EditGesture> {
+        Vec::new()
+    }
+}
+
+/// One step of an edit gesture in a plugin's own editor ([`PluginEditor::take_gestures`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditGesture {
+    /// The user started changing the parameter (its SoundCraft id).
+    Begin(String),
+    /// Its new value.
+    Perform(String, f32),
+    /// The change is over.
+    End(String),
 }
 
 /// Reads a plugin's state on the main (UI) thread while the instance processes on the audio

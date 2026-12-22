@@ -59,7 +59,6 @@ const LAYERS: &[(&str, u8)] = &[
     ("vst3-host", 1),
     ("au-host", 1),
     ("plugin-bridge", 2),
-    ("plugin-export", 2),
     ("model", 2),
     ("mix", 3),
     ("engine", 4),
@@ -70,6 +69,10 @@ const LAYERS: &[(&str, u8)] = &[
     ("editors", 6),
     ("ui-egui", 6),
     ("plugin-window", 6),
+    // The exported VST3/CLAP binary: a product leaf like the apps (nothing depends on it but
+    // xtask, which reads its export table with the `editor` feature off). It sits above the UI
+    // layer because its plug-ins open FreeDAWm's own editors (soundcraft-editors, plugin-window).
+    ("plugin-export", 7),
 ];
 /// Standalone format crates: no workspace dependencies at all (publishable on their own).
 const STANDALONE: &[&str] = &["time", "audio-io", "midi", "video", "dsp", "aaf", "ptx"];

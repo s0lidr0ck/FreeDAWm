@@ -1,0 +1,534 @@
+//! The plug-ins' own editors, opened by FreeDAWm's own VST3 host and CLAP host in X11 parent
+//! windows on an X server (an Xvfb this test starts when `DISPLAY` is unset), driven with XTEST:
+//!
+//! - every pilot plug-in's editor opens in both hosts at the size the editor asks for and draws
+//!   (a picture read back from the host window), the same picture in both formats;
+//! - a drag on a dial reaches the host as gesture begin, values, end, and the audio that follows
+//!   is bit-identical to the `soundcraft_dsp` engine run with the dial's new value;
+//! - a host-side parameter change (automation) redraws the dial, and changing it back restores
+//!   the picture;
+//! - 20 open/close cycles in each host, two editors open at once, and the plug-ins without an
+//!   editor offer none (the host's generic editor).
+//!
+//! Needs an X server (or `Xvfb` on `PATH`) and a Vulkan or GL driver (Mesa's lavapipe/llvmpipe
+//! is enough). Without an X server it says so and exits 0.
+#![allow(unsafe_code)]
+
+mod common;
+
+#[cfg(not(all(unix, not(target_vendor = "apple"))))]
+fn main() {}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn main() {
+    linux::main();
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod linux {
+    use super::common::*;
+    use soundcraft_dsp::{EditGesture, Plugin, PluginEditor};
+    use soundcraft_plugin_export::{EXPORTS, Export, editor};
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConfigureWindowAux, ConnectionExt as _};
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::rust_connection::RustConnection;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Host {
+        Vst3,
+        Clap,
+    }
+
+    impl Host {
+        fn name(self) -> &'static str {
+            match self {
+                Host::Vst3 => "VST3",
+                Host::Clap => "CLAP",
+            }
+        }
+    }
+
+    struct X {
+        conn: RustConnection,
+        root: u32,
+    }
+
+    impl X {
+        fn connect() -> X {
+            let (conn, screen) = x11rb::connect(None).expect("X connection");
+            let root = conn.setup().roots[screen].root;
+            X { conn, root }
+        }
+
+        fn sync(&self) {
+            let _ = self.conn.get_input_focus().map(|c| c.reply());
+        }
+
+        fn motion(&self, x: i16, y: i16) {
+            self.conn.xtest_fake_input(6, 0, 0, self.root, x, y, 0).expect("motion");
+            self.sync();
+        }
+
+        fn button(&self, pressed: bool) {
+            self.conn.xtest_fake_input(if pressed { 4 } else { 5 }, 1, 0, self.root, 0, 0, 0).expect("button");
+            self.sync();
+        }
+
+        fn name(&self, w: u32) -> String {
+            self.conn
+                .get_property(false, w, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+                .unwrap_or_default()
+        }
+
+        /// The host's top-level editor windows titled `title`, bottom to top.
+        fn editor_windows(&self, title: &str) -> Vec<u32> {
+            let Ok(tree) = self.conn.query_tree(self.root).expect("query_tree").reply() else { return Vec::new() };
+            tree.children.into_iter().filter(|&w| self.name(w) == title).collect()
+        }
+
+        fn origin(&self, w: u32) -> (i16, i16) {
+            let r = self.conn.translate_coordinates(w, self.root, 0, 0).expect("translate").reply().expect("translate reply");
+            (r.dst_x, r.dst_y)
+        }
+
+        fn move_to(&self, w: u32, x: i32, y: i32) {
+            self.conn.configure_window(w, &ConfigureWindowAux::new().x(x).y(y)).expect("move");
+            self.sync();
+        }
+    }
+
+    fn pause(ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    fn start_xvfb() -> Option<Child> {
+        for n in 70..100 {
+            if std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() || std::path::Path::new(&format!("/tmp/.X{n}-lock")).exists() {
+                continue;
+            }
+            let child = Command::new("Xvfb")
+                .args([format!(":{n}"), "-screen".into(), "0".into(), "2560x1440x24".into(), "-nolisten".into(), "tcp".into()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(10) {
+                if std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() {
+                    // SAFETY: single-threaded here (harness = false, before any window or thread).
+                    unsafe { std::env::set_var("DISPLAY", format!(":{n}")) };
+                    pause(200);
+                    return Some(child);
+                }
+                pause(50);
+            }
+            return None;
+        }
+        None
+    }
+
+    fn installed() -> &'static (PathBuf, PathBuf) {
+        static DIRS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+        DIRS.get_or_init(|| {
+            let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("plugin-export-editors-{}", std::process::id()));
+            let (v, c) = install(&built_binary(), &root, "FreeDAWm FireStation");
+            assert_eq!(soundcraft_vst3_host::add_search_dir(&v), EXPORTS.len(), "VST3 classes in the bundle");
+            assert_eq!(soundcraft_clap_host::add_search_dir(&c), EXPORTS.len(), "CLAP descriptors in the bundle");
+            (v, c)
+        })
+    }
+
+    fn export(id: &str) -> &'static Export {
+        EXPORTS.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("no export {id}"))
+    }
+
+    fn host_plugin(h: Host, e: &Export) -> Box<dyn Plugin> {
+        installed();
+        let mut p = match h {
+            Host::Vst3 => soundcraft_vst3_host::create(&vst3_id(e)),
+            Host::Clap => soundcraft_clap_host::create(&clap_id(e)),
+        }
+        .unwrap_or_else(|| panic!("{} does not instantiate", e.id));
+        p.prepare(RATE, BLOCK, 2);
+        p
+    }
+
+    /// Services the editor (the host's per-frame `idle`) for `ms`.
+    fn pump(ed: &mut dyn PluginEditor, ms: u64) {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(ms) {
+            let _ = ed.idle();
+            pause(8);
+        }
+    }
+
+    type Picture = (u32, u32, Vec<u8>);
+
+    /// How many different colours a picture has (sampled): a drawn editor has many, a blank or
+    /// cleared window one or two.
+    fn colours(p: &Picture) -> usize {
+        p.2.chunks_exact(4).step_by(7).map(|c| (c[0], c[1], c[2])).collect::<HashSet<_>>().len()
+    }
+
+    /// Pumps until the editor's picture shows a drawn editor, and returns it.
+    fn drawn(ed: &mut dyn PluginEditor, what: &str) -> Picture {
+        let t = Instant::now();
+        loop {
+            pump(ed, 50);
+            if let Some(p) = ed.capture().filter(|p| colours(p) >= 24) {
+                // Two more frames, so the picture is settled (fonts, first layout).
+                pump(ed, 150);
+                return ed.capture().unwrap_or(p);
+            }
+            assert!(t.elapsed() < Duration::from_secs(30), "{what}: the editor never drew");
+        }
+    }
+
+    /// Share of pixels that differ (any channel by more than 2) in the square of half-size `r`
+    /// around `(cx, cy)`.
+    fn differ(a: &Picture, b: &Picture, cx: i32, cy: i32, r: i32) -> f64 {
+        assert_eq!((a.0, a.1), (b.0, b.1), "picture sizes");
+        let (w, h) = (a.0 as i32, a.1 as i32);
+        let (mut n, mut d) = (0usize, 0usize);
+        for y in (cy - r).max(0)..(cy + r).min(h) {
+            for x in (cx - r).max(0)..(cx + r).min(w) {
+                let i = ((y * w + x) * 4) as usize;
+                n += 1;
+                if (0..3).any(|k| a.2[i + k].abs_diff(b.2[i + k]) > 2) {
+                    d += 1;
+                }
+            }
+        }
+        d as f64 / n.max(1) as f64
+    }
+
+    /// The square around the pixels that differ between two pictures (centre and half-size).
+    fn changed_box(a: &Picture, b: &Picture) -> Option<(i32, i32, i32)> {
+        let w = a.0 as usize;
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        for (i, (p, q)) in a.2.chunks_exact(4).zip(b.2.chunks_exact(4)).enumerate() {
+            if (0..3).any(|k| p[k].abs_diff(q[k]) > 2) {
+                let (x, y) = (i % w, i / w);
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+        }
+        (x0 <= x1).then(|| (((x0 + x1) / 2) as i32, ((y0 + y1) / 2) as i32, ((x1 - x0).max(y1 - y0) / 2 + 4) as i32))
+    }
+
+    /// The editor's size in host pixels, as the editor itself asks for it.
+    fn expected_size(e: &Export) -> (u32, u32) {
+        editor::default_size(e.id, 1.0).expect("an editor")
+    }
+
+    /// The window of the editor just opened (the newest titled with the plug-in's name).
+    fn window(x: &X, e: &Export) -> u32 {
+        let t = Instant::now();
+        loop {
+            if let Some(&w) = x.editor_windows(e.name).last() {
+                return w;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "{}: no editor window", e.id);
+            pause(20);
+        }
+    }
+
+    /// A drag up from `at` (window coordinates): press, eight steps of 5 px with the editor
+    /// serviced between them, release.
+    fn drag(x: &X, ed: &mut dyn PluginEditor, win: u32, at: (i32, i32)) {
+        let (ox, oy) = x.origin(win);
+        let (px, py) = (i32::from(ox) + at.0, i32::from(oy) + at.1);
+        x.motion(px as i16, py as i16);
+        pump(ed, 60);
+        x.button(true);
+        pump(ed, 60);
+        for k in 1..=8 {
+            x.motion(px as i16, (py - 5 * k) as i16);
+            pump(ed, 40);
+        }
+        x.button(false);
+        pump(ed, 60);
+        // Away from the editor, so no hover highlight stays in the pictures.
+        x.motion(4, 4);
+        pump(ed, 120);
+    }
+
+    /// A drag's gestures, checked: one parameter, begin, at least two values, end, in order.
+    /// Returns its SoundCraft id (the host's id) and its last value.
+    fn one_gesture(g: &[EditGesture]) -> Option<(String, f32)> {
+        let EditGesture::Begin(id) = g.first()? else { return None };
+        let values: Vec<f32> = g.iter().filter_map(|s| if let EditGesture::Perform(p, v) = s { (p == id).then_some(*v) } else { None }).collect();
+        let end = g.iter().position(|s| *s == EditGesture::End(id.clone()))?;
+        let last_value = g.iter().rposition(|s| matches!(s, EditGesture::Perform(p, _) if p == id))?;
+        (values.len() >= 2 && end > last_value && g.iter().all(|s| !matches!(s, EditGesture::Begin(p) | EditGesture::End(p) if p != id)))
+            .then(|| (id.clone(), *values.last().unwrap_or(&f32::NAN)))
+    }
+
+    /// The `soundcraft_dsp` id of a host parameter id.
+    fn dsp_param(e: &Export, host_id: &str) -> &'static str {
+        let info = soundcraft_dsp::plugin_info(e.id).expect("info");
+        info.params.iter().find(|p| host_param(p.id) == host_id).map(|p| p.id).unwrap_or_else(|| panic!("{}: no parameter {host_id}", e.id))
+    }
+
+    /// Where the dials are, per plug-in (window coordinates), found once with the VST3 host by
+    /// the same scan the standalone editor test uses: the first spot a drag begins, moves and
+    /// ends one parameter's edit.
+    fn find_dial(x: &X, e: &Export) -> (i32, i32) {
+        let (w, h) = expected_size(e);
+        for fy in [0.35f32, 0.45, 0.55, 0.65, 0.75, 0.85, 0.25] {
+            for fx in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] {
+                let at = ((w as f32 * fx) as i32, (h as f32 * fy) as i32);
+                let mut p = host_plugin(Host::Vst3, e);
+                let mut ed = p.editor().expect("editor");
+                ed.open().expect("open");
+                drawn(ed.as_mut(), e.id);
+                let win = window(x, e);
+                drag(x, ed.as_mut(), win, at);
+                let g = ed.take_gestures();
+                ed.close();
+                // A dial whose new value is audible on the test signal (some act only in a mode
+                // the defaults leave off, like Comp's crossovers).
+                if let Some((host_id, v)) = one_gesture(&g) {
+                    let param = dsp_param(e, &host_id);
+                    let input = signal(FRAMES / 8);
+                    let mut a = reference(e, 2, &[(param, v)]);
+                    let mut b = reference(e, 2, &[]);
+                    if run_reference(a.as_mut(), false, &input, None, &[], &[]) != run_reference(b.as_mut(), false, &input, None, &[], &[]) {
+                        return at;
+                    }
+                    eprintln!("{}: {param} at {at:?} is not audible with the defaults; looking on", e.id);
+                }
+            }
+        }
+        panic!("{}: no drag found a dial", e.id);
+    }
+
+    /// Opens, drags, checks audio and automation for one plug-in in one host. Returns the first
+    /// settled picture (for the cross-format comparison).
+    fn editor_in_host(x: &X, h: Host, e: &Export, at: (i32, i32)) -> Picture {
+        let what = format!("{} via {}", e.id, h.name());
+        let mut p = host_plugin(h, e);
+        // One silent block first: the host sends its initial values with it (as it does after
+        // every activation), so the editor's edit below is the newest value either way.
+        p.set_transport(&transport());
+        p.process(&mut vec![vec![0.0f32; BLOCK]; 2], BLOCK);
+        let mut ed = p.editor().unwrap_or_else(|| panic!("{what}: no editor"));
+        ed.open().unwrap_or_else(|err| panic!("{what}: open: {err}"));
+        assert!(ed.is_open(), "{what}: not open");
+        let first = drawn(ed.as_mut(), &what);
+        assert_eq!((first.0, first.1), expected_size(e), "{what}: the window is the editor's size");
+        let win = window(x, e);
+
+        // A drag on the dial: nothing processed yet, so the engine starts from the new value.
+        drag(x, ed.as_mut(), win, at);
+        let mut g = ed.take_gestures();
+        let changed = drawn(ed.as_mut(), &what);
+        // Where the picture changed: the dial, its value readout, or both (Sift's band controls
+        // show their value away from the spot dragged).
+        let (cx, cy, r) = if differ(&first, &changed, at.0, at.1, 40) > 0.002 {
+            (at.0, at.1, 40)
+        } else {
+            changed_box(&first, &changed).unwrap_or_else(|| panic!("{what}: the drag changed nothing on screen ({g:?})"))
+        };
+
+        // The audio from here on, then the engine with the dial's value from the start.
+        let input = signal(FRAMES / 8);
+        let got = run_host(p.as_mut(), &input, None, &[], &[]);
+        // CLAP reports the editor's gestures from `process` (the plug-in's output events).
+        g.extend(ed.take_gestures());
+        let (host_id, last) = one_gesture(&g).unwrap_or_else(|| panic!("{what}: no begin, values, end for one parameter: {g:?}"));
+        let param = dsp_param(e, &host_id);
+        // The engine: the same silent block, then the dial's value from the next block on.
+        let padded: Vec<Vec<f32>> = input.iter().map(|c| [vec![0.0f32; BLOCK], c.clone()].concat()).collect();
+        let tail = |o: Vec<Vec<f32>>| -> Vec<Vec<f32>> { o.into_iter().map(|c| c[BLOCK..].to_vec()).collect() };
+        let mut want = reference(e, 2, &[]);
+        let want = tail(run_reference(want.as_mut(), false, &padded, None, &[Change { at: BLOCK, param, value: last }], &[]));
+        let mut plain = reference(e, 2, &[]);
+        let plain = tail(run_reference(plain.as_mut(), false, &padded, None, &[], &[]));
+        assert!(got != plain, "{what}: the drag on {param} changed nothing audible");
+        assert!(got == want, "{what}: the audio is not bit-identical to the engine with {param} = {last}");
+        eprintln!(
+            "{what}: drag at {at:?} → {param} {} → {last}, audio bit-identical",
+            soundcraft_dsp::plugin_info(e.id).and_then(|i| i.param(param)).map_or(f32::NAN, |p| p.default)
+        );
+
+        // Host automation: another value redraws the dial, the old one restores it.
+        let settled = drawn(ed.as_mut(), &what);
+        let info = soundcraft_dsp::plugin_info(e.id).expect("info");
+        let pi = info.param(param).expect("param");
+        let other = if (last - pi.min).abs() > (pi.max - last).abs() { pi.min } else { pi.max };
+        let mut block = vec![vec![0.0f32; BLOCK]; 2];
+        assert!(p.set_param(&host_id, other), "{what}: set_param");
+        p.process(&mut block, BLOCK);
+        let moved = drawn(ed.as_mut(), &what);
+        assert!(differ(&settled, &moved, cx, cy, r) > 0.002, "{what}: automation of {param} to {other} did not redraw the dial");
+        assert!(p.set_param(&host_id, last), "{what}: set_param back");
+        p.process(&mut block, BLOCK);
+        let back = drawn(ed.as_mut(), &what);
+        let d = differ(&settled, &back, cx, cy, r);
+        assert!(d < 0.01, "{what}: setting {param} back did not restore the dial ({d})");
+
+        ed.close();
+        assert!(!ed.is_open(), "{what}: still open after close");
+        pump(ed.as_mut(), 50);
+        assert!(x.editor_windows(e.name).is_empty(), "{what}: the window outlived close");
+        first
+    }
+
+    fn every_editor(x: &X) {
+        // `EDITOR_TEST_ONLY=fs_sift,…` narrows the run (for debugging one editor).
+        let only = std::env::var("EDITOR_TEST_ONLY").unwrap_or_default();
+        for &id in editor::EDITORS.iter().filter(|id| only.is_empty() || only.split(',').any(|o| o == **id)) {
+            let e = export(id);
+            let at = find_dial(x, e);
+            let v = editor_in_host(x, Host::Vst3, e, at);
+            let c = editor_in_host(x, Host::Clap, e, at);
+            let (w, h) = (v.0 as i32, v.1 as i32);
+            let d = differ(&v, &c, w / 2, h / 2, w.max(h));
+            assert!(d < 0.01, "{id}: the VST3 and CLAP editors draw differently ({d})");
+        }
+    }
+
+    fn open_close_20_times(x: &X) {
+        let e = export("fs_comp");
+        for h in [Host::Vst3, Host::Clap] {
+            let mut p = host_plugin(h, e);
+            for i in 0..20 {
+                let mut ed = p.editor().expect("editor");
+                ed.open().unwrap_or_else(|err| panic!("{} cycle {i}: {err}", h.name()));
+                drawn(ed.as_mut(), &format!("{} cycle {i}", h.name()));
+                ed.close();
+                assert!(!ed.is_open());
+                pump(ed.as_mut(), 20);
+            }
+            assert!(x.editor_windows(e.name).is_empty(), "{}: windows left after 20 cycles", h.name());
+            // Still a working plug-in.
+            let input = signal(BLOCK * 8);
+            let got = run_host(p.as_mut(), &input, None, &[], &[]);
+            let mut want = reference(e, 2, &[]);
+            assert!(got == run_reference(want.as_mut(), false, &input, None, &[], &[]), "{}: audio after 20 editor cycles", h.name());
+        }
+    }
+
+    fn two_editors_at_once(x: &X) {
+        let comp = export("fs_comp");
+        let delay = export("fs_delay");
+        let mut a = host_plugin(Host::Vst3, comp);
+        let mut b = host_plugin(Host::Clap, delay);
+        let mut c = host_plugin(Host::Vst3, delay);
+        let mut ea = a.editor().expect("editor a");
+        let mut eb = b.editor().expect("editor b");
+        let mut ec = c.editor().expect("editor c");
+        ea.open().expect("open a");
+        drawn(ea.as_mut(), "a");
+        let wa = window(x, comp);
+        x.move_to(wa, 0, 0);
+        eb.open().expect("open b");
+        drawn(eb.as_mut(), "b");
+        let wb = window(x, delay);
+        x.move_to(wb, 1000, 0);
+        ec.open().expect("open c");
+        drawn(ec.as_mut(), "c");
+        let wc = window(x, delay);
+        assert_ne!(wb, wc);
+        x.move_to(wc, 0, 720);
+        for _ in 0..10 {
+            for ed in [&mut ea, &mut eb, &mut ec] {
+                pump(ed.as_mut(), 20);
+            }
+        }
+        let pa = drawn(ea.as_mut(), "a");
+        let pb = drawn(eb.as_mut(), "b");
+        let pc = drawn(ec.as_mut(), "c");
+        assert_eq!((pa.0, pa.1), expected_size(comp));
+        assert_eq!((pb.0, pb.1), expected_size(delay));
+        assert_eq!((pc.0, pc.1), expected_size(delay));
+        // A drag in one changes only that plug-in.
+        let at = find_dial_on(x, ec.as_mut(), wc, delay);
+        let _ = (ea.take_gestures(), eb.take_gestures());
+        let _ = ea.idle();
+        assert!(ea.take_gestures().is_empty(), "the comp editor saw the delay's drag");
+        let mut block = vec![vec![0.0f32; BLOCK]; 2];
+        b.process(&mut block, BLOCK);
+        assert!(eb.take_gestures().is_empty(), "the other delay (CLAP) saw the drag");
+        eprintln!("two editors: a drag at {at:?} in one reached only its own plug-in");
+        for ed in [&mut ea, &mut eb, &mut ec] {
+            ed.close();
+        }
+        pump(ea.as_mut(), 50);
+        assert!(x.editor_windows(comp.name).is_empty() && x.editor_windows(delay.name).is_empty(), "windows left");
+    }
+
+    /// A drag that begins an edit in an open editor (rows across the editor), its spot.
+    fn find_dial_on(x: &X, ed: &mut dyn PluginEditor, win: u32, e: &Export) -> (i32, i32) {
+        let (w, h) = expected_size(e);
+        for fy in [0.35f32, 0.45, 0.55, 0.65, 0.75] {
+            for fx in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] {
+                let at = ((w as f32 * fx) as i32, (h as f32 * fy) as i32);
+                drag(x, ed, win, at);
+                if one_gesture(&ed.take_gestures()).is_some() {
+                    return at;
+                }
+            }
+        }
+        panic!("{}: no dial in the open editor", e.id);
+    }
+
+    fn others_have_no_editor(_x: &X) {
+        for e in EXPORTS.iter().filter(|e| !editor::has_editor(e.id)) {
+            assert!(!editor::has_editor(e.id), "{}", e.id);
+            for h in [Host::Vst3, Host::Clap] {
+                let mut p = host_plugin(h, e);
+                if let Some(mut ed) = p.editor() {
+                    assert!(ed.open().is_err(), "{} via {}: an editor opened", e.id, h.name());
+                    ed.close();
+                }
+            }
+        }
+    }
+
+    pub fn main() {
+        let mut xvfb = None;
+        if std::env::var_os("DISPLAY").is_none() {
+            xvfb = start_xvfb();
+            if xvfb.is_none() {
+                println!("editors: no DISPLAY and no Xvfb on PATH: nothing to test here (install xvfb)");
+                return;
+            }
+        }
+        let tests: &[(&str, fn(&X))] = &[
+            ("editors_draw_drag_play_and_follow_automation_in_both_hosts", every_editor),
+            ("open_close_20_times", open_close_20_times),
+            ("two_editors_at_once", two_editors_at_once),
+            ("others_have_no_editor", others_have_no_editor),
+        ];
+        let x = X::connect();
+        let mut failed = 0;
+        for (name, f) in tests {
+            let t = Instant::now();
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&x))) {
+                Ok(()) => println!("test {name} ... ok ({:.1} s)", t.elapsed().as_secs_f32()),
+                Err(_) => {
+                    println!("test {name} ... FAILED");
+                    failed += 1;
+                }
+            }
+        }
+        if let Some(mut c) = xvfb {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        println!("editors: {} passed, {failed} failed", tests.len() - failed);
+        if failed > 0 {
+            std::process::exit(1);
+        }
+    }
+}

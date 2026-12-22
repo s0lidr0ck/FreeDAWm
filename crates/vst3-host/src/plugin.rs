@@ -834,6 +834,7 @@ impl PluginEditor for Vst3Editor {
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened (e.g. during setup) are stale.
         let _ = self.host.take_edits();
+        let _ = self.host.take_gestures();
         self.link.open(self.info.name)
     }
 
@@ -879,6 +880,25 @@ impl PluginEditor for Vst3Editor {
         }
         if flags & sv::RestartFlags_::kReloadComponent as u32 != 0 {
             log::warn!("{}: asked to be reloaded (kReloadComponent); not supported, the instance keeps running", self.info.name);
+        }
+        out
+    }
+
+    fn take_gestures(&mut self) -> Vec<soundcraft_dsp::EditGesture> {
+        use crate::ffi::GestureKind;
+        use soundcraft_dsp::EditGesture;
+        let mut out = Vec::new();
+        for (k, vid, n) in self.host.take_gestures() {
+            let Some(i) = self.ids.iter().position(|&x| x == vid) else { continue };
+            let Some(p) = self.info.params.get(i) else { continue };
+            out.push(match k {
+                GestureKind::Begin => EditGesture::Begin(p.id.to_string()),
+                GestureKind::Perform => match self.plain(i, n) {
+                    Some(v) => EditGesture::Perform(p.id.to_string(), v),
+                    None => continue,
+                },
+                GestureKind::End => EditGesture::End(p.id.to_string()),
+            });
         }
         out
     }

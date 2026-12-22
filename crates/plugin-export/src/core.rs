@@ -14,8 +14,10 @@
 //! with the old value, the rest with the new one (sample-accurate automation).
 
 use crate::Export;
+use soundcraft_dsp::analysis::Analysis;
 use soundcraft_dsp::{MidiOut, MidiOutEvent, ParamInfo, Plugin, PluginInfo, Taper, Transport, Unit};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Most channels on a main or sidechain bus (mono or stereo).
@@ -34,6 +36,196 @@ pub const STATE_MAGIC: &[u8; 4] = b"FDWM";
 pub const STATE_VERSION: u32 = 1;
 /// The largest state blob read (hostile input).
 const MAX_STATE: usize = 16 << 20;
+/// The editor's part of the state, after the engine's own state: magic, then (u32 length +
+/// bytes) the preset name, the editor's stored state (base64, as FreeDAWm keeps a module's
+/// `state`; empty for none), and the derived-parameter memory (u32 count, per entry its key and
+/// f32 value). Builds that predate it ignore trailing bytes; a blob without it loads as "no
+/// preset, no editor state".
+pub const UI_MAGIC: &[u8; 4] = b"FDUI";
+
+/// What the editor keeps about the module beyond its parameters, as FreeDAWm keeps it on the
+/// module (`Insert::preset`, `Insert::state`, `Insert::memory`), saved with the plug-in's state.
+/// Only the host's main/UI thread touches it (never the audio thread).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiMemory {
+    /// The preset name the editor's header shows.
+    pub preset: String,
+    /// The editor's stored state (`uiState` JSON, base64), if any.
+    pub state: Option<String>,
+    /// The derived-parameter memory (Dist's per-circuit knobs).
+    pub memory: BTreeMap<String, f32>,
+}
+
+/// The live values an editor shows, published by the audio thread after every block (atomics:
+/// no lock, no allocation) and read by the editor: what FreeDAWm's own meters carry for a module
+/// (`soundcraft_editors::meters::ModuleMeter`, peaks and gain reduction).
+pub struct Meters {
+    /// Blocks published since the instance was made (0: never ran).
+    blocks: AtomicU32,
+    /// Output peak per channel, the largest since the editor last took it.
+    peak: [AtomicU32; 2],
+    /// Gain reduction (dB), the largest since the editor last took it.
+    gr_max: AtomicU32,
+    /// The last block's input peak, output peak and gain reduction.
+    in_peak: AtomicU32,
+    out_peak: AtomicU32,
+    gr: AtomicU32,
+    /// The last block's `Plugin::readouts` (NaN: none).
+    readouts: [AtomicU32; 8],
+    /// The host tempo (BPM) of the last block.
+    tempo: AtomicU32,
+}
+
+/// One reading of [`Meters`] (see there).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeterReading {
+    pub blocks: u32,
+    pub peak: [f32; 2],
+    pub gr_max: f32,
+    pub in_peak: f32,
+    pub out_peak: f32,
+    pub gr: f32,
+    pub readouts: [f32; 8],
+}
+
+fn bits(v: f32) -> u32 {
+    v.to_bits()
+}
+
+fn load(a: &AtomicU32) -> f32 {
+    f32::from_bits(a.load(Ordering::Relaxed))
+}
+
+/// A non-negative finite level (anything else is 0), whose bits order like its value.
+fn level(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+impl Default for Meters {
+    fn default() -> Self {
+        let nan = || AtomicU32::new(bits(f32::NAN));
+        Meters {
+            blocks: AtomicU32::new(0),
+            peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            gr_max: AtomicU32::new(0),
+            in_peak: AtomicU32::new(0),
+            out_peak: AtomicU32::new(0),
+            gr: AtomicU32::new(0),
+            readouts: [nan(), nan(), nan(), nan(), nan(), nan(), nan(), nan()],
+            tempo: AtomicU32::new(bits(120.0)),
+        }
+    }
+}
+
+impl Meters {
+    /// Audio thread: one block's values. Levels are clamped to finite non-negative values, a
+    /// readout that is not finite is NaN.
+    fn publish(&self, in_peak: f32, out: [f32; 2], gr: f32, readouts: &[f32; 8]) {
+        let (in_peak, gr) = (level(in_peak), level(gr));
+        for (slot, v) in self.peak.iter().zip(out) {
+            slot.fetch_max(bits(level(v)), Ordering::Relaxed);
+        }
+        self.gr_max.fetch_max(bits(gr), Ordering::Relaxed);
+        self.in_peak.store(bits(in_peak), Ordering::Relaxed);
+        self.out_peak.store(bits(level(out[0]).max(level(out[1]))), Ordering::Relaxed);
+        self.gr.store(bits(gr), Ordering::Relaxed);
+        for (slot, v) in self.readouts.iter().zip(readouts) {
+            slot.store(bits(if v.is_finite() { *v } else { f32::NAN }), Ordering::Relaxed);
+        }
+        self.blocks.fetch_add(1, Ordering::Release);
+    }
+
+    /// The editor's reading: the running maxima are taken (reset to 0), the rest is the last
+    /// block's.
+    pub fn take(&self) -> MeterReading {
+        MeterReading {
+            blocks: self.blocks.load(Ordering::Acquire),
+            peak: [f32::from_bits(self.peak[0].swap(0, Ordering::Relaxed)), f32::from_bits(self.peak[1].swap(0, Ordering::Relaxed))],
+            gr_max: f32::from_bits(self.gr_max.swap(0, Ordering::Relaxed)),
+            in_peak: load(&self.in_peak),
+            out_peak: load(&self.out_peak),
+            gr: load(&self.gr),
+            readouts: std::array::from_fn(|i| self.readouts.get(i).map_or(f32::NAN, load)),
+        }
+    }
+
+    /// The host tempo of the last block (120 before any).
+    pub fn tempo(&self) -> f32 {
+        let t = load(&self.tempo);
+        if t.is_finite() && t > 0.0 { t } else { 120.0 }
+    }
+}
+
+/// What an editor sends the host: a parameter edit's begin, a value, or its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditKind {
+    Begin,
+    Value,
+    End,
+}
+
+/// A fixed-size single-producer single-consumer queue of parameter edits from the editor (the
+/// host's UI thread) to whoever tells the host about them (CLAP: `params.flush` or `process`,
+/// which may run on the audio thread). Lock-free and allocation-free on both sides: each edit is
+/// one `u64` (kind, parameter index, value bits). A full queue drops the edit (the value itself
+/// still reaches the engine through [`Shared::set_from_outside`]).
+pub struct EditQueue {
+    slots: Box<[AtomicU64]>,
+    /// Next slot to read (consumer) and to write (producer), unwrapped.
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+impl EditQueue {
+    pub fn new(capacity: usize) -> EditQueue {
+        EditQueue { slots: (0..capacity.max(2)).map(|_| AtomicU64::new(0)).collect(), head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
+    }
+
+    /// Producer: queues an edit; `false` when the queue is full.
+    pub fn push(&self, kind: EditKind, index: usize, value: f32) -> bool {
+        let Ok(index) = u32::try_from(index) else { return false };
+        if index >= 1 << 30 {
+            return false;
+        }
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= self.slots.len() {
+            return false;
+        }
+        let k: u64 = match kind {
+            EditKind::Begin => 1,
+            EditKind::Value => 2,
+            EditKind::End => 3,
+        };
+        let word = (k << 62) | (u64::from(index) << 32) | u64::from(value.to_bits());
+        if let Some(slot) = self.slots.get(tail % self.slots.len()) {
+            slot.store(word, Ordering::Relaxed);
+        }
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Consumer: the oldest edit, if any.
+    pub fn pop(&self) -> Option<(EditKind, usize, f32)> {
+        let head = self.head.load(Ordering::Relaxed);
+        if head == self.tail.load(Ordering::Acquire) {
+            return None;
+        }
+        let word = self.slots.get(head % self.slots.len()).map_or(0, |s| s.load(Ordering::Relaxed));
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        let kind = match word >> 62 {
+            1 => EditKind::Begin,
+            2 => EditKind::Value,
+            _ => EditKind::End,
+        };
+        Some((kind, ((word >> 32) & 0x3FFF_FFFF) as usize, f32::from_bits(word as u32)))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+    }
+}
+
 /// Most extra stereo outputs an instrument offers (Juke has seven).
 pub const MAX_EXTRA_OUTPUTS: usize = 15;
 /// Most MIDI events one host block carries out of the plug-in (Shale's note per hit); more are
@@ -66,6 +258,18 @@ pub struct Shared {
     latency: AtomicU32,
     tail: AtomicU32,
     active: AtomicBool,
+    /// Channels the engine runs (1 or 2), set at activation.
+    channels: AtomicU32,
+    /// The sample rate of the last activation (f32 bits).
+    sample_rate: AtomicU32,
+    /// The live values for the editor.
+    pub meters: Meters,
+    /// The engine's analysis streams (spectrum, scope, live values), replaced at activation.
+    analysis: Mutex<Option<Arc<Analysis>>>,
+    /// The editor's part of the state (main/UI thread only).
+    ui: Mutex<UiMemory>,
+    /// Edits from the editor for the host (CLAP output events).
+    pub edits: EditQueue,
     /// The engine's own state (`Plugin::save_state` / `load_state`; empty: the engine's
     /// default). CleanQ and CopyQ keep one: as in FreeDAWm, where the session's copy is the source
     /// of truth and the engine only takes it in, the shell's copy here is what is saved, and what
@@ -109,6 +313,12 @@ impl Shared {
             latency: AtomicU32::new(0),
             tail: AtomicU32::new(0),
             active: AtomicBool::new(false),
+            channels: AtomicU32::new(2),
+            sample_rate: AtomicU32::new(48_000f32.to_bits()),
+            meters: Meters::default(),
+            analysis: Mutex::new(None),
+            ui: Mutex::new(UiMemory::default()),
+            edits: EditQueue::new(4096),
             engine_state: Mutex::new(Vec::new()),
             prepared: Mutex::new(Prepared::default()),
             actions: AtomicU32::new(0),
@@ -228,6 +438,36 @@ impl Shared {
 
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    /// The channels the engine runs (2 before the first activation).
+    pub fn channels(&self) -> usize {
+        self.channels.load(Ordering::Relaxed) as usize
+    }
+
+    /// The sample rate of the last activation (48 kHz before the first).
+    pub fn sample_rate(&self) -> f32 {
+        f32::from_bits(self.sample_rate.load(Ordering::Relaxed))
+    }
+
+    /// The engine's analysis streams, if it has any (from its last activation).
+    pub fn analysis(&self) -> Option<Arc<Analysis>> {
+        self.analysis.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The editor's part of the state (main/UI thread).
+    pub fn ui_memory(&self) -> UiMemory {
+        self.ui.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Changes the editor's part of the state (main/UI thread).
+    pub fn edit_ui_memory(&self, f: impl FnOnce(&mut UiMemory)) {
+        f(&mut self.ui.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// The index of the parameter whose `soundcraft_dsp` id is `id`.
+    pub fn index_of_name(&self, id: &str) -> Option<usize> {
+        self.info.params.iter().position(|p| p.id == id)
     }
 
     /// Whether the parameter is stepped (a toggle or a choice) and its number of steps.
@@ -388,9 +628,10 @@ impl Shared {
         v.is_finite().then(|| p.clamp(v))
     }
 
-    /// Every parameter's current value and the engine's own state as the versioned blob.
-    pub fn save_state(&self, engine_state: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + self.count() * 24 + engine_state.len());
+    /// The start of [`Shared::save_state`]'s blob: the header and every parameter's value (a
+    /// blob that starts with it holds the current values).
+    pub fn values_part(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.count() * 24);
         out.extend_from_slice(STATE_MAGIC);
         out.extend_from_slice(&STATE_VERSION.to_le_bytes());
         push_str(&mut out, self.export.id);
@@ -399,8 +640,24 @@ impl Shared {
             push_str(&mut out, p.id);
             out.extend_from_slice(&self.value(i).to_le_bytes());
         }
+        out
+    }
+
+    /// Every parameter's current value and the engine's own state as the versioned blob.
+    pub fn save_state(&self, engine_state: &[u8]) -> Vec<u8> {
+        let mut out = self.values_part();
+        out.reserve(engine_state.len() + 64);
         out.extend_from_slice(&u32::try_from(engine_state.len()).unwrap_or(0).to_le_bytes());
         out.extend_from_slice(engine_state);
+        let ui = self.ui_memory();
+        out.extend_from_slice(UI_MAGIC);
+        push_long(&mut out, ui.preset.as_bytes());
+        push_long(&mut out, ui.state.as_deref().unwrap_or("").as_bytes());
+        out.extend_from_slice(&u32::try_from(ui.memory.len()).unwrap_or(0).to_le_bytes());
+        for (k, v) in &ui.memory {
+            push_long(&mut out, k.as_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
         out
     }
 
@@ -437,6 +694,16 @@ impl Shared {
         }
         let len = usize::try_from(r.u32()?).ok()?;
         let engine_state = r.take(len)?.to_vec();
+        // Nothing after the engine's state: a blob from before the editor (no preset, no editor
+        // state). Anything else must be a whole editor trailer.
+        let ui = if r.pos == data.len() {
+            UiMemory::default()
+        } else if r.take(4) == Some(UI_MAGIC.as_slice()) {
+            read_ui(&mut r)?
+        } else {
+            return None;
+        };
+        *self.ui.lock().unwrap_or_else(PoisonError::into_inner) = ui;
         for (i, v) in values.into_iter().enumerate() {
             self.store(i, v);
         }
@@ -444,6 +711,29 @@ impl Shared {
         self.generation.fetch_add(1, Ordering::Release);
         Some(engine_state)
     }
+}
+
+/// The editor's trailer (see [`UI_MAGIC`]), after its magic.
+fn read_ui(r: &mut Reader) -> Option<UiMemory> {
+    const MAX_ENTRIES: usize = 4096;
+    let preset = String::from_utf8_lossy(r.long()?).into_owned();
+    let state = String::from_utf8_lossy(r.long()?).into_owned();
+    let n = usize::try_from(r.u32()?).ok()?.min(MAX_ENTRIES);
+    let mut memory = BTreeMap::new();
+    for _ in 0..n {
+        let k = String::from_utf8_lossy(r.long()?).into_owned();
+        let v = f32::from_le_bytes(r.take(4)?.try_into().ok()?);
+        if v.is_finite() {
+            memory.insert(k, v);
+        }
+    }
+    Some(UiMemory { preset, state: (!state.is_empty()).then_some(state), memory })
+}
+
+fn push_long(out: &mut Vec<u8>, b: &[u8]) {
+    let n = b.len().min(1 << 20);
+    out.extend_from_slice(&u32::try_from(n).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(b.get(..n).unwrap_or(&[]));
 }
 
 fn push_str(out: &mut Vec<u8>, s: &str) {
@@ -467,6 +757,10 @@ impl<'a> Reader<'a> {
     }
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn long(&mut self) -> Option<&'a [u8]> {
+        let n = usize::try_from(self.u32()?).ok()?;
+        self.take(n)
     }
     fn string(&mut self) -> Option<&'a str> {
         let n = usize::from(*self.take(1)?.first()?);
@@ -646,6 +940,9 @@ impl Engine {
         self.poisoned = false;
         self.shared.latency.store(u32::try_from(dsp.latency()).unwrap_or(u32::MAX), Ordering::Relaxed);
         self.shared.tail.store(u32::try_from(dsp.tail_samples()).unwrap_or(u32::MAX), Ordering::Relaxed);
+        self.shared.channels.store(ch as u32, Ordering::Relaxed);
+        self.shared.sample_rate.store((sr as f32).to_bits(), Ordering::Relaxed);
+        *self.shared.analysis.lock().unwrap_or_else(PoisonError::into_inner) = dsp.analysis();
         self.dsp = Some(dsp);
         self.shared.active.store(true, Ordering::Release);
         true
@@ -672,6 +969,9 @@ impl Engine {
 
     /// The host's transport for the next block (tempo-synced Delay reads it).
     pub fn set_transport(&mut self, t: &Transport) {
+        if t.tempo.is_finite() && t.tempo > 0.0 {
+            self.shared.meters.tempo.store(bits(t.tempo as f32), Ordering::Relaxed);
+        }
         if let Some(d) = self.dsp.as_mut() {
             d.set_transport(t);
         }
@@ -791,6 +1091,7 @@ impl Engine {
                 }
             }
         }
+        let in_peak = self.input.iter().take(ch).flat_map(|c| c.iter().take(n)).fold(0.0f32, |m, x| m.max(x.abs()));
         self.events.sort_unstable_by_key(|e| (e.offset, e.seq));
         self.midi_in.sort_unstable_by_key(|e| (e.offset, e.seq));
         let mut next = 0usize;
@@ -914,6 +1215,12 @@ impl Engine {
         }
         self.shared.latency.store(u32::try_from(dsp.latency()).unwrap_or(u32::MAX), Ordering::Relaxed);
         self.shared.tail.store(u32::try_from(dsp.tail_samples()).unwrap_or(u32::MAX), Ordering::Relaxed);
+        if n > 0 {
+            let peak = |c: usize| self.output.get(c.min(ch.saturating_sub(1))).map_or(0.0, |o| o.iter().take(n).fold(0.0f32, |m, x| m.max(x.abs())));
+            let mut readouts = [f32::NAN; 8];
+            dsp.readouts(&mut readouts);
+            self.shared.meters.publish(in_peak, [peak(0), peak(1)], dsp.gain_reduction_db(), &readouts);
+        }
     }
 }
 
@@ -1003,11 +1310,67 @@ mod tests {
         }
         let other = Shared::new(&EXPORTS[1]).unwrap();
         assert_eq!(other.load_state(&blob), None, "another plug-in's state");
-        for cut in 0..blob.len() {
+        // The editor's trailer starts where a blob from before it ended: that prefix loads.
+        let v1 = blob.windows(4).rposition(|w| w == UI_MAGIC).unwrap();
+        for cut in (0..blob.len()).filter(|c| *c != v1) {
             assert_eq!(t.load_state(&blob[..cut]), None, "truncated at {cut}");
         }
+        assert_eq!(t.load_state(&blob[..v1]), Some(vec![1, 2, 3]));
         let mut newer = blob.clone();
         newer[4] = 2;
         assert_eq!(t.load_state(&newer), None);
+    }
+
+    #[test]
+    fn the_editors_part_round_trips_with_the_state() {
+        let s = Shared::new(&EXPORTS[2]).unwrap();
+        let ui = UiMemory {
+            preset: "Klon Noon".into(),
+            state: Some("eyJ0YWIiOjF9".into()),
+            memory: [("drive.0".to_string(), 0.25f32), ("tone.3".to_string(), -1.5)].into_iter().collect(),
+        };
+        s.edit_ui_memory(|m| *m = ui.clone());
+        let blob = s.save_state(&[]);
+        let t = Shared::new(&EXPORTS[2]).unwrap();
+        assert!(t.load_state(&blob).is_some());
+        assert_eq!(t.ui_memory(), ui);
+        // A blob without the trailer clears it.
+        let v1 = blob.windows(4).rposition(|w| w == UI_MAGIC).unwrap();
+        assert!(t.load_state(&blob[..v1]).is_some());
+        assert_eq!(t.ui_memory(), UiMemory::default());
+    }
+
+    #[test]
+    fn edits_queue_in_order_and_refuse_when_full() {
+        let q = EditQueue::new(4);
+        assert!(q.push(EditKind::Begin, 3, 0.0));
+        assert!(q.push(EditKind::Value, 3, -2.5));
+        assert!(q.push(EditKind::End, 3, 0.0));
+        assert!(q.push(EditKind::Value, (1 << 30) - 1, f32::MAX));
+        assert!(!q.push(EditKind::Value, 1, 1.0), "full");
+        assert_eq!(q.pop(), Some((EditKind::Begin, 3, 0.0)));
+        assert_eq!(q.pop(), Some((EditKind::Value, 3, -2.5)));
+        assert_eq!(q.pop(), Some((EditKind::End, 3, 0.0)));
+        assert_eq!(q.pop(), Some((EditKind::Value, (1 << 30) - 1, f32::MAX)));
+        assert_eq!(q.pop(), None);
+        assert!(q.is_empty());
+        assert!(!q.push(EditKind::Value, 1 << 30, 0.0), "index out of range");
+    }
+
+    #[test]
+    fn meters_take_the_running_maxima() {
+        let m = Meters::default();
+        assert_eq!(m.take().blocks, 0);
+        m.publish(0.5, [0.25, f32::NAN], 3.0, &[1.0, f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        m.publish(0.1, [0.75, 0.5], 1.0, &[2.0; 8]);
+        let r = m.take();
+        assert_eq!(r.blocks, 2);
+        assert_eq!(r.peak, [0.75, 0.5]);
+        assert_eq!(r.gr_max, 3.0);
+        assert_eq!((r.in_peak, r.out_peak, r.gr), (0.1, 0.75, 1.0));
+        assert_eq!(r.readouts, [2.0; 8]);
+        let again = m.take();
+        assert_eq!(again.peak, [0.0, 0.0]);
+        assert_eq!(again.gr_max, 0.0);
     }
 }

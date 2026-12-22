@@ -1516,8 +1516,7 @@ unsafe extern "system" fn controller_set_component_state(this: *mut c_void, stre
         let Some(i) = (unsafe { inst::<OFF_CONTROLLER>(this) }) else { return INVALID_ARGUMENT };
         // SAFETY: the host's stream.
         let Some(data) = (unsafe { read_stream(stream) }) else { return INVALID_ARGUMENT };
-        let same = i.shared.save_state(&[]);
-        if data.get(..same.len().saturating_sub(4)) != same.get(..same.len().saturating_sub(4)) {
+        if !data.starts_with(&i.shared.values_part()) {
             load_blob(i, &data);
         }
         OK
@@ -1669,9 +1668,591 @@ unsafe extern "system" fn set_component_handler(this: *mut c_void, handler: *mut
     })
 }
 
-/// No editor yet: hosts show their generic parameter editor.
+/// The plug-in's own editor (`"editor"`) for the plug-ins that have one; null for the others
+/// (hosts then show their generic parameter editor).
+#[cfg(not(feature = "editor"))]
 unsafe extern "system" fn create_view(_this: *mut c_void, _name: *const c_char) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+/// The plug-in's own editor (`"editor"`) for the plug-ins that have one; null for the others
+/// (hosts then show their generic parameter editor).
+#[cfg(feature = "editor")]
+unsafe extern "system" fn create_view(this: *mut c_void, name: *const c_char) -> *mut c_void {
+    guard(std::ptr::null_mut(), || {
+        // SAFETY: our controller pointer.
+        let Some(i) = (unsafe { inst::<OFF_CONTROLLER>(this) }) else { return std::ptr::null_mut() };
+        if name.is_null() || !crate::editor::has_editor(i.shared.export.id) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the host passes a NUL-terminated view type.
+        if unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes() != b"editor" {
+            return std::ptr::null_mut();
+        }
+        view::create(i)
+    })
+}
+
+#[cfg(feature = "editor")]
+mod view {
+    //! `IPlugView` over [`crate::editor::Slot`]: the editor in the host's parent window
+    //! (`HWND`, `NSView`, `X11EmbedWindowID`), with `IPlugViewContentScaleSupport`, and on Linux
+    //! the host's `IRunLoop` driving it (a timer, and the X connection's fd).
+    //!
+    //! The view is a COM object of its own holding one reference to the instance. Every call is
+    //! on the host's UI thread (the VST3 threading rule for views); edits go to the host through
+    //! its `IComponentHandler` from that thread, and to the engine through the shared atomics.
+
+    use super::*;
+    use crate::editor::{Link, Slot};
+    use soundcraft_plugin_window::{Driver, RawParent};
+    use std::sync::atomic::AtomicUsize;
+
+    const IPLUGVIEW_IID: Tuid = uid(0x5BC3_2507, 0xD060_49EA, 0xA615_1B52, 0x2B75_5B29);
+    const ISCALE_IID: Tuid = uid(0x65ED_9690, 0x8AC4_4525, 0x8AAD_EF7A, 0x72EA_703F);
+    const IRUNLOOP_IID: Tuid = uid(0x18C3_5366, 0x9776_4F1A, 0x9C5B_8385, 0x7A87_1389);
+    const IEVENTHANDLER_IID: Tuid = uid(0x561E_65C9, 0x13A0_496F, 0x813A_2C35, 0x654D_7983);
+    const ITIMERHANDLER_IID: Tuid = uid(0x10BD_D94F, 0x4142_4774, 0x821F_AD8F, 0xECA7_2CA9);
+    const ICOMPONENTHANDLER2_IID: Tuid = uid(0xF040_B4B3, 0xA360_45EC, 0xABCD_C045, 0xB4D5_A2CC);
+
+    /// How often the host's run loop ticks the editor (Linux).
+    const TIMER_MS: u64 = 16;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct ViewRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    impl ViewRect {
+        fn of(size: (u32, u32)) -> ViewRect {
+            ViewRect { left: 0, top: 0, right: i32::try_from(size.0).unwrap_or(i32::MAX), bottom: i32::try_from(size.1).unwrap_or(i32::MAX) }
+        }
+        fn size(&self) -> (u32, u32) {
+            (u32::try_from(self.right.saturating_sub(self.left)).unwrap_or(0), u32::try_from(self.bottom.saturating_sub(self.top)).unwrap_or(0))
+        }
+    }
+
+    #[repr(C)]
+    struct PlugViewVtbl {
+        unknown: FUnknownVtbl,
+        is_platform_type_supported: unsafe extern "system" fn(*mut c_void, *const c_char) -> TResult,
+        attached: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_char) -> TResult,
+        removed: unsafe extern "system" fn(*mut c_void) -> TResult,
+        on_wheel: unsafe extern "system" fn(*mut c_void, f32) -> TResult,
+        on_key_down: unsafe extern "system" fn(*mut c_void, u16, i16, i16) -> TResult,
+        on_key_up: unsafe extern "system" fn(*mut c_void, u16, i16, i16) -> TResult,
+        get_size: unsafe extern "system" fn(*mut c_void, *mut ViewRect) -> TResult,
+        on_size: unsafe extern "system" fn(*mut c_void, *mut ViewRect) -> TResult,
+        on_focus: unsafe extern "system" fn(*mut c_void, u8) -> TResult,
+        set_frame: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+        can_resize: unsafe extern "system" fn(*mut c_void) -> TResult,
+        check_size_constraint: unsafe extern "system" fn(*mut c_void, *mut ViewRect) -> TResult,
+    }
+
+    #[repr(C)]
+    struct ScaleVtbl {
+        unknown: FUnknownVtbl,
+        set_content_scale_factor: unsafe extern "system" fn(*mut c_void, f32) -> TResult,
+    }
+
+    #[repr(C)]
+    struct TimerVtbl {
+        unknown: FUnknownVtbl,
+        on_timer: unsafe extern "system" fn(*mut c_void),
+    }
+
+    #[repr(C)]
+    struct EventVtbl {
+        unknown: FUnknownVtbl,
+        on_fd_is_set: unsafe extern "system" fn(*mut c_void, i32),
+    }
+
+    #[repr(C)]
+    struct PlugFrameVtbl {
+        unknown: FUnknownVtbl,
+        resize_view: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut ViewRect) -> TResult,
+    }
+
+    #[repr(C)]
+    struct RunLoopVtbl {
+        unknown: FUnknownVtbl,
+        register_event_handler: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) -> TResult,
+        unregister_event_handler: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+        register_timer: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> TResult,
+        unregister_timer: unsafe extern "system" fn(*mut c_void, *mut c_void) -> TResult,
+    }
+
+    #[repr(C)]
+    struct ComponentHandler2Vtbl {
+        unknown: FUnknownVtbl,
+        set_dirty: unsafe extern "system" fn(*mut c_void, u8) -> TResult,
+    }
+
+    /// One editor view: four interface pointers, then its state.
+    #[repr(C)]
+    struct View {
+        view: &'static PlugViewVtbl,
+        scale: &'static ScaleVtbl,
+        timer: &'static TimerVtbl,
+        events: &'static EventVtbl,
+        refs: AtomicU32,
+        /// The instance (one reference held, released when the view goes).
+        inst: *const Instance,
+        shared: Arc<Shared>,
+        slot: Slot,
+        /// The host's `IPlugFrame` (one reference held), or null.
+        frame: AtomicPtr<c_void>,
+        /// The host's `IRunLoop` while the editor is attached (one reference held), or null.
+        run_loop: AtomicPtr<c_void>,
+        /// The fd registered with the run loop (-1: none).
+        fd: AtomicUsize,
+        timer_on: AtomicBool,
+    }
+
+    const OFF_VIEW: usize = offset_of!(View, view);
+    const OFF_SCALE: usize = offset_of!(View, scale);
+    const OFF_TIMER: usize = offset_of!(View, timer);
+    const OFF_EVENTS: usize = offset_of!(View, events);
+    const NO_FD: usize = usize::MAX;
+
+    static VIEW_VTBL: PlugViewVtbl = PlugViewVtbl {
+        unknown: FUnknownVtbl { query_interface: view_query::<OFF_VIEW>, add_ref: view_add_ref::<OFF_VIEW>, release: view_release::<OFF_VIEW> },
+        is_platform_type_supported,
+        attached,
+        removed,
+        on_wheel,
+        on_key_down: on_key,
+        on_key_up: on_key,
+        get_size,
+        on_size,
+        on_focus,
+        set_frame,
+        can_resize,
+        check_size_constraint,
+    };
+    static SCALE_VTBL: ScaleVtbl = ScaleVtbl {
+        unknown: FUnknownVtbl { query_interface: view_query::<OFF_SCALE>, add_ref: view_add_ref::<OFF_SCALE>, release: view_release::<OFF_SCALE> },
+        set_content_scale_factor,
+    };
+    static TIMER_VTBL: TimerVtbl = TimerVtbl {
+        unknown: FUnknownVtbl { query_interface: view_query::<OFF_TIMER>, add_ref: view_add_ref::<OFF_TIMER>, release: view_release::<OFF_TIMER> },
+        on_timer,
+    };
+    static EVENT_VTBL: EventVtbl = EventVtbl {
+        unknown: FUnknownVtbl { query_interface: view_query::<OFF_EVENTS>, add_ref: view_add_ref::<OFF_EVENTS>, release: view_release::<OFF_EVENTS> },
+        on_fd_is_set,
+    };
+
+    /// A new view of `i`'s editor (one reference, the host's).
+    pub(super) fn create(i: &Instance) -> *mut c_void {
+        i.refs.fetch_add(1, Ordering::Relaxed);
+        let v = Box::new(View {
+            view: &VIEW_VTBL,
+            scale: &SCALE_VTBL,
+            timer: &TIMER_VTBL,
+            events: &EVENT_VTBL,
+            refs: AtomicU32::new(1),
+            inst: std::ptr::from_ref(i),
+            shared: Arc::clone(&i.shared),
+            slot: Slot::default(),
+            frame: AtomicPtr::new(std::ptr::null_mut()),
+            run_loop: AtomicPtr::new(std::ptr::null_mut()),
+            fd: AtomicUsize::new(NO_FD),
+            timer_on: AtomicBool::new(false),
+        });
+        Box::into_raw(v).cast()
+    }
+
+    impl View {
+        fn instance(&self) -> &Instance {
+            // SAFETY: the view holds a reference to the instance for its whole life.
+            unsafe { &*self.inst }
+        }
+
+        fn ptr(&self, off: usize) -> *mut c_void {
+            // SAFETY: a field of this live view.
+            unsafe { std::ptr::from_ref(self).cast_mut().cast::<u8>().add(off).cast() }
+        }
+
+        /// Stops the host's run loop calling us and drops our reference to it.
+        fn unregister(&self) {
+            let rl = self.run_loop.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            // SAFETY: the run loop we hold a reference to (or null).
+            let Some(v) = (unsafe { vtbl::<RunLoopVtbl>(rl) }) else { return };
+            if self.timer_on.swap(false, Ordering::AcqRel) {
+                // SAFETY: a live run loop; our timer handler.
+                unsafe { (v.unregister_timer)(rl, self.ptr(OFF_TIMER)) };
+            }
+            if self.fd.swap(NO_FD, Ordering::AcqRel) != NO_FD {
+                // SAFETY: as above; our event handler.
+                unsafe { (v.unregister_event_handler)(rl, self.ptr(OFF_EVENTS)) };
+            }
+            // SAFETY: releasing our reference.
+            unsafe { (v.unknown.release)(rl) };
+        }
+
+        /// The host's run loop, from the frame (one reference added), or null.
+        fn query_run_loop(&self) -> *mut c_void {
+            let f = self.frame.load(Ordering::Acquire);
+            // SAFETY: the frame we hold a reference to (or null).
+            let Some(v) = (unsafe { vtbl::<FUnknownVtbl>(f) }) else { return std::ptr::null_mut() };
+            let mut out: *mut c_void = std::ptr::null_mut();
+            // SAFETY: a live frame; `out` is writable.
+            let r = unsafe { (v.query_interface)(f, &IRUNLOOP_IID, &mut out) };
+            if r == OK { out } else { std::ptr::null_mut() }
+        }
+
+        /// One round of the editor's work, then the latency the edits may have changed.
+        fn tick(&self) {
+            self.slot.tick();
+            self.instance().report_latency();
+        }
+    }
+
+    impl Drop for View {
+        fn drop(&mut self) {
+            self.unregister();
+            self.slot.close();
+            let f = self.frame.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            // SAFETY: the frame we held a reference to (or null).
+            if let Some(v) = unsafe { vtbl::<FUnknownVtbl>(f) } {
+                // SAFETY: releasing it.
+                unsafe { (v.release)(f) };
+            }
+            let comp = self.inst.cast_mut().cast::<c_void>();
+            // SAFETY: the instance's component interface (offset 0); releasing the view's reference.
+            unsafe { release::<OFF_COMPONENT>(comp) };
+        }
+    }
+
+    /// The view behind an interface pointer at field offset `OFF`.
+    ///
+    /// # Safety
+    /// `this` is a pointer this module handed out for that interface of a live view.
+    unsafe fn view_at<'a, const OFF: usize>(this: *mut c_void) -> Option<&'a View> {
+        if this.is_null() {
+            return None;
+        }
+        // SAFETY: the caller's contract.
+        unsafe { this.cast::<u8>().sub(OFF).cast::<View>().as_ref() }
+    }
+
+    unsafe extern "system" fn view_query<const OFF: usize>(this: *mut c_void, iid: *const Tuid, obj: *mut *mut c_void) -> TResult {
+        guard(NO_INTERFACE, || {
+            if obj.is_null() {
+                return INVALID_ARGUMENT;
+            }
+            // SAFETY: `obj` is writable.
+            unsafe { obj.write(std::ptr::null_mut()) };
+            // SAFETY: one of our view pointers; `iid` is 16 bytes.
+            let (Some(v), Some(iid)) = (unsafe { view_at::<OFF>(this) }, unsafe { read_tuid(iid.cast()) }) else { return INVALID_ARGUMENT };
+            let off = if iid == FUNKNOWN_IID || iid == IPLUGVIEW_IID {
+                OFF_VIEW
+            } else if iid == ISCALE_IID {
+                OFF_SCALE
+            } else if iid == ITIMERHANDLER_IID {
+                OFF_TIMER
+            } else if iid == IEVENTHANDLER_IID {
+                OFF_EVENTS
+            } else {
+                return NO_INTERFACE;
+            };
+            v.refs.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: a field of the live view; the caller holds the reference just added.
+            unsafe { obj.write(v.ptr(off)) };
+            OK
+        })
+    }
+
+    unsafe extern "system" fn view_add_ref<const OFF: usize>(this: *mut c_void) -> u32 {
+        guard(1, || {
+            // SAFETY: one of our view pointers.
+            unsafe { view_at::<OFF>(this) }.map_or(1, |v| v.refs.fetch_add(1, Ordering::Relaxed).saturating_add(1))
+        })
+    }
+
+    unsafe extern "system" fn view_release<const OFF: usize>(this: *mut c_void) -> u32 {
+        guard(1, || {
+            // SAFETY: one of our view pointers.
+            let Some(v) = (unsafe { view_at::<OFF>(this) }) else { return 0 };
+            let left = v.refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+            if left == 0 {
+                let raw = std::ptr::from_ref(v).cast_mut();
+                // SAFETY: the last reference is gone: made with `Box::into_raw`, freed once here.
+                drop(unsafe { Box::from_raw(raw) });
+            }
+            left
+        })
+    }
+
+    /// The host's editor calls for an instance's parameters: `IComponentHandler` (UI thread).
+    struct HostLink {
+        inst: *const Instance,
+    }
+
+    // SAFETY: the link lives inside the editor window, which the view (holding a reference to the
+    // instance) closes before it lets the instance go; it is only called on the host's UI thread.
+    unsafe impl Send for HostLink {}
+    // SAFETY: as above.
+    unsafe impl Sync for HostLink {}
+
+    impl HostLink {
+        fn instance(&self) -> &Instance {
+            // SAFETY: see the `Send` impl.
+            unsafe { &*self.inst }
+        }
+
+        fn call(&self, index: usize, f: impl FnOnce(&IComponentHandlerVtbl, *mut c_void, ParamId)) {
+            let i = self.instance();
+            let Some(id) = i.shared.id_at(index) else { return };
+            let h = i.handler.load(Ordering::Acquire);
+            // SAFETY: the handler we hold a reference to (or null).
+            if let Some(v) = unsafe { vtbl::<IComponentHandlerVtbl>(h) } {
+                f(v, h, id);
+            }
+        }
+    }
+
+    impl Link for HostLink {
+        fn begin(&self, index: usize) {
+            // SAFETY: a live handler, UI thread.
+            self.call(index, |v, h, id| unsafe {
+                (v.begin_edit)(h, id);
+            });
+        }
+
+        fn perform(&self, index: usize, plain: f32) {
+            let n = self.instance().shared.normalized(index, f64::from(plain));
+            // SAFETY: a live handler, UI thread.
+            self.call(index, |v, h, id| unsafe {
+                (v.perform_edit)(h, id, n);
+            });
+        }
+
+        fn end(&self, index: usize) {
+            // SAFETY: a live handler, UI thread.
+            self.call(index, |v, h, id| unsafe {
+                (v.end_edit)(h, id);
+            });
+        }
+
+        /// `IComponentHandler2::setDirty`, when the host has it.
+        fn state_changed(&self) {
+            let h = self.instance().handler.load(Ordering::Acquire);
+            // SAFETY: the handler we hold a reference to (or null).
+            let Some(v) = (unsafe { vtbl::<FUnknownVtbl>(h) }) else { return };
+            let mut h2: *mut c_void = std::ptr::null_mut();
+            // SAFETY: a live handler; `h2` is writable.
+            if unsafe { (v.query_interface)(h, &ICOMPONENTHANDLER2_IID, &mut h2) } != OK {
+                return;
+            }
+            // SAFETY: the host's `IComponentHandler2` (one reference added by the query).
+            if let Some(v2) = unsafe { vtbl::<ComponentHandler2Vtbl>(h2) } {
+                // SAFETY: as above; then releasing the query's reference.
+                unsafe {
+                    (v2.set_dirty)(h2, 1);
+                    (v2.unknown.release)(h2);
+                }
+            }
+        }
+    }
+
+    unsafe fn type_str<'a>(t: *const c_char) -> Option<&'a str> {
+        if t.is_null() {
+            return None;
+        }
+        // SAFETY: the host passes a NUL-terminated platform type.
+        unsafe { std::ffi::CStr::from_ptr(t) }.to_str().ok()
+    }
+
+    unsafe extern "system" fn is_platform_type_supported(_this: *mut c_void, t: *const c_char) -> TResult {
+        guard(FALSE, || {
+            // SAFETY: the host's string.
+            let ok = unsafe { type_str(t) }.is_some_and(soundcraft_plugin_window::vst3_platform_supported);
+            if ok { OK } else { FALSE }
+        })
+    }
+
+    unsafe extern "system" fn attached(this: *mut c_void, parent: *mut c_void, t: *const c_char) -> TResult {
+        guard(FALSE, || {
+            // SAFETY: our view pointer; the host's string.
+            let (Some(v), Some(t)) = (unsafe { view_at::<OFF_VIEW>(this) }, unsafe { type_str(t) }) else { return INVALID_ARGUMENT };
+            if !soundcraft_plugin_window::vst3_platform_supported(t) {
+                return FALSE;
+            }
+            let Ok(parent) = RawParent::from_vst3(t, parent) else { return INVALID_ARGUMENT };
+            v.unregister();
+            // Linux: everything runs from the host's run loop, on its UI thread (the editor then
+            // calls the component handler from that thread). Windows and macOS: the window's own
+            // UI-thread timer.
+            let run_loop = if cfg!(all(unix, not(target_vendor = "apple"))) { v.query_run_loop() } else { std::ptr::null_mut() };
+            if cfg!(all(unix, not(target_vendor = "apple"))) && run_loop.is_null() {
+                return FALSE;
+            }
+            let driver = if run_loop.is_null() { Driver::Internal } else { Driver::Host };
+            let view_addr = std::ptr::from_ref(v) as usize;
+            let on_resize = Box::new(move |w: u32, h: u32| {
+                // SAFETY: the view owns the window this runs in and closes it before it goes.
+                let v = unsafe { &*(view_addr as *const View) };
+                let f = v.frame.load(Ordering::Acquire);
+                // SAFETY: the frame we hold a reference to (or null).
+                if let Some(fv) = unsafe { vtbl::<PlugFrameVtbl>(f) } {
+                    let mut r = ViewRect::of((w, h));
+                    // SAFETY: a live frame; our view; a rect on our stack.
+                    unsafe { (fv.resize_view)(f, v.ptr(OFF_VIEW), &mut r) };
+                }
+            });
+            let link: Arc<dyn Link> = Arc::new(HostLink { inst: v.inst });
+            let fd = match v.slot.open(Arc::clone(&v.shared), link, parent, driver, on_resize) {
+                Ok(fd) => fd,
+                Err(_) => {
+                    // SAFETY: the run loop the query gave us a reference to.
+                    if let Some(rv) = unsafe { vtbl::<FUnknownVtbl>(run_loop) } {
+                        // SAFETY: releasing it.
+                        unsafe { (rv.release)(run_loop) };
+                    }
+                    return FALSE;
+                }
+            };
+            // SAFETY: the host's run loop (or null) with the query's reference, now ours.
+            if let Some(rv) = unsafe { vtbl::<RunLoopVtbl>(run_loop) } {
+                v.run_loop.store(run_loop, Ordering::Release);
+                // SAFETY: a live run loop; our timer handler lives until `unregister`.
+                if unsafe { (rv.register_timer)(run_loop, v.ptr(OFF_TIMER), TIMER_MS) } == OK {
+                    v.timer_on.store(true, Ordering::Release);
+                }
+                if let Some(fd) = fd.filter(|fd| *fd >= 0) {
+                    // SAFETY: as above; our event handler.
+                    if unsafe { (rv.register_event_handler)(run_loop, v.ptr(OFF_EVENTS), fd) } == OK {
+                        v.fd.store(fd as usize, Ordering::Release);
+                    }
+                }
+            }
+            OK
+        })
+    }
+
+    unsafe extern "system" fn removed(this: *mut c_void) -> TResult {
+        guard(FALSE, || {
+            // SAFETY: our view pointer.
+            let Some(v) = (unsafe { view_at::<OFF_VIEW>(this) }) else { return INVALID_ARGUMENT };
+            v.unregister();
+            v.slot.close();
+            OK
+        })
+    }
+
+    unsafe extern "system" fn on_wheel(_this: *mut c_void, _distance: f32) -> TResult {
+        FALSE
+    }
+
+    unsafe extern "system" fn on_key(_this: *mut c_void, _key: u16, _code: i16, _mods: i16) -> TResult {
+        FALSE
+    }
+
+    unsafe extern "system" fn get_size(this: *mut c_void, rect: *mut ViewRect) -> TResult {
+        guard(FALSE, || {
+            // SAFETY: our view pointer; the host's writable rect (or null).
+            let (Some(v), Some(r)) = (unsafe { view_at::<OFF_VIEW>(this) }, unsafe { rect.as_mut() }) else { return INVALID_ARGUMENT };
+            *r = ViewRect::of(v.slot.size(&v.shared));
+            OK
+        })
+    }
+
+    unsafe extern "system" fn on_size(this: *mut c_void, rect: *mut ViewRect) -> TResult {
+        guard(FALSE, || {
+            // SAFETY: our view pointer; the host's rect (or null).
+            let (Some(v), Some(r)) = (unsafe { view_at::<OFF_VIEW>(this) }, unsafe { rect.as_ref() }) else { return INVALID_ARGUMENT };
+            let (w, h) = r.size();
+            if w == 0 || h == 0 {
+                return INVALID_ARGUMENT;
+            }
+            v.slot.set_size((w, h));
+            OK
+        })
+    }
+
+    unsafe extern "system" fn on_focus(_this: *mut c_void, _state: u8) -> TResult {
+        OK
+    }
+
+    unsafe extern "system" fn set_frame(this: *mut c_void, frame: *mut c_void) -> TResult {
+        guard(FALSE, || {
+            // SAFETY: our view pointer.
+            let Some(v) = (unsafe { view_at::<OFF_VIEW>(this) }) else { return INVALID_ARGUMENT };
+            // SAFETY: the host's frame (or null): we keep one reference.
+            if let Some(fv) = unsafe { vtbl::<FUnknownVtbl>(frame) } {
+                // SAFETY: a live frame.
+                unsafe { (fv.add_ref)(frame) };
+            }
+            let old = v.frame.swap(frame, Ordering::AcqRel);
+            // SAFETY: the frame we held a reference to (or null).
+            if let Some(ov) = unsafe { vtbl::<FUnknownVtbl>(old) } {
+                // SAFETY: releasing it.
+                unsafe { (ov.release)(old) };
+            }
+            OK
+        })
+    }
+
+    /// The editors have fixed layouts: the host does not resize them (they ask for a new size
+    /// themselves when one changes, e.g. Dist's circuit).
+    unsafe extern "system" fn can_resize(_this: *mut c_void) -> TResult {
+        FALSE
+    }
+
+    unsafe extern "system" fn check_size_constraint(this: *mut c_void, rect: *mut ViewRect) -> TResult {
+        guard(FALSE, || {
+            // SAFETY: our view pointer; the host's writable rect (or null).
+            let (Some(v), Some(r)) = (unsafe { view_at::<OFF_VIEW>(this) }, unsafe { rect.as_mut() }) else { return INVALID_ARGUMENT };
+            let (w, h) = v.slot.constrain(&v.shared);
+            r.right = r.left.saturating_add(i32::try_from(w).unwrap_or(i32::MAX));
+            r.bottom = r.top.saturating_add(i32::try_from(h).unwrap_or(i32::MAX));
+            OK
+        })
+    }
+
+    unsafe extern "system" fn set_content_scale_factor(this: *mut c_void, factor: f32) -> TResult {
+        guard(FALSE, || {
+            // SAFETY: our scale-support pointer.
+            let Some(v) = (unsafe { view_at::<OFF_SCALE>(this) }) else { return INVALID_ARGUMENT };
+            if v.slot.set_scale(factor) { OK } else { INVALID_ARGUMENT }
+        })
+    }
+
+    unsafe extern "system" fn on_timer(this: *mut c_void) {
+        guard((), || {
+            // SAFETY: our timer-handler pointer.
+            if let Some(v) = unsafe { view_at::<OFF_TIMER>(this) } {
+                v.tick();
+            }
+        });
+    }
+
+    unsafe extern "system" fn on_fd_is_set(this: *mut c_void, _fd: i32) {
+        guard((), || {
+            // SAFETY: our event-handler pointer.
+            if let Some(v) = unsafe { view_at::<OFF_EVENTS>(this) } {
+                v.tick();
+            }
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn view_rect_is_the_sdks() {
+            assert_eq!(std::mem::size_of::<ViewRect>(), 16);
+            assert_eq!(ViewRect::of((640, 480)).size(), (640, 480));
+            assert_eq!(ViewRect { left: 10, top: 10, right: 5, bottom: 30 }.size(), (0, 20));
+        }
+    }
 }
 
 // ---- IProcessContextRequirements -----------------------------------------------------------

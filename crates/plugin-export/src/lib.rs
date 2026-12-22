@@ -9,11 +9,14 @@
 //! - [`core`]: the format-agnostic shell: parameter values shared between threads, the versioned
 //!   state blob, value ↔ text, and the audio-thread engine wrapping one `soundcraft_dsp` plug-in.
 //! - [`irs`]: the cabinet impulse responses Amp runs on, built into the binary.
+//! - [`editor`] (feature `editor`, on by default): the plug-ins' own FreeDAWm editors in the
+//!   host's window, for the plug-ins in [`editor::EDITORS`]; the others show the host's generic
+//!   parameter editor.
 //! - `vst3` and `clap`: the two formats' C ABI (the only modules with `unsafe`).
-//!
-//! No editor GUI yet: hosts show their generic parameter editor.
 
 pub mod core;
+#[cfg(feature = "editor")]
+pub mod editor;
 pub mod ids;
 pub mod irs;
 

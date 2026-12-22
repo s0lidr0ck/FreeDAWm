@@ -29,6 +29,7 @@ soundcraft-plugin-scan = { path = "crates/plugin-scan" }
 soundcraft-ara-host = { path = "crates/ara-host" }
 soundcraft-plugin-bridge = { path = "crates/plugin-bridge" }
 soundcraft-plugin-export = { path = "crates/plugin-export" }
+soundcraft-plugin-window = { path = "crates/plugin-window" }
 soundcraft-au-host = { path = "crates/au-host" }
 soundcraft-model = { path = "crates/model" }
 soundcraft-sysmem = { path = "crates/sysmem" }

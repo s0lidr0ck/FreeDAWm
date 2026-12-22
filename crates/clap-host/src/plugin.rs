@@ -702,6 +702,7 @@ impl PluginEditor for ClapEditor {
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened are stale.
         let _ = self.link.idle();
+        let _ = self.link.host().take_gestures();
         self.link.open(self.info.name)
     }
 
@@ -715,6 +716,22 @@ impl PluginEditor for ClapEditor {
 
     fn capture(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         self.link.capture()
+    }
+
+    fn take_gestures(&mut self) -> Vec<soundcraft_dsp::EditGesture> {
+        use crate::ffi::GestureKind;
+        use soundcraft_dsp::EditGesture;
+        let mut out = Vec::new();
+        for (k, cid, v) in self.link.host().take_gestures() {
+            let Some(i) = self.ids.iter().position(|&x| x == cid) else { continue };
+            let Some(p) = self.info.params.get(i) else { continue };
+            out.push(match k {
+                GestureKind::Begin => EditGesture::Begin(p.id.to_string()),
+                GestureKind::Perform => EditGesture::Perform(p.id.to_string(), p.clamp(v as f32)),
+                GestureKind::End => EditGesture::End(p.id.to_string()),
+            });
+        }
+        out
     }
 
     fn idle(&mut self) -> Vec<(String, f32)> {
