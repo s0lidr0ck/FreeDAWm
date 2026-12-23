@@ -15,6 +15,7 @@ mod control_room;
 pub mod disk;
 pub mod gild;
 mod ids;
+pub mod kit_defaults;
 mod live_stretch;
 mod lyrics;
 mod markers;

@@ -153,6 +153,52 @@ pub fn sample_key(note: u8, velocity: u8, robin: usize) -> String {
     format!("n{note}.v{velocity}.r{robin}")
 }
 
+/// A note by the name the app shows (60 is C3), a sharp written `#` or, as in a file name, `_`.
+fn shown_note(text: &str) -> Option<u8> {
+    let mut chars = text.chars();
+    let class: i64 = match chars.next()?.to_ascii_uppercase() {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let (class, rest) = match rest.chars().next()? {
+        '#' | '_' => (class + 1, rest.get(1..)?),
+        _ => (class, rest),
+    };
+    let octave: i64 = rest.parse().ok()?;
+    u8::try_from(class.checked_add(octave.checked_add(2)?.checked_mul(12)?)?).ok().filter(|n| *n <= 127)
+}
+
+/// Where a sample goes by its file name (without the extension): the note it was recorded at,
+/// its velocity and its take (from 1). Reads the names capture gives its samples
+/// (`Piano Pantry D#1 v95 rr2`, as a file `Piano Pantry D_1 v95 rr2 747`), the ones Save to
+/// Library and `tools/sampling/sampling.py` write (`039_D#1_v095_rr2`: the leading number is the
+/// note), and anything of either shape: a `v` and a velocity, an optional `rr` and a take, and
+/// before the velocity a note by name, or a MIDI note number first of all.
+pub fn place_from_name(stem: &str) -> Option<(u8, u8, usize)> {
+    let tagged = |t: &str, tag: &str| {
+        t.strip_prefix(tag).filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())).and_then(|d| d.parse::<usize>().ok())
+    };
+    let read = |tokens: &[&str]| -> Option<(u8, u8, usize)> {
+        let at = tokens.iter().position(|t| tagged(&t.to_ascii_lowercase(), "v").is_some())?;
+        let velocity = u8::try_from(tagged(&tokens.get(at)?.to_ascii_lowercase(), "v")?).ok().filter(|v| (1..=127).contains(v))?;
+        let robin = tokens.iter().find_map(|t| tagged(&t.to_ascii_lowercase(), "rr")).unwrap_or(1);
+        let numbered =
+            tokens.first().filter(|t| t.len() <= 3 && t.chars().all(|c| c.is_ascii_digit())).and_then(|t| t.parse::<u8>().ok()).filter(|n| *n <= 127);
+        let note = numbered.or_else(|| at.checked_sub(1).and_then(|i| tokens.get(i)).and_then(|t| shown_note(t)))?;
+        (1..=ROBINS).contains(&robin).then_some((note, velocity, robin))
+    };
+    // Words apart by spaces keep a sharp's `_` (`D_1`); a name joined by `_` has the number first.
+    let spaced: Vec<&str> = stem.split_whitespace().collect();
+    read(&spaced).or_else(|| read(&stem.split(['_', ' ']).filter(|t| !t.is_empty()).collect::<Vec<_>>()))
+}
+
 /// A captured sample key's note (0–127), velocity (1–127) and round-robin index (from 0);
 /// `None` for anything else.
 pub fn parse_sample_key(key: &str) -> Option<(usize, u8, usize)> {

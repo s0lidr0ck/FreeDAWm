@@ -129,6 +129,23 @@ const G_RETURN_B: usize = PADS * K + 3;
 /// cutoff, as offsets from the pad's (`var1_…` to `var16_…`, after the kit-wide parameters). A
 /// variant whose note is -1 is off.
 pub const VARIANTS: usize = 16;
+
+/// The pad parameters a note variant has its own value of (`varN_<offset>`).
+pub const VARIANT_OFFSETS: [&str; 8] = ["tune", "fine", "level", "pan", "send_a", "send_b", "decay", "cutoff"];
+
+/// The variant (from 0) on `note` of a Juke with `params`, if any.
+pub fn variant_on(params: &std::collections::BTreeMap<String, f32>, note: u8) -> Option<usize> {
+    (0..VARIANTS).find(|v| variant_param(params, &format!("var{}_note", v + 1)).round() as i32 == i32::from(note))
+}
+
+/// The pad (from 0) variant `v` of a Juke with `params` plays.
+pub fn variant_pad(params: &std::collections::BTreeMap<String, f32>, v: usize) -> usize {
+    (variant_param(params, &format!("var{}_pad", v + 1)).round().max(0.0) as usize).min(PADS - 1)
+}
+
+fn variant_param(params: &std::collections::BTreeMap<String, f32>, key: &str) -> f32 {
+    params.get(key).copied().unwrap_or_else(|| JUKE_INFO.param(key).map_or(0.0, |p| p.default))
+}
 /// Parameters per variant (see [`VarParam`]).
 const VK: usize = 10;
 const VAR_BASE: usize = PADS * K + 4;
