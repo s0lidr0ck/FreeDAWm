@@ -1,12 +1,21 @@
 //! CleanQ's editor drawn with live values (as the plugin publishes them while it plays): each
 //! dynamic band's ghost node, the dynamic ceiling's magenta cut, the lit "Dynamic" label.
 
-use super::*;
-use crate::Services;
+use crate::cleanq_ceiling as cc;
 use crate::editor_kit::palette::al;
+use crate::{Services, SoundApp};
 use egui::epaint::{CircleShape, PathShape};
+use egui::{Pos2, Rect, Shape, pos2};
 use egui_kittest::Harness;
+use serde_json::json;
 use soundcraft_dsp::analysis::Analysis;
+use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling_state::CeilingState;
+use soundcraft_dsp::plugins::fs::cleanq::clean_q_guides::Guide;
+use soundcraft_dsp::plugins::fs::cleanq::{self as cq, clean_q_dsp as q};
+use soundcraft_editors::editors::cleanq::*;
+use soundcraft_mix::StripMeter;
+use soundcraft_model::{Insert, ModuleId};
+use std::sync::Arc;
 
 fn app_with_cleanq() -> (SoundApp, soundcraft_model::TrackId, ModuleId) {
     let mut engine = soundcraft_engine::Engine::default();

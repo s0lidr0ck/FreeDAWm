@@ -32,8 +32,8 @@ struct FakeHost {
     events: Vec<GestureEvent>,
     dirty: Option<DirtyRef>,
     status: Vec<String>,
-    /// Whether to act as a session that links modules (as the app does), for the pixel match;
-    /// a plug-in host does not.
+    /// Whether to act as the app does (a session that links modules, with a session-wide undo
+    /// and a drawer to fold), for the pixel match; a plug-in host does not.
     links: bool,
 }
 
@@ -98,6 +98,12 @@ impl EditorHost for FakeHost {
         self.status.push(format!("action {name}"));
     }
     fn links(&self) -> bool {
+        self.links
+    }
+    fn has_undo(&self) -> bool {
+        self.links
+    }
+    fn can_close(&self) -> bool {
         self.links
     }
     fn set_bypass(&mut self, _host: &Host, on: bool) {
@@ -380,9 +386,9 @@ fn a_drag_reaches_the_plug_in_host_as_begin_perform_end() {
         ins.params.extend(preset_params(info).iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()? as f32))));
         ins.preset = preset(plugin).to_string();
         let mut found = None;
-        // Rows below the header, across the editor; a fresh editor for each try (a press can open
-        // a panel).
-        'scan: for fy in [0.35f32, 0.45, 0.55, 0.65, 0.75, 0.85, 0.25] {
+        // Rows below the header, across the editor, then the header (CleanQ's one slider, Out,
+        // is in its top bar); a fresh editor for each try (a press can open a panel).
+        'scan: for fy in [0.35f32, 0.45, 0.55, 0.65, 0.75, 0.85, 0.25, 0.036] {
             for fx in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] {
                 let mut h = plug_harness(plugin, ins.clone(), Some(feed(&ins)), pos2(10.0, 10.0), false);
                 h.run_steps(3);
@@ -468,7 +474,7 @@ fn standalone_editors_draw_as_in_the_app() {
         let fresh = feed(&ins_now);
         assert_eq!(fresh.modules.first().map(|m| m.readouts.map(f32::to_bits)), strip.modules.first().map(|m| m.readouts.map(f32::to_bits)));
         let mut hs = plug_harness(plugin, ins_now, Some(fresh), rect.min, true);
-        // Drawn as in the app's session, which links modules (Kit Link and the other links).
+        // Drawn as in the app: links, session undo, a drawer to fold.
         hs.state_mut().host.links = true;
         hs.input_mut().max_texture_side = Some(8192);
         settle(&mut hs);

@@ -155,6 +155,22 @@ impl EditorHost for SoundApp {
         crate::link_picker::link_menu(self, ui, host.track, host.ins, true);
     }
 
+    fn ceiling_learns(&mut self) -> Option<&mut soundcraft_editors::cleanq_ceiling::Learns> {
+        Some(&mut self.ui.cq_learn)
+    }
+
+    fn has_undo(&self) -> bool {
+        true
+    }
+
+    fn can_close(&self) -> bool {
+        true
+    }
+
+    fn close_editor(&mut self, host: &Host) {
+        self.ui.drawers.remove(&host.track);
+    }
+
     fn links(&self) -> bool {
         true
     }

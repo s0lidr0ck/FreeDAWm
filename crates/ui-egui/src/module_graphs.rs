@@ -351,16 +351,6 @@ pub fn cq_band_color(slot: usize) -> Color32 {
     egui::ecolor::Hsva::new(h, 0.55, v, 1.0).into()
 }
 
-/// The parameter id of one field of a CleanQ band.
-pub fn cq_param_id(slot: usize, field: usize) -> &'static str {
-    CLEANQ_PARAMS.get(cq::band_param(slot, field)).map_or("", |p| p.id)
-}
-
-/// The id of CleanQ band `slot`'s Key switch (Off / On; the id says `listen`, its first name).
-pub fn cq_listen_id(slot: usize) -> &'static str {
-    CLEANQ_PARAMS.get(cq::listen_param(slot)).map_or("", |p| p.id)
-}
-
 /// A cached CleanQ curve: the hash of what it was computed from, and the curve.
 type CurveCache = (u64, std::sync::Arc<Vec<f32>>);
 

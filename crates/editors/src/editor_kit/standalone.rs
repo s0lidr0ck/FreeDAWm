@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 /// The plug-ins whose editors run standalone: the pilot, then the FireStation engines with no
 /// session ties.
-pub const PLUGINS: [&str; 30] = [
+pub const PLUGINS: [&str; 31] = [
     "fs_comp",
     "fs_delay",
     "fs_dist",
@@ -53,6 +53,7 @@ pub const PLUGINS: [&str; 30] = [
     "fs_shale",
     "fs_levelup",
     "fs_copyq",
+    "fs_cleanq",
 ];
 
 /// Installs the app's fonts and its dark theme in `ctx` (the editors' look). Fonts take effect
@@ -132,6 +133,7 @@ impl StandaloneEditor {
             "fs_shale" => Box::<editors::shale::Editor>::default(),
             "fs_levelup" => Box::<editors::levelup::Editor>::default(),
             "fs_copyq" => Box::<editors::copyq::Editor>::default(),
+            "fs_cleanq" => Box::<editors::cleanq::Editor>::default(),
             _ => return None,
         };
         Some(Self { plugin: info.id, info, ed, opened: false, session: Arc::new(Session::default()) })

@@ -78,7 +78,7 @@ fn curves(cx: &Cx, st: &mut Editor) {
     }
 }
 
-pub(super) fn paint_graph(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
+pub(super) fn paint_graph(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
     let _ = app;
     // The capture is read while the rest of the state is written (the curve cache, the chips).
     let trace = std::mem::take(&mut st.trace);
@@ -466,14 +466,14 @@ fn paint_dyn_cut(p: &egui::Painter, cx: &Cx) {
 fn scout_guides(cx: &Cx, out: &mut Vec<(usize, Rect, Color32, String)>) {
     out.clear();
     let session = &cx.host.session;
-    let guides = crate::scout::guides::shown(session);
+    let guides = crate::scout_guides::shown(session);
     if guides.is_empty() {
         return;
     }
     let Some(name) = session.track(cx.host.track).map(|t| t.name.as_str()) else { return };
     let geo = cx.geo;
     out.extend(
-        crate::scout::guides::guide_rects(guides, geo.plot, |_, f| geo.fx(f64::from(f)))
+        crate::scout_guides::guide_rects(guides, geo.plot, |_, f| geo.fx(f64::from(f)))
             .into_iter()
             .filter(|(i, ..)| matches!(guides.get(*i), Some(soundcraft_model::Guide::Eq { track, .. }) if track == name)),
     );
@@ -600,7 +600,7 @@ pub(super) fn open_guide_editor(st: &mut Editor, g: Guide, index: Option<usize>)
 /// `acceptGuide`: a band at the guide (Q from its width; a dynamic guide makes a dynamic band,
 /// threshold -24, range = its gain, gain 0) and the guide marked done, as ONE undo step; a done
 /// guide clicked again is undone.
-fn accept_guide(app: &mut SoundApp, cx: &Cx, st: &mut Editor, k: usize) {
+fn accept_guide(app: &mut dyn EditorHost, cx: &Cx, st: &mut Editor, k: usize) {
     let mut guides = cx.ceil.guides.clone();
     let Some(mut g) = guides.list.get(k).cloned() else { return };
     if g.done {
@@ -642,7 +642,7 @@ fn placed_guide(hz: f64, db: f64) -> Guide {
     Guide::around(hz, if db < 0.0 { db } else { -3.0 })
 }
 
-pub(super) fn graph_mouse(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
+pub(super) fn graph_mouse(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
     let geo = cx.geo;
     let pl = geo.plot;
     let resp = ui.interact(cx.graph, ui.id().with("cqw-graph"), Sense::click_and_drag());
@@ -856,7 +856,7 @@ pub(super) fn graph_mouse(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Edi
 }
 
 /// `trySpectrumGrab`.
-fn spectrum_grab(app: &mut SoundApp, cx: &Cx, st: &mut Editor, p: Pos2, alt: bool) -> bool {
+fn spectrum_grab(app: &mut dyn EditorHost, cx: &Cx, st: &mut Editor, p: Pos2, alt: bool) -> bool {
     if !st.analyser || !st.post || st.held_post.is_empty() || alt || !cx.geo.plot.contains(p) {
         return false;
     }

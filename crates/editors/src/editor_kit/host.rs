@@ -70,6 +70,22 @@ pub trait EditorHost {
     /// The link group menu of a module that links across tracks (the app's link picker), drawn
     /// in `ui`; nothing by default (see [`Self::links`]).
     fn link_menu(&mut self, _ui: &mut egui::Ui, _host: &Host) {}
+    /// The CleanQ Learns the host keeps (the app keeps one per open drawer, fed whichever tab
+    /// shows); `None`: the editor keeps its own.
+    fn ceiling_learns(&mut self) -> Option<&mut crate::cleanq_ceiling::Learns> {
+        None
+    }
+    /// Whether the host has a session-wide undo the editor's Undo / Redo can drive (the app's
+    /// `edit.undo`); a plug-in host's undo is its own, and the buttons are not drawn.
+    fn has_undo(&self) -> bool {
+        false
+    }
+    /// Whether the editor sits in something it can fold away (the app's drawer).
+    fn can_close(&self) -> bool {
+        false
+    }
+    /// Folds the editor away (the app closes the track's drawer).
+    fn close_editor(&mut self, _host: &Host) {}
     /// The module as the host has it now (it may have changed since `host.ins` was taken this
     /// frame).
     fn live_module(&self, host: &Host) -> Option<Insert>;
@@ -176,6 +192,10 @@ fn command_name(id: &str) -> &str {
         "mix.copyq_measure" => "Measuring a profile",
         "mix.module_copyq" => "Matching to a profile",
         "mix.module_add" => "Adding a module",
+        "mix.module_guides" => "Editing the guides",
+        "mix.module_ceiling" => "Editing the ceiling",
+        "mix.module_state" => "Saving the editor's state",
+        "edit.undo" | "edit.redo" => "Undo",
         _ => "This",
     }
 }

@@ -26,7 +26,7 @@ pub(super) fn guide_card_h(ui: &Ui, st: &Editor, w: f32) -> f32 {
 }
 
 /// The card over the graph, centred on the guide's frequency.
-pub(super) fn guide_card(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
+pub(super) fn guide_card(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
     let Some(freq) = st.guide_edit.as_ref().map(|ge| ge.g.freq_hz) else { return };
     let h = guide_card_h(ui, st, GUIDE_W);
     let ga = cx.graph;
@@ -37,7 +37,7 @@ pub(super) fn guide_card(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Edit
 }
 
 /// The card in `card` (the slim layout docks it under the graph).
-pub(super) fn guide_card_at(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, card: Rect) {
+pub(super) fn guide_card_at(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor, card: Rect) {
     let Some(mut ge) = st.guide_edit.clone() else { return };
     let (pad_y, head_h, value_h, note_h, row_h) = (PAD_Y, 18.0, 34.0, 24.0, 24.0);
     let col = guide_colour(ge.index.unwrap_or(cx.guides().len()));

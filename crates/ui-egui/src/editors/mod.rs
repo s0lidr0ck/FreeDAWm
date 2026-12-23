@@ -4,7 +4,8 @@
 //! one without opens the narrow drawer. This module list is written once; each plugin's task
 //! fills only its own module.
 
-pub mod cleanq;
+#[cfg(test)]
+mod cleanq_tests;
 
 /// The editors drawn against [`crate::editor_kit::EditorHost`] (`soundcraft-editors`), each
 /// with the app's draw entry (`draw`) next to its re-exported module.
@@ -30,8 +31,8 @@ macro_rules! hosted {
 }
 
 hosted!(
-    amp, autopitch, chamber, comp, copyq, delay, dist, filter, heft, keel, levelup, lull, manners, mod_engine, pitch, reverb, rez, sat, shale, sift,
-    sprawl, swale, tape, transient, twine, vint
+    amp, autopitch, chamber, cleanq, comp, copyq, delay, dist, filter, heft, keel, levelup, lull, manners, mod_engine, pitch, reverb, rez, sat,
+    shale, sift, sprawl, swale, tape, transient, twine, vint
 );
 
 /// The meters (Spectrum, Loudness, Phase, Tuner): four editors in one module.
