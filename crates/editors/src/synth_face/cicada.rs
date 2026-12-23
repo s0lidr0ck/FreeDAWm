@@ -7,9 +7,10 @@
 //! 2; what moves the position, how it plays, the output. Every parameter is on the panel.
 
 use super::kit::{self, Ctx, Share, adsr, section, section_cells};
-use crate::SoundApp;
+use crate::instrument_host::{DropTarget, InstOp, InstrumentHost};
 use egui::{Pos2, Rect, Sense, Ui, pos2, vec2};
 use soundcraft_dsp::plugins::wavetable::tables;
+use soundcraft_dsp::plugins::wavetable::user::UserTable;
 
 /// The wavetable synth's plugin id.
 pub const ID: &str = "wavetable_synth";
@@ -20,7 +21,7 @@ const DISPLAY_H: f32 = 116.0;
 pub const BODY_H: f32 = DISPLAY_H + 10.0 + 3.0 * (kit::SECTION_H + kit::GAP);
 
 /// Draws Cicada's front (its displays and sections) into `area`.
-pub fn body(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, area: Rect) {
+pub fn body(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &Ctx, area: Rect) {
     let face = cx.face;
     let p = ui.painter().clone();
     let disp = Rect::from_min_size(area.min, vec2(area.width(), DISPLAY_H));
@@ -118,7 +119,7 @@ pub fn body(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, area: Rect) {
 
 /// The table playing: the user's own (by its name) or the built-in bank's.
 fn table_name(cx: &Ctx) -> String {
-    match crate::wavetable_import::user_table(cx.ins) {
+    match user_table(cx.ins) {
         Some(t) => format!("{} (own)", t.name),
         None => bank_name(cx),
     }
@@ -132,7 +133,7 @@ fn bank_name(cx: &Ctx) -> String {
 
 /// The table as a stack: ten waves through it, back to front, the one at the current position
 /// bright and the rest faint; dragging moves Position (one undo step a drag).
-fn draw_table(app: &mut SoundApp, ui: &mut Ui, r: Rect, cx: &Ctx) {
+fn draw_table(app: &mut dyn InstrumentHost, ui: &mut Ui, r: Rect, cx: &Ctx) {
     let face = cx.face;
     let p = ui.painter().clone();
     kit::display(&p, r, "Wavetable", face);
@@ -147,7 +148,7 @@ fn draw_table(app: &mut SoundApp, ui: &mut Ui, r: Rect, cx: &Ctx) {
     let mut y = vec![0.0f32; 192];
     let current = ((shown * (LAYERS - 1) as f32).round() as usize).min(LAYERS - 1);
     // An imported table plays instead of the bank (see `wavetable_import`).
-    let user = crate::wavetable_import::user_table(cx.ins);
+    let user = user_table(cx.ins);
     // Back to front: the deepest layer first, so the nearer ones cover it.
     for i in (0..LAYERS).rev() {
         let at = i as f32 / (LAYERS - 1) as f32;
@@ -174,16 +175,16 @@ fn draw_table(app: &mut SoundApp, ui: &mut Ui, r: Rect, cx: &Ctx) {
         pos * 100.0
     ));
     // A dropped audio file opens Import Wavetable with it; the right-click menu has the rest.
-    crate::wavetable_import::drop_target(app, ui.ctx(), r, cx.track);
+    crate::instrument_host::outline_drop(app, ui.ctx(), r, cx.track, DropTarget::Wavetable);
     let has_user = user.is_some();
     resp.context_menu(|ui| {
         if ui.button("Import Wavetable...").clicked() {
-            crate::wavetable_import::open(app, cx.track, None);
+            app.import_wavetable(cx.track, None);
             ui.close();
         }
         if ui.add_enabled(has_user, egui::Button::new("Use the Built-in Table")).on_disabled_hover_text("The built-in table is playing").clicked() {
-            if let Err(e) = app.run("mix.wavetable_clear", serde_json::json!({"track": cx.track.0})) {
-                app.ui.status = e;
+            if let Err(e) = app.op(cx.track, InstOp::WavetableClear, None) {
+                app.status(e);
             }
             ui.close();
         }
@@ -199,7 +200,7 @@ fn draw_table(app: &mut SoundApp, ui: &mut Ui, r: Rect, cx: &Ctx) {
         }
     }
     if resp.drag_stopped() {
-        app.engine.end_merge();
+        app.end_gesture();
     }
     let (name, waves) = match user.as_deref() {
         Some(t) => (t.name.clone(), t.wave_count()),
@@ -217,4 +218,30 @@ fn draw_envelopes(p: &egui::Painter, r: Rect, cx: &Ctx) {
     let b = Rect::from_min_size(pos2(r.left() + 10.0, a.bottom() + 6.0), vec2(r.width() - 20.0, h - 3.0));
     super::burley::draw_adsr(p, a, cx, "amp", kit::SOURCE_COLOURS[0]);
     super::burley::draw_adsr(p, b, cx, "env2", kit::SOURCE_COLOURS[1]);
+}
+
+/// The table `ins` plays instead of its built-in banks (imported from the user's audio, kept in
+/// its state), if any; decoded once per state.
+pub fn user_table(ins: &soundcraft_model::Insert) -> Option<std::sync::Arc<UserTable>> {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(u64, Option<std::sync::Arc<UserTable>>)>> = const { std::cell::RefCell::new(None) };
+    }
+    if ins.plugin != ID {
+        return None;
+    }
+    let state = ins.state.as_ref()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    state.hash(&mut h);
+    let key = h.finish();
+    CACHE.with(|c| {
+        if let Some((k, t)) = c.borrow().as_ref()
+            && *k == key
+        {
+            return t.clone();
+        }
+        let t = ins.state_bytes().and_then(|b| UserTable::decode(&b).ok()).map(std::sync::Arc::new);
+        *c.borrow_mut() = Some((key, t.clone()));
+        t
+    })
 }

@@ -6,9 +6,9 @@
 //! pulled out to remove. Every change is one undo step (`mix.mod_*`, `mix.macro_*`).
 
 use super::kit::{self, Ctx, Face, ModArc};
-use crate::SoundApp;
+use crate::instrument_host::{InstOp, InstrumentHost};
 use egui::{Align2, Color32, CursorIcon, Id, LayerId, Order, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
-use serde_json::{Value, json};
+
 use soundcraft_dsp::plugins::synth_mod::{self as sm, SOURCES};
 use soundcraft_model::{Insert, TrackId};
 
@@ -70,17 +70,17 @@ pub struct Hooks<'a> {
 }
 
 impl kit::Patching for Hooks<'_> {
-    fn set_amount(&self, app: &mut SoundApp, arc: usize, amount: f32) {
+    fn set_amount(&self, app: &mut dyn InstrumentHost, arc: usize, amount: f32) {
         if let Some(k) = self.kinds.get(arc) {
             set_arc_amount(app, self.track, self.ins, *k, amount, "arc");
         }
     }
 
-    fn end(&self, app: &mut SoundApp) {
-        app.engine.end_merge();
+    fn end(&self, app: &mut dyn InstrumentHost) {
+        app.end_gesture();
     }
 
-    fn remove(&self, app: &mut SoundApp, arc: usize) {
+    fn remove(&self, app: &mut dyn InstrumentHost, arc: usize) {
         if let Some(k) = self.kinds.get(arc) {
             remove_arc(app, self.track, self.ins, *k);
         }
@@ -139,11 +139,11 @@ pub fn set_state(ctx: &egui::Context, track: TrackId, st: State) {
 }
 
 /// Runs `cmd` with `p` (one undo step); a refusal shows in the status line.
-fn run(app: &mut SoundApp, cmd: &str, p: Value) -> bool {
-    match app.run(cmd, p) {
+fn run(app: &mut dyn InstrumentHost, track: TrackId, op: InstOp) -> bool {
+    match app.op(track, op, None) {
         Ok(_) => true,
         Err(e) => {
-            app.ui.status = e;
+            app.status(e);
             false
         }
     }
@@ -161,15 +161,15 @@ pub fn dest_name(plugin: &str, id: &str) -> String {
 
 /// What a drop of `drag` on destination `dest` does: patch it (a source), give the macro a target,
 /// or move a cable's end there. Returns whether something changed.
-fn drop_on(app: &mut SoundApp, track: TrackId, ins: &Insert, drag: Drag, dest: &str) -> bool {
+fn drop_on(app: &mut dyn InstrumentHost, track: TrackId, ins: &Insert, drag: Drag, dest: &str) -> bool {
     let t = track.0;
     match drag {
         // The amount and range the engine gives by default (see `synth_mod::default_amount`).
-        Drag::Source(i) => run(app, "mix.mod_add", json!({"track": t, "source": SOURCES[i].id, "dest": dest})),
-        Drag::Macro(m) => run(app, "mix.macro_assign", json!({"track": t, "macro": m + 1, "dest": dest})),
+        Drag::Source(i) => run(app, track, InstOp::ModAdd { source: SOURCES[i].id.to_string(), dest: dest.to_string() }),
+        Drag::Macro(m) => run(app, track, InstOp::MacroAssign { index: m + 1, dest: dest.to_string(), from: None, to: None, remove: false }),
         Drag::Cable(slot) => {
             let same = ins.modulation.slots.get(slot).is_some_and(|s| s.dest == dest);
-            !same && run(app, "mix.mod_set", json!({"track": t, "slot": slot, "dest": dest}))
+            !same && run(app, track, InstOp::ModSet { slot, dest: Some(dest.to_string()), amount: None })
         }
         Drag::MacroCable(m, ti) => {
             let Some(tg) = ins.modulation.macros.get(m).and_then(|x| x.targets.get(ti)).cloned() else { return false };
@@ -177,14 +177,17 @@ fn drop_on(app: &mut SoundApp, track: TrackId, ins: &Insert, drag: Drag, dest: &
                 return false;
             }
             // Moving a macro's target is two changes, one undo step.
-            app.engine.end_merge();
+            app.end_gesture();
             let key = format!("synth_face:{t}:macro-move");
-            let a = app.engine.execute_merged("mix.macro_assign", &json!({"track": t, "macro": m + 1, "dest": tg.dest, "remove": true}), &key);
-            let b =
-                app.engine.execute_merged("mix.macro_assign", &json!({"track": t, "macro": m + 1, "dest": dest, "from": tg.from, "to": tg.to}), &key);
-            app.engine.end_merge();
+            let a = app.op(track, InstOp::MacroAssign { index: m + 1, dest: tg.dest.clone(), from: None, to: None, remove: true }, Some(&key));
+            let b = app.op(
+                track,
+                InstOp::MacroAssign { index: m + 1, dest: dest.to_string(), from: Some(tg.from), to: Some(tg.to), remove: false },
+                Some(&key),
+            );
+            app.end_gesture();
             if let Err(e) = a.and(b) {
-                app.ui.status = e.to_string();
+                app.status(e.to_string());
             }
             true
         }
@@ -192,19 +195,19 @@ fn drop_on(app: &mut SoundApp, track: TrackId, ins: &Insert, drag: Drag, dest: &
 }
 
 /// A cable's end pulled out on the Back (dropped on no jack): the slot or macro target removed.
-fn pull_out(app: &mut SoundApp, track: TrackId, ins: &Insert, drag: Drag) -> bool {
+fn pull_out(app: &mut dyn InstrumentHost, track: TrackId, ins: &Insert, drag: Drag) -> bool {
     match drag {
-        Drag::Cable(slot) => run(app, "mix.mod_remove", json!({"track": track.0, "slot": slot})),
+        Drag::Cable(slot) => run(app, track, InstOp::ModRemove { slot }),
         Drag::MacroCable(m, ti) => {
             let Some(d) = ins.modulation.macros.get(m).and_then(|x| x.targets.get(ti)).map(|tg| tg.dest.clone()) else { return false };
-            run(app, "mix.macro_assign", json!({"track": track.0, "macro": m + 1, "dest": d, "remove": true}))
+            run(app, track, InstOp::MacroAssign { index: m + 1, dest: d, from: None, to: None, remove: true })
         }
         _ => false,
     }
 }
 
 /// Removes what drew `arc` (one undo step).
-pub fn remove_arc(app: &mut SoundApp, track: TrackId, ins: &Insert, kind: ArcKind) {
+pub fn remove_arc(app: &mut dyn InstrumentHost, track: TrackId, ins: &Insert, kind: ArcKind) {
     match kind {
         ArcKind::Slot(i) => {
             pull_out(app, track, ins, Drag::Cable(i));
@@ -216,22 +219,22 @@ pub fn remove_arc(app: &mut SoundApp, track: TrackId, ins: &Insert, kind: ArcKin
 }
 
 /// Sets the amount behind `arc` to `amount`, merged into the open gesture `gesture`.
-pub fn set_arc_amount(app: &mut SoundApp, track: TrackId, ins: &Insert, kind: ArcKind, amount: f32, gesture: &str) {
+pub fn set_arc_amount(app: &mut dyn InstrumentHost, track: TrackId, ins: &Insert, kind: ArcKind, amount: f32, gesture: &str) {
     let key = format!("synth_face:{}:{gesture}", track.0);
     let amount = amount.clamp(-1.0, 1.0);
     let r = match kind {
-        ArcKind::Slot(i) => app.engine.execute_merged("mix.mod_set", &json!({"track": track.0, "slot": i, "amount": amount}), &key),
+        ArcKind::Slot(i) => app.op(track, InstOp::ModSet { slot: i, dest: None, amount: Some(amount) }, Some(&key)),
         ArcKind::Macro(m, t) => {
             let Some(tg) = ins.modulation.macros.get(m).and_then(|x| x.targets.get(t)) else { return };
-            app.engine.execute_merged(
-                "mix.macro_assign",
-                &json!({"track": track.0, "macro": m + 1, "dest": tg.dest, "from": tg.from, "to": amount}),
-                &key,
+            app.op(
+                track,
+                InstOp::MacroAssign { index: m + 1, dest: tg.dest.clone(), from: Some(tg.from), to: Some(amount), remove: false },
+                Some(&key),
             )
         }
     };
     if let Err(e) = r {
-        app.ui.status = e.to_string();
+        app.status(e.to_string());
     }
 }
 
@@ -294,7 +297,7 @@ fn top_painter(ui: &Ui, track: TrackId) -> Painter {
 
 /// Where a dragged source or macro is dropped on the Front: the knob under the pointer takes it.
 /// Draws the cable being dragged. Call after every knob was drawn (their centres recorded).
-pub fn front_drop(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, st: &mut State) {
+pub fn front_drop(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &Ctx, st: &mut State) {
     let Some((drag, from)) = st.drag else { return };
     if !matches!(drag, Drag::Source(_) | Drag::Macro(_)) {
         return;
@@ -326,7 +329,7 @@ pub fn front_drop(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, st: &mut State) {
                 st.moved_at = ui.input(|i| i.time);
             } else {
                 let what = cx.param_info(&dest).map_or(dest.clone(), |i| i.name.to_string());
-                app.ui.status = format!("{what} cannot be modulated: it steps or sets how the synth plays");
+                app.status(format!("{what} cannot be modulated: it steps or sets how the synth plays"));
             }
         }
     }
@@ -369,7 +372,7 @@ pub fn sources(ui: &mut Ui, cx: &Ctx, r: Rect, st: &mut State) -> Option<usize> 
 /// The four macro knobs in section `r`: the knob sets the macro (an ordinary, automatable
 /// parameter); its name under it is a handle: drag it onto a knob to give the macro that target,
 /// double-click it to rename the macro. On the Back each macro is an output jack.
-pub fn macros(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, r: Rect, st: &mut State) {
+pub fn macros(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &Ctx, r: Rect, st: &mut State) {
     let face = cx.face;
     let p = ui.painter().clone();
     kit::section(&p, r, "Macros", if cx.back { "outputs" } else { "" }, face);
@@ -415,7 +418,7 @@ pub fn macros(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, r: Rect, st: &mut State
                 let name = text.trim().to_string();
                 let idx = *rm;
                 st.rename = None;
-                run(app, "mix.macro_name", json!({"track": cx.track.0, "macro": idx + 1, "name": name}));
+                run(app, cx.track, InstOp::MacroName { index: idx + 1, name });
             }
             continue;
         }
@@ -456,7 +459,7 @@ fn output_of(cx: &Ctx, kind: Option<ArcKind>) -> Option<Pos2> {
 /// and label), their plugs over the jacks. Drag from an output jack to an input to patch; drag a
 /// cable's end off its jack to another to re-patch, or away from every jack to pull it out; hover
 /// a jack for what is patched there, and turn the small amount knob that appears beside it.
-pub fn back(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, area: Rect, st: &mut State, reduce_motion: bool, slot: egui::layers::ShapeIdx) {
+pub fn back(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &Ctx, area: Rect, st: &mut State, reduce_motion: bool, slot: egui::layers::ShapeIdx) {
     let p = ui.painter().clone();
     let (_, kinds) = arcs(cx.ins, cx.face);
     // The sockets on the panel; `@opN` marks where operator N's controls are when they are not
@@ -568,7 +571,7 @@ pub fn back(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, area: Rect, st: &mut Stat
                 };
                 match check {
                     Some(e) => {
-                        app.ui.status = e;
+                        app.status(e);
                         false
                     }
                     None => drop_on(app, cx.track, cx.ins, d, &dest),
@@ -605,7 +608,15 @@ pub fn back(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, area: Rect, st: &mut Stat
 
 /// The small knob beside a patched input on the Back that sets its last cable's amount (one undo
 /// step per drag). It stays while the pointer is on the jack or the knob.
-fn amount_knob(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, kinds: &[ArcKind], inputs: &[(String, Pos2)], st: &mut State, pointer: Option<Pos2>) {
+fn amount_knob(
+    app: &mut dyn InstrumentHost,
+    ui: &mut Ui,
+    cx: &Ctx,
+    kinds: &[ArcKind],
+    inputs: &[(String, Pos2)],
+    st: &mut State,
+    pointer: Option<Pos2>,
+) {
     let Some(dest) = st.amount_at.clone() else { return };
     let Some(&(_, c)) = inputs.iter().find(|(d, _)| *d == dest).map(|x| x as &(String, Pos2)) else {
         st.amount_at = None;
@@ -632,7 +643,7 @@ fn amount_knob(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, kinds: &[ArcKind], inp
         set_arc_amount(app, cx.track, cx.ins, k, (v * 2.0 - 1.0).clamp(-1.0, 1.0), "back-amount");
     }
     if out.ended {
-        app.engine.end_merge();
+        app.end_gesture();
     }
     let p = ui.painter();
     let colour = cx.arcs[arc].colour;

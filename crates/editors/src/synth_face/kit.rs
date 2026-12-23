@@ -10,12 +10,12 @@
 //! into one undo step per gesture, so a move is written as automation in Touch, Latch and Write
 //! like any instrument parameter.
 
-use crate::SoundApp;
 use crate::editor_kit::controls::{DialOpts, dial_input};
 use crate::editor_kit::look::{tracked_text, tracked_width};
+use crate::instrument_host::{InstOp, InstrumentHost};
 use crate::theme::{bold, mono};
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Id, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
-use serde_json::json;
+
 use soundcraft_dsp::plugins::synth_mod::LiveRead;
 use soundcraft_dsp::{ParamInfo, PluginInfo, Unit};
 use soundcraft_model::{Insert, TrackId};
@@ -452,11 +452,11 @@ pub struct ModArc {
 /// What the panel does with a gesture on an arc (index into [`Ctx::arcs`]).
 pub trait Patching {
     /// The arc's amount dragged to `amount`, merged into the gesture until [`Patching::end`].
-    fn set_amount(&self, app: &mut SoundApp, arc: usize, amount: f32);
+    fn set_amount(&self, app: &mut dyn InstrumentHost, arc: usize, amount: f32);
     /// The drag on the arc ended.
-    fn end(&self, app: &mut SoundApp);
+    fn end(&self, app: &mut dyn InstrumentHost);
     /// The arc's cable removed (one undo step).
-    fn remove(&self, app: &mut SoundApp, arc: usize);
+    fn remove(&self, app: &mut dyn InstrumentHost, arc: usize);
 }
 
 #[derive(Clone, Copy)]
@@ -556,13 +556,9 @@ pub fn short_value_of(cx: &Ctx, id: &str) -> String {
 }
 
 /// Sends `value` for `param` through `mix.instrument_param`, merged into the gesture `gesture`.
-pub fn set_param(app: &mut SoundApp, track: TrackId, param: &str, value: f32, gesture: &str) {
-    if let Err(e) = app.engine.execute_merged(
-        "mix.instrument_param",
-        &json!({"track": track.0, "param": param, "value": value}),
-        &format!("synth_face:{}:{gesture}", track.0),
-    ) {
-        app.ui.status = e.to_string();
+pub fn set_param(app: &mut dyn InstrumentHost, track: TrackId, param: &str, value: f32, gesture: &str) {
+    if let Err(e) = app.op(track, InstOp::param(param, value), Some(&format!("synth_face:{}:{gesture}", track.0))) {
+        app.status(e.to_string());
     }
 }
 
@@ -660,12 +656,20 @@ pub struct KnobOut {
 
 /// A parameter knob in the cell `cell`: the knob, its label printed under it and its value small
 /// beneath. `id` is the parameter.
-pub fn knob(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, cell: Rect, id: &str, label: &str) -> KnobOut {
+pub fn knob(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &Ctx, cell: Rect, id: &str, label: &str) -> KnobOut {
     knob_ex(app, ui, cx, cell, id, label, None)
 }
 
 /// [`knob`] with its own cap colours (the macros' accent caps).
-pub fn knob_ex(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, cell: Rect, id: &str, label: &str, cap: Option<(Color32, Color32, Color32)>) -> KnobOut {
+pub fn knob_ex(
+    app: &mut dyn InstrumentHost,
+    ui: &mut Ui,
+    cx: &Ctx,
+    cell: Rect,
+    id: &str,
+    label: &str,
+    cap: Option<(Color32, Color32, Color32)>,
+) -> KnobOut {
     let face = cx.face;
     let centre = pos2(cell.center().x, cell.top() + KNOB * 0.5 + 1.0);
     let krect = Rect::from_center_size(centre, vec2(KNOB, KNOB));
@@ -722,7 +726,7 @@ pub fn knob_ex(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, cell: Rect, id: &str, 
             }
         }
         if out.ended {
-            app.engine.end_merge();
+            app.end_gesture();
         }
     }
     if let Some(h) = cx.patching
@@ -809,7 +813,7 @@ pub fn section_cells(s: Rect, n: usize) -> Vec<Rect> {
 
 /// Four ADSR faders inside section `s` for the parameters `ids` (attack, decay, sustain,
 /// release), their caps lined in `colour`.
-pub fn adsr(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, s: Rect, ids: [&str; 4], colour: Color32) {
+pub fn adsr(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &Ctx, s: Rect, ids: [&str; 4], colour: Color32) {
     let inner = Rect::from_min_max(s.min + vec2(6.0, 12.0), s.max - vec2(6.0, 3.0));
     let w = inner.width() / 4.0;
     for (i, (id, label)) in ids.iter().zip(["A", "D", "S", "R"]).enumerate() {
@@ -820,7 +824,7 @@ pub fn adsr(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, s: Rect, ids: [&str; 4], 
 
 /// A two-way switch (a choice of two, Off and On): a small lit key; a click flips it (one undo
 /// step).
-pub fn switch(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, cell: Rect, id: &str, label: &str) -> Response {
+pub fn switch(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &Ctx, cell: Rect, id: &str, label: &str) -> Response {
     let face = cx.face;
     let on = cx.value(id) >= 0.5;
     let key = Rect::from_center_size(pos2(cell.center().x, cell.top() + KNOB * 0.5 + 1.0), vec2(22.0, 14.0));
@@ -831,9 +835,9 @@ pub fn switch(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, cell: Rect, id: &str, l
     let name = cx.param_info(id).map_or(label, |i| i.name);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, name));
     if resp.clicked() {
-        app.engine.end_merge();
+        app.end_gesture();
         set_param(app, cx.track, id, if on { 0.0 } else { 1.0 }, id);
-        app.engine.end_merge();
+        app.end_gesture();
     }
     let p = ui.painter();
     p.rect_filled(key.translate(vec2(0.0, 2.0)), cr(3.0), face.line);
@@ -864,7 +868,7 @@ pub const FADER: Pos2 = pos2(22.0, 60.0);
 /// An envelope fader in `r` for `id`: a slot with printed ticks and a cap with a line in
 /// `colour`; dragging moves the cap with the pointer (Shift for fine), double-click returns to
 /// the default, Ctrl+click (Cmd+click) types a value, one undo step per gesture.
-pub fn fader(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, r: Rect, id: &str, label: &str, colour: Color32) -> Response {
+pub fn fader(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &Ctx, r: Rect, id: &str, label: &str, colour: Color32) -> Response {
     let face = cx.face;
     let slot = Rect::from_min_max(pos2(r.center().x - 2.0, r.top() + 4.0), pos2(r.center().x + 2.0, r.bottom() - 15.0));
     let travel = (slot.height() - 10.0).max(10.0);
@@ -916,7 +920,7 @@ pub fn fader(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, r: Rect, id: &str, label
         }
     }
     if ended {
-        app.engine.end_merge();
+        app.end_gesture();
     }
     let p = ui.painter();
     p.rect_filled(slot, cr(2.0), alpha(Color32::BLACK, 0.45));

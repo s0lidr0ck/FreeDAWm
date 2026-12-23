@@ -18,43 +18,6 @@ pub fn engine_folders() -> Vec<(&'static str, &'static str)> {
     crate::engine_ui::engine_uis().iter().filter_map(|u| u.user_presets.map(|f| (f, u.id))).collect()
 }
 
-/// A factory preset's modulation patch (`"modulation"` beside its values: a built-in synth's
-/// matrix slots and macros, as `mix.instrument` takes it), if it has one.
-pub fn factory_modulation(json: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(json).ok()?.get("modulation").filter(|m| !m.is_null()).cloned()
-}
-
-/// Text field `key` of a factory preset's JSON (`"tier"`, `"desc"`) as it is written there,
-/// found without parsing (the menus ask every frame); `None` when it has none.
-pub fn preset_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let open = format!("\"{key}\":\"");
-    let start = json.find(&open)? + open.len();
-    let rest = json.get(start..)?;
-    let mut escaped = false;
-    for (i, c) in rest.char_indices() {
-        match c {
-            '\\' if !escaped => escaped = true,
-            '"' if !escaped => return rest.get(..i),
-            _ => escaped = false,
-        }
-    }
-    None
-}
-
-/// The presets of one group's submenu: a small heading wherever the tier changes (Simple,
-/// Expected, Special, Wild: the built-in synths' presets carry one), then `row` for each.
-pub(crate) fn tiered_rows(ui: &mut egui::Ui, list: &[(&'static str, &'static str)], mut row: impl FnMut(&mut egui::Ui, &'static str, &'static str)) {
-    let mut last: Option<&str> = None;
-    for (name, json) in list {
-        let tier = preset_field(json, "tier");
-        if let Some(t) = tier.filter(|t| last != Some(*t)) {
-            ui.label(egui::RichText::new(t).small().weak());
-        }
-        last = tier;
-        row(ui, name, json);
-    }
-}
-
 /// The factory section of a module's preset menu: a "Factory" header and a submenu per group.
 pub(crate) fn factory_menu(
     app: &mut SoundApp,

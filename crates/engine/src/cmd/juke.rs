@@ -20,31 +20,7 @@ pub const JUKE: &str = "juke";
 /// Largest sample a pad takes (frames × channels): one minute of 192 kHz stereo.
 const MAX_PAD_SAMPLE_VALUES: usize = 192_000 * 60 * 2;
 
-/// The default kit's pads: names and families, in pad order (the notes and voices are the
-/// plugin's parameter defaults: General MIDI drums).
-pub const DEFAULT_PADS: [(&str, DrumFamily); PADS] = [
-    ("Kick", DrumFamily::Kick),
-    ("Rim", DrumFamily::Percussion),
-    ("Snare", DrumFamily::Snare),
-    ("Clap", DrumFamily::Clap),
-    ("Closed hat", DrumFamily::Hat),
-    ("Pedal hat", DrumFamily::Hat),
-    ("Open hat", DrumFamily::Hat),
-    ("Low tom", DrumFamily::Tom),
-    ("Mid tom", DrumFamily::Tom),
-    ("High tom", DrumFamily::Tom),
-    ("Crash", DrumFamily::Cymbal),
-    ("Ride", DrumFamily::Cymbal),
-    ("Tambourine", DrumFamily::Percussion),
-    ("Cowbell", DrumFamily::Percussion),
-    ("Shaker", DrumFamily::Percussion),
-    ("Clave", DrumFamily::Percussion),
-];
-
-/// The default kit's layout.
-pub fn default_layout() -> KitLayout {
-    KitLayout { name: "Porch Light".into(), pads: DEFAULT_PADS.iter().map(|(n, f)| KitPad { name: (*n).into(), family: *f }).collect() }
-}
+pub use soundcraft_model::kit_defaults::{DEFAULT_PADS, default_layout, pad_layout};
 
 /// A Juke instrument with every parameter at its default and the default kit's layout.
 pub fn juke_insert() -> Insert {
@@ -56,14 +32,6 @@ pub fn juke_insert() -> Insert {
     }
     ins.kit = Some(default_layout());
     ins
-}
-
-/// A pad's layout entry as shown: the kit's own, else the default's.
-pub fn pad_layout(ins: &Insert, pad: usize) -> KitPad {
-    ins.kit.as_ref().and_then(|k| k.pads.get(pad)).cloned().unwrap_or_else(|| {
-        let (name, family) = DEFAULT_PADS.get(pad).copied().unwrap_or(("Pad", DrumFamily::Percussion));
-        KitPad { name: name.into(), family }
-    })
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -465,16 +433,16 @@ fn pad_copy(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The offsets a note variant has besides its note and pad.
-pub const VARIANT_OFFSETS: [&str; 8] = ["tune", "fine", "level", "pan", "send_a", "send_b", "decay", "cutoff"];
+pub use soundcraft_dsp::plugins::juke::VARIANT_OFFSETS;
 
 /// The variant (from 0) on `note` of a Juke, if any.
 pub fn variant_on(ins: &Insert, note: u8) -> Option<usize> {
-    (0..soundcraft_dsp::plugins::juke::VARIANTS).find(|v| param_of(ins, &format!("var{}_note", v + 1)).round() as i32 == i32::from(note))
+    soundcraft_dsp::plugins::juke::variant_on(&ins.params, note)
 }
 
 /// The pad (from 0) variant `v` plays.
 pub fn variant_pad(ins: &Insert, v: usize) -> usize {
-    (param_of(ins, &format!("var{}_pad", v + 1)).round().max(0.0) as usize).min(PADS - 1)
+    soundcraft_dsp::plugins::juke::variant_pad(&ins.params, v)
 }
 
 fn param_of(ins: &Insert, key: &str) -> f32 {

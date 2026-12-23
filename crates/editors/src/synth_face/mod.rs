@@ -13,10 +13,10 @@ pub mod kit;
 pub mod patch;
 pub mod steeple;
 
-use crate::SoundApp;
+use crate::instrument_host::{InstOp, InstrumentHost};
 use egui::{Color32, Rect, Sense, Ui, Vec2, pos2, vec2};
 use kit::Face;
-use serde_json::json;
+
 use soundcraft_model::{Insert, TrackId};
 use std::cell::RefCell;
 
@@ -99,7 +99,7 @@ pub struct Synth {
     /// The front's height between the top bar and the macros and sources row.
     pub body_h: f32,
     /// Draws the front (displays and sections) into the rectangle given.
-    pub body: fn(&mut SoundApp, &mut Ui, &kit::Ctx, Rect),
+    pub body: fn(&mut dyn InstrumentHost, &mut Ui, &kit::Ctx, Rect),
 }
 
 /// The three synths with panels.
@@ -126,7 +126,7 @@ pub fn size(plugin: &str) -> Option<Vec2> {
 
 /// Draws `ins` (the instrument of `track`) as its panel, inside a scroll area as large as the
 /// window gives. `frozen`: the track is frozen (the panel is shown, its controls greyed).
-pub fn draw(app: &mut SoundApp, ui: &mut Ui, track: TrackId, ins: &Insert, frozen: bool) {
+pub fn draw(app: &mut dyn InstrumentHost, ui: &mut Ui, track: TrackId, ins: &Insert, frozen: bool) {
     let (Some(s), Some(sz)) = (synth(&ins.plugin), size(&ins.plugin)) else { return };
     let want = sz + vec2(8.0, 12.0);
     egui::ScrollArea::both().id_salt(("synth-face", track.0)).auto_shrink([true, true]).min_scrolled_width(want.x).min_scrolled_height(want.y).show(
@@ -145,7 +145,7 @@ pub fn draw(app: &mut SoundApp, ui: &mut Ui, track: TrackId, ins: &Insert, froze
 
 /// One synth's panel in `r`: the unit, the top bar, the front (or the Back), the macros and the
 /// sources, and the patching gestures across them.
-fn panel(app: &mut SoundApp, ui: &mut Ui, track: TrackId, ins: &Insert, s: &Synth, r: Rect) {
+fn panel(app: &mut dyn InstrumentHost, ui: &mut Ui, track: TrackId, ins: &Insert, s: &Synth, r: Rect) {
     let Some(info) = soundcraft_dsp::plugin_info(s.id) else { return };
     let mut st = patch::state(ui.ctx(), track);
     // The Back is the rear of the same instrument: the same layout on a darker plate.
@@ -179,8 +179,8 @@ fn panel(app: &mut SoundApp, ui: &mut Ui, track: TrackId, ins: &Insert, s: &Synt
     // behind its analysis handle, read now, not at the meters' rate), unless Reduce motion keeps
     // the arcs static.
     let now = ui.input(|i| i.time);
-    let motion = !app.extra.reduce_motion;
-    let live = if motion { live_read(app, track) } else { None };
+    let motion = !app.reduce_motion();
+    let live = if motion { app.live_read(track) } else { None };
     // A macro just turned lights the arcs of everything it drives a moment.
     let flash: Vec<String> = match st.macro_touch {
         Some((m, at)) if motion && now - at < patch::MACRO_FLASH_S => patch::macro_targets(ins, m),
@@ -213,8 +213,8 @@ fn panel(app: &mut SoundApp, ui: &mut Ui, track: TrackId, ins: &Insert, s: &Synt
     let clicked = top_bar(app, ui, &cx, top, s.name, s.kind, &[("Surprise", false), ("Front", !st.back), ("Back", st.back)]);
     match clicked {
         Some(0) => {
-            if let Err(e) = app.run("mix.mod_surprise", json!({"track": track.0})) {
-                app.ui.status = e;
+            if let Err(e) = app.op(track, InstOp::Surprise, None) {
+                app.status(e);
             }
             st.moved_at = ui.input(|i| i.time);
         }
@@ -237,7 +237,7 @@ fn panel(app: &mut SoundApp, ui: &mut Ui, track: TrackId, ins: &Insert, s: &Synt
         }
     }
     if cx.back {
-        let reduce = app.extra.reduce_motion;
+        let reduce = app.reduce_motion();
         patch::back(app, ui, &cx, area, &mut st, reduce, cable_slot);
     } else {
         patch::front_drop(app, ui, &cx, &mut st);
@@ -245,14 +245,10 @@ fn panel(app: &mut SoundApp, ui: &mut Ui, track: TrackId, ins: &Insert, s: &Synt
     patch::set_state(ui.ctx(), track, st);
 }
 
-/// The live modulation values the instrument of `track` publishes (see
-/// `soundcraft_dsp::plugins::synth_mod::LIVE_SOUNDING`), read from its analysis handle on the
-/// track's meter: `None` while the audio is off or the instance has none.
-fn live_read(app: &SoundApp, track: TrackId) -> Option<soundcraft_dsp::plugins::synth_mod::LiveRead> {
-    // (An offscreen render or a test feeds `preview_meters` instead of a player.)
-    let m = app.preview_meters.as_ref().and_then(|p| p.tracks.get(&track)).or_else(|| app.meter_snapshot.tracks.get(&track))?;
-    let (_, a) = m.analysis.iter().find(|(id, _)| *id == soundcraft_mix::INSTRUMENT_ANALYSIS)?;
-    (a.live.len() >= soundcraft_dsp::plugins::synth_mod::LIVE_LEN).then(|| soundcraft_dsp::plugins::synth_mod::LiveRead::of(&a.live))
+/// The live modulation values an instrument publishes in its analysis handle's `live` stream
+/// (see `soundcraft_dsp::plugins::synth_mod::LIVE_SOUNDING`): `None` when it has too few.
+pub fn live_of(live: &soundcraft_dsp::analysis::LiveValues) -> Option<soundcraft_dsp::plugins::synth_mod::LiveRead> {
+    (live.len() >= soundcraft_dsp::plugins::synth_mod::LIVE_LEN).then(|| soundcraft_dsp::plugins::synth_mod::LiveRead::of(live))
 }
 
 /// Whether `plugin` is drawn as an instrument panel.
@@ -265,7 +261,7 @@ pub const TOP_H: f32 = 28.0;
 
 /// A panel's top bar across `r`: the lamp, the name badge, the preset display, and the panel
 /// buttons named in `buttons` (right to left from the edge); returns which button was clicked.
-pub fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &kit::Ctx, r: Rect, name: &str, kind: &str, buttons: &[(&str, bool)]) -> Option<usize> {
+pub fn top_bar(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &kit::Ctx, r: Rect, name: &str, kind: &str, buttons: &[(&str, bool)]) -> Option<usize> {
     let face = cx.face;
     let p = ui.painter().clone();
     kit::lamp(&p, egui::pos2(r.left() + 5.0, r.center().y), face);
@@ -299,11 +295,9 @@ pub fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &kit::Ctx, r: Rect, name: &s
 /// The window's own switches, small, in the panel's top bar (so the window reads as one
 /// instrument): Detach (or Dock when it has a window of its own), Pin and Follow, as the plug-in
 /// windows' row has them. Returns the width used, drawn right-aligned at `right`.
-fn window_keys(app: &mut SoundApp, ui: &mut Ui, cx: &kit::Ctx, right: f32, y: f32) -> f32 {
-    let key = (cx.track, soundcraft_mix::SlotKey::Instrument);
-    let detached = app.ui.detached_plugins.contains(&key);
-    let pinned = app.ui.pinned_plugins.contains(&key);
-    let following = app.ui.following_plugins.contains(&key);
+fn window_keys(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &kit::Ctx, right: f32, y: f32) -> f32 {
+    let Some(sw) = app.window_switches(cx.track) else { return 0.0 };
+    let (detached, pinned, following) = (sw.detached, sw.pinned, sw.following);
     let items: [(&str, bool, &str); 3] = [
         (
             if detached { "Dock" } else { "Detach" },
@@ -328,14 +322,8 @@ fn window_keys(app: &mut SoundApp, ui: &mut Ui, cx: &kit::Ctx, right: f32, y: f3
         }
         x -= w + 3.0;
     }
-    match clicked {
-        Some(0) if detached => app.ui.detached_plugins.retain(|k| *k != key),
-        Some(0) => app.ui.detached_plugins.push(key),
-        Some(1) if pinned => app.ui.pinned_plugins.retain(|k| *k != key),
-        Some(1) => app.ui.pinned_plugins.push(key),
-        Some(2) if following => app.ui.following_plugins.retain(|k| *k != key),
-        Some(2) => app.ui.following_plugins.push(key),
-        _ => {}
+    if let Some(i) = clicked {
+        app.toggle_window_switch(cx.track, i);
     }
     right - x
 }
@@ -352,20 +340,17 @@ fn factory_list(info: &soundcraft_dsp::PluginInfo) -> Vec<(&'static str, &'stati
 
 /// Loads factory preset `name` (its JSON `json`) into the instrument of `track`: every parameter
 /// set, the name shown, one undo step.
-pub fn recall(app: &mut SoundApp, track: TrackId, info: &soundcraft_dsp::PluginInfo, name: &str, json: &str) {
+pub fn recall(app: &mut dyn InstrumentHost, track: TrackId, info: &soundcraft_dsp::PluginInfo, name: &str, json: &str) {
     let Some((preset, params)) = crate::fs_presets::factory_recall(info, name, json) else { return };
-    let mut p = json!({"track": track.0, "plugin": info.id, "params": params, "preset": preset});
     // Its modulation patch too (a recall replaces the synth's patch; none clears it).
-    if let (Some(m), Some(o)) = (crate::fs_presets::factory_modulation(json), p.as_object_mut()) {
-        o.insert("modulation".into(), m);
-    }
-    if let Err(e) = app.run("mix.instrument", p) {
-        app.ui.status = e;
+    let op = InstOp::Recall { plugin: info.id.to_string(), params, preset, modulation: crate::fs_presets::factory_modulation(json) };
+    if let Err(e) = app.op(track, op, None) {
+        app.status(e);
     }
 }
 
 /// The preset display's previous (`step` -1) or next (+1) factory preset, from the one loaded.
-pub fn step_preset(app: &mut SoundApp, track: TrackId, info: &soundcraft_dsp::PluginInfo, ins: &Insert, step: i32) {
+pub fn step_preset(app: &mut dyn InstrumentHost, track: TrackId, info: &soundcraft_dsp::PluginInfo, ins: &Insert, step: i32) {
     let list = factory_list(info);
     if list.is_empty() {
         return;
@@ -380,7 +365,7 @@ pub fn step_preset(app: &mut SoundApp, track: TrackId, info: &soundcraft_dsp::Pl
 
 /// The preset menu under the display's name: the factory presets by group, the user's own
 /// presets, and Save as User Preset (the settings and the modulation patch).
-pub fn preset_menu(app: &mut SoundApp, ui: &mut Ui, track: TrackId, info: &soundcraft_dsp::PluginInfo) {
+pub fn preset_menu(app: &mut dyn InstrumentHost, ui: &mut Ui, track: TrackId, info: &soundcraft_dsp::PluginInfo) {
     for (group, list) in crate::fs_presets::factory_groups(info) {
         ui.menu_button(group, |ui| {
             egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 80.0).max(160.0)).show(ui, |ui| {
@@ -398,7 +383,7 @@ pub fn preset_menu(app: &mut SoundApp, ui: &mut Ui, track: TrackId, info: &sound
             });
         });
     }
-    let users = crate::preset_house::user_names(app, info.id);
+    let users = crate::preset_house::user_names_in(app.preset_root().as_deref(), info.id);
     if !users.is_empty() {
         ui.separator();
         ui.label(egui::RichText::new("User").small().strong());
@@ -418,8 +403,8 @@ pub fn preset_menu(app: &mut SoundApp, ui: &mut Ui, track: TrackId, info: &sound
             || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
         if go && !text.trim().is_empty() {
             match save_user(app, track, info, text.trim()) {
-                Ok(n) => app.ui.status = format!("Saved the preset {n}"),
-                Err(e) => app.ui.status = e,
+                Ok(n) => app.status(format!("Saved the preset {n}")),
+                Err(e) => app.status(e),
             }
             text.clear();
             ui.close();
@@ -429,33 +414,31 @@ pub fn preset_menu(app: &mut SoundApp, ui: &mut Ui, track: TrackId, info: &sound
 }
 
 /// Saves the synth of `track` as user preset `name`: every parameter and its modulation patch.
-pub fn save_user(app: &mut SoundApp, track: TrackId, info: &soundcraft_dsp::PluginInfo, name: &str) -> Result<String, String> {
+pub fn save_user(app: &mut dyn InstrumentHost, track: TrackId, info: &soundcraft_dsp::PluginInfo, name: &str) -> Result<String, String> {
     if crate::editor_kit::presets::is_factory_name(info, name) {
         return Err(format!("{name} is a factory preset: choose another name"));
     }
-    let ins = app.engine.session().track(track).and_then(|t| t.instrument.clone()).ok_or("The track has no instrument")?;
+    let ins = app.instrument(track).ok_or("The track has no instrument")?;
     let value = |id: &str| ins.params.get(id).copied().or_else(|| info.param(id).map(|p| p.default)).unwrap_or(0.0);
     let patch = serde_json::to_value(&ins.modulation).map_err(|e| e.to_string())?;
     let body = crate::editor_kit::presets::user_preset_body(info, &[], value, name, "", Some(("modulation", patch)));
-    crate::preset_house::write_user(app, info.id, name, &body)
+    crate::preset_house::write_user_in(app.preset_root().as_deref(), info.id, name, &body)
 }
 
 /// Loads user preset `name` into the synth of `track`: its parameters and its patch (one undo
 /// step).
-pub fn recall_user(app: &mut SoundApp, track: TrackId, info: &soundcraft_dsp::PluginInfo, name: &str) {
-    let Some(params) = crate::preset_house::user_params(app, info, name) else {
-        app.ui.status = format!("The preset {name} could not be read");
+pub fn recall_user(app: &mut dyn InstrumentHost, track: TrackId, info: &soundcraft_dsp::PluginInfo, name: &str) {
+    let root = app.preset_root();
+    let Some(params) = crate::preset_house::user_params_in(root.as_deref(), info, name, &[]) else {
+        app.status(format!("The preset {name} could not be read"));
         return;
     };
-    let patch = crate::preset_house::user_dir(app, info.id)
+    let patch = crate::preset_house::user_dir_in(root.as_deref(), info.id)
         .and_then(|d| std::fs::read_to_string(d.join(format!("{name}.json"))).ok())
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v.get("modulation").filter(|m| !m.is_null()).cloned());
-    let mut p = json!({"track": track.0, "plugin": info.id, "params": params, "preset": name});
-    if let (Some(m), Some(o)) = (patch, p.as_object_mut()) {
-        o.insert("modulation".into(), m);
-    }
-    if let Err(e) = app.run("mix.instrument", p) {
-        app.ui.status = e;
+    let op = InstOp::Recall { plugin: info.id.to_string(), params, preset: name.to_string(), modulation: patch };
+    if let Err(e) = app.op(track, op, None) {
+        app.status(e);
     }
 }

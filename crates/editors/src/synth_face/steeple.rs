@@ -10,11 +10,11 @@
 //! wheel and bend, the output and envelope 2.
 
 use super::kit::{self, Ctx, Share, adsr, section, section_cells};
-use crate::SoundApp;
 use crate::fm_panel::layout;
+use crate::instrument_host::{InstOp, InstrumentHost};
 use crate::theme::{bold, mono};
 use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use serde_json::json;
+
 use soundcraft_dsp::plugins::fm::{ALGORITHMS, CARRIERS, MODULATORS};
 use soundcraft_model::TrackId;
 
@@ -40,7 +40,7 @@ fn select_op(ctx: &egui::Context, track: TrackId, n: usize) {
 }
 
 /// Draws Steeple's front (its displays and sections) into `area`.
-pub fn body(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, area: Rect) {
+pub fn body(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &Ctx, area: Rect) {
     let face = cx.face;
     let p = ui.painter().clone();
     let disp = Rect::from_min_size(area.min, vec2(area.width(), DISPLAY_H));
@@ -134,7 +134,7 @@ fn ratio_text(cx: &Ctx, n: usize) -> String {
 /// The algorithm as boxes and arrows, each box with its ratio and a level bar, and the OP 1-4
 /// keys. A click on a box or key shows that operator; on the picture elsewhere it steps to the
 /// next algorithm, a right-click to the one before.
-fn draw_algorithm(app: &mut SoundApp, ui: &mut Ui, r: Rect, cx: &Ctx) {
+fn draw_algorithm(app: &mut dyn InstrumentHost, ui: &mut Ui, r: Rect, cx: &Ctx) {
     let face = cx.face;
     let p = ui.painter().clone();
     kit::display(&p, r, "Algorithm", face);
@@ -221,9 +221,9 @@ fn draw_algorithm(app: &mut SoundApp, ui: &mut Ui, r: Rect, cx: &Ctx) {
         None
     };
     if let Some(to) = step
-        && let Err(e) = app.run("mix.instrument_param", json!({"track": cx.track.0, "param": "algorithm", "value": to}))
+        && let Err(e) = app.op(cx.track, InstOp::param("algorithm", to as f32), None)
     {
-        app.ui.status = e;
+        app.status(e);
     }
     op_keys(ui, r, cx);
     kit::display_note(&p, pic, &format!("ALG {}", alg + 1), face);

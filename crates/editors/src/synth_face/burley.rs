@@ -8,7 +8,7 @@
 //! plays, and the output. Every parameter of the synth is on the panel.
 
 use super::kit::{self, Ctx, Share, adsr, section, section_cells};
-use crate::SoundApp;
+use crate::instrument_host::InstrumentHost;
 use crate::synth_panel::{envelope_points, response_db};
 use egui::{Pos2, Rect, Sense, Ui, pos2, vec2};
 
@@ -25,7 +25,7 @@ const FLOOR_DB: f32 = -36.0;
 const TOP_DB: f32 = 24.0;
 
 /// Draws Burley's front (its displays and sections) into `area`.
-pub fn body(app: &mut SoundApp, ui: &mut Ui, cx: &Ctx, area: Rect) {
+pub fn body(app: &mut dyn InstrumentHost, ui: &mut Ui, cx: &Ctx, area: Rect) {
     let face = cx.face;
     let p = ui.painter().clone();
     let disp = Rect::from_min_size(area.min, vec2(area.width(), DISPLAY_H));
@@ -174,7 +174,7 @@ fn draw_scope(p: &egui::Painter, r: Rect, cx: &Ctx) {
 
 /// The filter's response at its cutoff and resonance, the sweep of the filter envelope shaded;
 /// dragging moves the cutoff (sideways) and the resonance (up and down), one undo step a drag.
-fn draw_filter(app: &mut SoundApp, ui: &mut Ui, r: Rect, cx: &Ctx) {
+fn draw_filter(app: &mut dyn InstrumentHost, ui: &mut Ui, r: Rect, cx: &Ctx) {
     let face = cx.face;
     let p = ui.painter().clone();
     kit::display(&p, r, "Filter", face);
@@ -239,7 +239,7 @@ fn draw_filter(app: &mut SoundApp, ui: &mut Ui, r: Rect, cx: &Ctx) {
         }
     }
     if resp.drag_stopped() {
-        app.engine.end_merge();
+        app.end_gesture();
     }
     let names = ["LP 12", "LP 24", "HP 12", "BP 12", "Notch"];
     let hz = if cutoff >= 1000.0 { format!("{:.1} kHz", cutoff / 1000.0) } else { format!("{cutoff:.0} Hz") };
