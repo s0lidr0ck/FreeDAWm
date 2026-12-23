@@ -5,6 +5,7 @@
 pub mod amp;
 pub mod autopitch;
 pub mod chamber;
+pub mod cleanq;
 pub mod comp;
 pub mod copyq;
 pub mod delay;

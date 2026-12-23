@@ -2852,16 +2852,12 @@ mod hostwin {
         fn pump(&mut self) {
             while let Ok(Some(ev)) = self.conn.poll_for_event() {
                 match ev {
-                    Event::ClientMessage(m) if m.format == 32 && m.data.as_data32().first() == Some(&self.wm_delete) => {
-                        if !self.closed.contains(&m.window) {
-                            self.closed.push(m.window);
-                        }
+                    Event::ClientMessage(m)
+                        if m.format == 32 && m.data.as_data32().first() == Some(&self.wm_delete) && !self.closed.contains(&m.window) =>
+                    {
+                        self.closed.push(m.window);
                     }
-                    Event::DestroyNotify(d) => {
-                        if !self.closed.contains(&d.window) {
-                            self.closed.push(d.window);
-                        }
-                    }
+                    Event::DestroyNotify(d) if !self.closed.contains(&d.window) => self.closed.push(d.window),
                     _ => {}
                 }
             }

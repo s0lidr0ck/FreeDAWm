@@ -101,13 +101,13 @@ fn strip_text(p: &egui::Painter, r: Rect, text: &str, colour: Color32, wrap: boo
 
 /// The strip in `strip`; `slim`: the slim layout's wrapped rows. Returns the bottom of what it
 /// laid out (the slim layout sizes the strip by it).
-pub(super) fn ceiling_strip(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, strip: Rect, slim: bool) -> f32 {
+pub(super) fn ceiling_strip(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor, strip: Rect, slim: bool) -> f32 {
     let _ = ui.interact(strip, ui.id().with("cqw-strip-swallow"), Sense::click());
     let p = ui.painter().clone();
     docked_strip(&p, strip, CARD_BG, &PALETTE);
     let s = &*cx.ceil;
     let key = (cx.host.track, cx.ins().id);
-    let (has_data, seconds) = app.ui.cq_learn.get(&key).map_or((false, 0.0), |l| (l.capture().averager().has_data(), l.seconds()));
+    let (has_data, seconds) = super::learns(app, &mut st.learns).get(&key).map_or((false, 0.0), |l| (l.capture().averager().has_data(), l.seconds()));
     let trace = st.trace.clone();
     let r = strip.shrink(8.0);
     let (row_h, gap_y, title_w) = (24.0, 6.0, 70.0);
@@ -190,7 +190,7 @@ pub(super) fn ceiling_strip(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut E
     });
     fl.gap(6.0);
     if card_button(ui, fl.take(48.0), "resetcap", &PALETTE, Btn::new("Reset"), Sense::click()).clicked() {
-        if let Some(l) = app.ui.cq_learn.get_mut(&key) {
+        if let Some(l) = super::learns(app, &mut st.learns).get_mut(&key) {
             l.reset_capture();
         }
         st.conform_result.clear();
@@ -458,7 +458,7 @@ pub(super) fn ceiling_strip(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut E
 /// `conformNow`: replace the whole EQ with bands that move the capture onto the ceiling, and put
 /// the make-up that keeps the capture's level on the output (the last Conform's taken back first,
 /// so the user's own trim stays).
-fn conform(app: &mut SoundApp, cx: &Cx, st: &mut Editor, trace: &[f64]) {
+fn conform(app: &mut dyn EditorHost, cx: &Cx, st: &mut Editor, trace: &[f64]) {
     let s = &*cx.ceil;
     if trace.len() != cl::GRID_N {
         st.conform_result = "Nothing captured yet: play something first.".into();
@@ -476,7 +476,9 @@ fn conform(app: &mut SoundApp, cx: &Cx, st: &mut Editor, trace: &[f64]) {
         max_bands: s.max_bands.min(cl::CONFORM_MAX_BELLS as i32),
         sample_rate: cx.sr(),
         // the learned material's sample peak: the make-up keeps it 1 dB under 0 dBFS
-        input_peak_db: app.ui.cq_learn.get(&(cx.host.track, cx.ins().id)).map_or(f64::NEG_INFINITY, |l| l.capture().averager().peak_db()),
+        input_peak_db: super::learns(app, &mut st.learns)
+            .get(&(cx.host.track, cx.ins().id))
+            .map_or(f64::NEG_INFINITY, |l| l.capture().averager().peak_db()),
     };
     let result = cl::conform(trace, &s.shape, &cs);
     let mut list: Vec<(&str, f32)> = (0..q::NUM_BANDS).map(|b| (bp(b, cq::F_ON), q::ON_FREE as f32)).collect();

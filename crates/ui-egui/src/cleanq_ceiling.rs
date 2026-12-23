@@ -9,18 +9,16 @@
 //!
 //! The overlay is on the analyser's scale, as the C++ draws it: -96..0 dBFS up the whole plot.
 
+pub use soundcraft_editors::cleanq_ceiling::*;
+
 use crate::SoundApp;
-use crate::module_graphs::{SPEC_INTERVAL, freq_to_x, x_to_freq};
+use crate::module_graphs::{freq_to_x, x_to_freq};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_dsp::analysis::Analysis;
-use soundcraft_dsp::plugins::fs::cleanq::clean_q_capture::CeilingCapture;
 use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling::{self as cl, Ceiling};
 use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling_state::CeilingState;
-use soundcraft_dsp::plugins::fs::cleanq::clean_q_dsp::FFT_SIZE;
 use soundcraft_model::{Insert, ModuleId, TrackId};
-use std::sync::Arc;
 
 /// The ceiling's colour (`CleanQConfig.h` `warn`), deepened on the light theme to read on white.
 pub fn ceiling_color() -> Color32 {
@@ -39,74 +37,6 @@ pub fn y_spec(rect: Rect, y: f32) -> f64 {
         return -96.0;
     }
     f64::from(rect.bottom() - y) / f64::from(rect.height()).max(1.0) * 96.0 - 96.0
-}
-
-/// A Learn in progress: the capture and what it shows so far.
-#[derive(Debug, Clone, Default)]
-pub struct Learn {
-    capture: CeilingCapture,
-    /// Samples written to the input stream when last read.
-    seen: usize,
-    /// UI time the capture last took a frame (seconds).
-    at: Option<f64>,
-    buf: Vec<f32>,
-    /// The capture on the ceiling grid (dB), as of the last frame.
-    trace: Vec<f64>,
-}
-
-impl Learn {
-    /// Takes a frame of `pre` (the module's input) when it has new samples, at most once per
-    /// [`SPEC_INTERVAL`]; `tau` and `smoothing` are the state's `avgSeconds` and `smooth`.
-    pub fn feed(&mut self, pre: &soundcraft_dsp::analysis::AnalysisRing, now: f64, sr: f64, tau: f64, smoothing: i32) {
-        let due = self.at.is_none_or(|t| !now.is_finite() || now < t || now - t >= SPEC_INTERVAL - 1e-3);
-        let w = pre.written();
-        if !due || w == self.seen {
-            return;
-        }
-        self.seen = w;
-        self.at = Some(now);
-        self.buf.resize(FFT_SIZE, 0.0);
-        pre.latest(&mut self.buf);
-        if self.capture.feed(&self.buf, now, tau) {
-            self.trace = self.capture.grid(sr, smoothing);
-        }
-    }
-
-    /// The capture itself (the wide editor's always-on capture reads and resets it).
-    pub fn capture(&self) -> &CeilingCapture {
-        &self.capture
-    }
-
-    /// Reset Capture: forget everything averaged.
-    pub fn reset_capture(&mut self) {
-        self.capture.reset();
-        self.trace.clear();
-    }
-
-    /// Seconds averaged so far.
-    pub fn seconds(&self) -> f64 {
-        self.capture.averager().seconds_averaged()
-    }
-
-    /// The capture on the ceiling grid (empty: nothing yet).
-    pub fn trace(&self) -> &[f64] {
-        &self.trace
-    }
-}
-
-/// The module's ceiling state, parsed once per change of its stored state (kept per module).
-pub fn state_of(ctx: &egui::Context, track: TrackId, ins: &Insert) -> Arc<CeilingState> {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
-    ins.state.hash(&mut h);
-    let hash = h.finish();
-    let key = Id::new(("cq-ceiling-state", track.0, ins.id.0));
-    if let Some((_, st)) = ctx.data(|d| d.get_temp::<(u64, Arc<CeilingState>)>(key)).filter(|(k, _)| *k == hash) {
-        return st;
-    }
-    let st = Arc::new(ins.state_bytes().and_then(|b| CeilingState::read(&b)).unwrap_or_default());
-    ctx.data_mut(|d| d.insert_temp(key, (hash, Arc::clone(&st))));
-    st
 }
 
 /// The nodes as the command takes them.
@@ -372,7 +302,7 @@ pub fn learn_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_
         Some("done") => {
             let l = app.ui.cq_learn.remove(&key).ok_or("not learning")?;
             let st = ins.state_bytes().and_then(|b| CeilingState::read(&b)).unwrap_or_default();
-            let grid = l.capture.grid(app.engine.session().sample_rate.as_f64(), st.smoothing);
+            let grid = l.capture().grid(app.engine.session().sample_rate.as_f64(), st.smoothing);
             if grid.is_empty() {
                 let m = "Nothing captured yet: play something first.";
                 app.ui.status = m.into();
@@ -384,18 +314,6 @@ pub fn learn_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_
         }
         _ => Err("`action` must be \"start\", \"done\" or \"cancel\"".into()),
     }
-}
-
-/// Feeds a Learn in progress on this CleanQ from `analysis` (the module's streams), whatever tab
-/// its drawer shows: the C++ capture runs whenever the editor is open (`refreshAnalyser` ->
-/// `feedCapture`). Called by every open CleanQ drawer each frame.
-pub fn feed(app: &mut SoundApp, ui: &Ui, track: TrackId, ins: &Insert, analysis: Option<&Arc<Analysis>>, sr: f32) {
-    let Some(l) = app.ui.cq_learn.get_mut(&(track, ins.id)) else { return };
-    let Some(a) = analysis else { return };
-    let st = state_of(ui.ctx(), track, ins);
-    let sr = if sr.is_finite() && sr > 0.0 { f64::from(sr) } else { 48_000.0 };
-    l.feed(&a.pre, ui.input(|i| i.time), sr, st.avg_seconds, st.smoothing);
-    ui.ctx().request_repaint();
 }
 
 /// Forgets Learns of modules no longer shown in a drawer.

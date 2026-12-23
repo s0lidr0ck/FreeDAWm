@@ -376,3 +376,19 @@ pub fn paint_knob_face(p: &Painter, rect: Rect, v01: f32, accent: Color32, style
     let hot = if hovered || active { 1.0 } else { 0.0 };
     paint_knob(p, rect.center(), &g, style, v, accent, hot, true, &|c| c);
 }
+
+pub fn quad(mesh: &mut Mesh, r: Rect, [tl, tr, bl, br]: [Color32; 4]) {
+    let i = mesh.vertices.len() as u32;
+    for (p, c) in [(r.left_top(), tl), (r.right_top(), tr), (r.left_bottom(), bl), (r.right_bottom(), br)] {
+        mesh.colored_vertex(p, c);
+    }
+    mesh.add_triangle(i, i + 1, i + 2);
+    mesh.add_triangle(i + 1, i + 2, i + 3);
+}
+
+/// Fills `r` with a vertical gradient from `top` to `bottom`.
+pub fn vgradient(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = Mesh::default();
+    quad(&mut mesh, r, [top, top, bottom, bottom]);
+    p.add(mesh);
+}

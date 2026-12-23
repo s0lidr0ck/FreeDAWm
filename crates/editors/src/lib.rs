@@ -9,6 +9,7 @@
 
 pub mod chain_view;
 pub mod chamber_plan;
+pub mod cleanq_ceiling;
 pub mod curve_worker;
 pub mod editor_kit;
 pub mod editors;
@@ -20,6 +21,7 @@ pub mod meters;
 pub mod module_drawer;
 pub mod module_graphs;
 pub mod preset_house;
+pub mod scout_guides;
 pub mod shale_ui;
 pub mod swale_ui;
 pub mod theme;

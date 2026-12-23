@@ -852,7 +852,7 @@ pub(crate) fn drawer(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: Mod
                 GraphKind::CleanQ => {
                     // A Learn keeps capturing whatever tab is showing, as the C++ editor's does.
                     let analysis = meters.and_then(|m| m.analysis.iter().find(|(m, _)| *m == module)).map(|(_, a)| a);
-                    crate::cleanq_ceiling::feed(app, &body, track.id, ins, analysis, sr);
+                    crate::cleanq_ceiling::feed(&mut app.ui.cq_learn, &body, track.id, ins, analysis, sr);
                     cleanq_drag(app, &body, track.id, ins, gr, sr);
                     // After the band dots, so a ceiling node on top of one takes the drag.
                     crate::cleanq_ceiling::graph(app, &body, track.id, ins, gr, ceiling_tab);

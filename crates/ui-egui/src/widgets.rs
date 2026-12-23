@@ -13,22 +13,6 @@ pub fn shade(c: Color32, k: f32) -> Color32 {
     if k >= 0.0 { c.lerp_to_gamma(Color32::WHITE, k) } else { c.lerp_to_gamma(Color32::BLACK, -k) }
 }
 
-fn quad(mesh: &mut Mesh, r: Rect, [tl, tr, bl, br]: [Color32; 4]) {
-    let i = mesh.vertices.len() as u32;
-    for (p, c) in [(r.left_top(), tl), (r.right_top(), tr), (r.left_bottom(), bl), (r.right_bottom(), br)] {
-        mesh.colored_vertex(p, c);
-    }
-    mesh.add_triangle(i, i + 1, i + 2);
-    mesh.add_triangle(i + 1, i + 2, i + 3);
-}
-
-/// Fills `r` with a vertical gradient from `top` to `bottom`.
-pub fn vgradient(p: &Painter, r: Rect, top: Color32, bottom: Color32) {
-    let mut mesh = Mesh::default();
-    quad(&mut mesh, r, [top, top, bottom, bottom]);
-    p.add(mesh);
-}
-
 /// A rounded rectangle shaded from `top` to `bottom`, with egui's anti-aliased edges.
 pub fn rounded_vgradient(p: &Painter, r: Rect, radius: f32, top: Color32, bottom: Color32) {
     let options = p.ctx().tessellation_options(|o| *o);

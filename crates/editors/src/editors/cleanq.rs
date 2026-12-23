@@ -21,7 +21,6 @@ mod guide_card;
 mod guide_info;
 mod slim;
 
-use crate::SoundApp;
 use crate::cleanq_ceiling as cc;
 use crate::editor_kit::EditorHost;
 use crate::editor_kit::controls::{Btn, Edge, ValueBoxState, ValueSpec, card_button, h_slider, ink_of, pref_w};
@@ -37,8 +36,7 @@ use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling::Ceiling;
 use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling_state::CeilingState;
 use soundcraft_dsp::plugins::fs::cleanq::clean_q_guides::{Guide, Guides};
 use soundcraft_dsp::plugins::fs::cleanq::{self as cq, clean_q_dsp as q};
-use soundcraft_mix::StripMeter;
-use soundcraft_model::{Insert, ModuleId, Track};
+use soundcraft_model::Insert;
 use std::sync::Arc;
 
 // ============================================================================ CleanQConfig.h
@@ -73,7 +71,7 @@ const BORDER: Color32 = PALETTE.border;
 const TEXT_BRIGHT: Color32 = PALETTE.text_bright;
 const TEXT_DIM: Color32 = PALETTE.text_dim;
 const TEXT_FAINT: Color32 = PALETTE.text_faint;
-const WARN: Color32 = PALETTE.warn;
+pub const WARN: Color32 = PALETTE.warn;
 const TOP_HI: Color32 = rgb(0x1C2128);
 const TOP_LO: Color32 = rgb(0x161A1F);
 const PANEL: Color32 = PALETTE.panel;
@@ -82,7 +80,7 @@ const CARD_BG: Color32 = rgb(0x14181D);
 /// The dynamic ceiling's cut (`paintDynCut`).
 pub const CUT_COLOUR: Color32 = argb(0xFFE06CF0);
 
-fn band_colour(slot: usize) -> Color32 {
+pub fn band_colour(slot: usize) -> Color32 {
     const C: [u32; 8] = [0x5ED1FF, 0xFF7A59, 0x8DFF8A, 0xFFD166, 0xD38CFF, 0xFF6FB1, 0x5EFFD4, 0xFFA94D];
     rgb(C[slot % 8])
 }
@@ -299,8 +297,10 @@ struct Curves {
 
 /// CleanQ's editor: everything the C++ editor holds that is not a parameter or the module state.
 #[derive(Clone, Default)]
-pub(crate) struct Editor {
+pub struct Editor {
     init: bool,
+    /// The Learns, when the host keeps none ([`EditorHost::ceiling_learns`]).
+    learns: cc::Learns,
     selected: Option<usize>,
     range: i32,
     analyser: bool,
@@ -385,18 +385,18 @@ impl Cx<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct Geo {
-    plot: Rect,
-    range: f64,
+pub struct Geo {
+    pub plot: Rect,
+    pub range: f64,
 }
 impl Geo {
-    fn fx(&self, hz: f64) -> f32 {
+    pub fn fx(&self, hz: f64) -> f32 {
         self.plot.left() + (freq_norm(hz) * f64::from(self.plot.width())) as f32
     }
     fn xf(&self, x: f32) -> f64 {
         norm_freq(f64::from(x - self.plot.left()) / f64::from(self.plot.width().max(1.0)))
     }
-    fn gy(&self, db: f64) -> f32 {
+    pub fn gy(&self, db: f64) -> f32 {
         let t = (0.5 - db / (2.0 * self.range)).clamp(-0.2, 1.2);
         self.plot.top() + (t * f64::from(self.plot.height())) as f32
     }
@@ -417,24 +417,23 @@ impl Geo {
 
 // ============================================================================ layout constants
 const PAD_X: f32 = 10.0;
-const TOP_BAR_H: f32 = 40.0;
+pub const TOP_BAR_H: f32 = 40.0;
 const BTN_H: f32 = 24.0;
 const BTN_GAP: f32 = 6.0;
-const SCALE_H: f32 = 14.0;
-const EDGE_INSET: f32 = 9.0;
+pub const SCALE_H: f32 = 14.0;
+pub const EDGE_INSET: f32 = 9.0;
 /// `BandCard::cardWidth`, `GuideCard::cardWidth`.
 const CARD_W: f32 = 250.0;
 const GUIDE_W: f32 = 258.0;
 /// The guide templates' button.
 const TEMPLATES_LABEL: &str = "Templates";
-const CEIL_STRIP_H: f32 = 8.0 * 2.0 + 4.0 * 24.0 + 3.0 * 6.0;
-
-/// Draws CleanQ's editor for `module` on `track`.
-pub(crate) fn draw(app: &mut SoundApp, ui: &mut Ui, track: &Track, module: ModuleId, meters: Option<&StripMeter>) {
-    crate::editor_kit::run_with::<Editor>(app, ui, track, module, meters, |st, app| st.slim = app.ui.slim_editors);
-}
+pub const CEIL_STRIP_H: f32 = 8.0 * 2.0 + 4.0 * 24.0 + 3.0 * 6.0;
 
 impl VstEditor for Editor {
+    fn set_slim(&mut self, slim: bool) {
+        self.slim = slim;
+    }
+
     const PLUGIN: &'static str = "fs_cleanq";
 
     fn size(&self, _ins: &Insert) -> Vec2 {
@@ -450,19 +449,18 @@ impl VstEditor for Editor {
     }
 
     fn draw(&mut self, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
-        let Some(app) = app.app_any().and_then(|a| a.downcast_mut::<SoundApp>()) else { return };
         editor_ui(self, app, ui, host);
     }
 }
 
 // ============================================================================ commands
-fn params(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)]) {
+fn params(app: &mut dyn EditorHost, cx: &Cx, list: &[(&str, f32)]) {
     set_params(app, cx.host, list);
 }
-fn params_merged(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], key: &str) {
+fn params_merged(app: &mut dyn EditorHost, cx: &Cx, list: &[(&str, f32)], key: &str) {
     set_params_merged(app, cx.host, list, key);
 }
-fn write_state(app: &mut SoundApp, cx: &Cx, st: &CeilingState) {
+fn write_state(app: &mut dyn EditorHost, cx: &Cx, st: &CeilingState) {
     set_state(app, cx.host, &st.write());
 }
 fn guides_params(host: &Host, guides: &Guides) -> Value {
@@ -470,16 +468,16 @@ fn guides_params(host: &Host, guides: &Guides) -> Value {
 }
 /// The guides changed: `mix.module_guides` (they live in the module state next to the ceiling,
 /// `uiState/guides`), one undo step.
-fn write_guides(app: &mut SoundApp, cx: &Cx, guides: Guides) {
-    if let Err(e) = app.run("mix.module_guides", guides_params(cx.host, &guides)) {
-        app.ui.status = e;
+fn write_guides(app: &mut dyn EditorHost, cx: &Cx, guides: Guides) {
+    if let Err(e) = app.command(cx.host, "mix.module_guides", guides_params(cx.host, &guides), None) {
+        app.status(e);
     }
 }
 /// A guide template (`mix.module_guides {template, replace}`): its guides added to the ones there
 /// (skipping those already there) or replacing them, one undo step. Guides only; no band, no gain.
-fn apply_template(app: &mut SoundApp, cx: &Cx, st: &mut Editor, id: &str, replace: bool) {
+fn apply_template(app: &mut dyn EditorHost, cx: &Cx, st: &mut Editor, id: &str, replace: bool) {
     let p = json!({"track": cx.host.track.0, "module": cx.ins().id.0, "template": id, "replace": replace});
-    match app.run("mix.module_guides", p) {
+    match app.command(cx.host, "mix.module_guides", p, None) {
         Ok(r) => {
             st.guides_on = true;
             st.guide_edit = None;
@@ -493,12 +491,12 @@ fn apply_template(app: &mut SoundApp, cx: &Cx, st: &mut Editor, id: &str, replac
             }
             st.message = Some((m, 0.0));
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => app.status(e),
     }
 }
 
 /// The Templates picker: Add or Replace, then a source per section.
-fn templates_menu(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
+fn templates_menu(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
     use soundcraft_dsp::plugins::fs::cleanq::clean_q_guide_templates::TEMPLATES;
     ui.set_min_width(190.0);
     ui.label(egui::RichText::new("Place a source's typical problem areas").weak());
@@ -524,28 +522,24 @@ fn templates_menu(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
 }
 
 /// [`write_guides`] merged into `gesture` (with the band it makes, a pasted EQ, a preset).
-fn write_guides_merged(app: &mut SoundApp, host: &Host, guides: &Guides, gesture: &str) {
-    if let Err(e) = app.engine.execute_merged("mix.module_guides", &guides_params(host, guides), &host.key(gesture)) {
-        app.ui.status = e.to_string();
+fn write_guides_merged(app: &mut dyn EditorHost, host: &Host, guides: &Guides, gesture: &str) {
+    if let Err(e) = app.command(host, "mix.module_guides", guides_params(host, guides), Some(gesture)) {
+        app.status(e);
     }
 }
 fn ceiling_points(c: &Ceiling) -> Value {
     if c.pts.is_empty() { Value::Null } else { json!(c.pts.iter().map(|p| [p.hz, p.db]).collect::<Vec<_>>()) }
 }
-fn set_ceiling(app: &mut SoundApp, cx: &Cx, c: &Ceiling, merged: bool) {
+fn set_ceiling(app: &mut dyn EditorHost, cx: &Cx, c: &Ceiling, merged: bool) {
     let p = json!({"track": cx.host.track.0, "module": cx.ins().id.0, "points": ceiling_points(c)});
-    let r = if merged {
-        app.engine.execute_merged("mix.module_ceiling", &p, &cx.host.key("ceiling")).map(|_| ()).map_err(|e| e.to_string())
-    } else {
-        app.run("mix.module_ceiling", p).map(|_| ())
-    };
+    let r = app.command(cx.host, "mix.module_ceiling", p, merged.then_some("ceiling"));
     if let Err(e) = r {
-        app.ui.status = e;
+        app.status(e);
     }
 }
 
 /// `addBandAt` (+ `addBandOfTypeAt`): Q 1, Stereo, 12 dB/oct, active, selected.
-fn add_band(app: &mut SoundApp, cx: &Cx, st: &mut Editor, kind: i32, hz: f64, gain: f64) -> Option<usize> {
+fn add_band(app: &mut dyn EditorHost, cx: &Cx, st: &mut Editor, kind: i32, hz: f64, gain: f64) -> Option<usize> {
     let slot = cx.first_free()?;
     let mut list = vec![
         (bp(slot, cq::F_FREQ), q::freq_to_knob(hz).clamp(0.0, 1.0)),
@@ -572,7 +566,7 @@ fn select(st: &mut Editor, slot: Option<usize>) {
     }
 }
 
-fn remove_band(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
+fn remove_band(app: &mut dyn EditorHost, cx: &Cx, st: &mut Editor, slot: usize) {
     params(app, cx, &[(bp(slot, cq::F_ON), q::ON_FREE as f32)]);
     if let Some(s) = st.sweeps.get_mut(slot) {
         *s = Sweep::default();
@@ -582,18 +576,18 @@ fn remove_band(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
     }
 }
 
-fn toggle_dyn(app: &mut SoundApp, cx: &Cx, slot: usize) {
+fn toggle_dyn(app: &mut dyn EditorHost, cx: &Cx, slot: usize) {
     let on = pv(cx.ins(), bp(slot, cq::F_DYN)) > 0.5;
     params(app, cx, &[(bp(slot, cq::F_DYN), if on { 0.0 } else { 1.0 })]);
 }
 
-fn toggle_solo(app: &mut SoundApp, cx: &Cx, slot: usize) {
+fn toggle_solo(app: &mut dyn EditorHost, cx: &Cx, slot: usize) {
     let cur = pv(cx.ins(), "solo").round() as usize;
     params(app, cx, &[("solo", if cur == slot + 1 { 0.0 } else { (slot + 1) as f32 })]);
 }
 
 /// `toggleSweep`: park a narrow +12 dB boost and solo it; again: turn it into a -6 dB cut.
-fn toggle_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
+fn toggle_sweep(app: &mut dyn EditorHost, cx: &Cx, st: &mut Editor, slot: usize) {
     let Some(b) = cx.band(slot) else { return };
     if !b.has_gain() {
         return;
@@ -634,12 +628,20 @@ fn guides_as_var(g: &Guides) -> Option<Value> {
 
 /// The extra block a CleanQ user preset carries (its ceiling's guides), as the editor's Save
 /// writes it, for a save from the narrow drawer.
-pub(crate) fn preset_extra(ctx: &egui::Context, track: soundcraft_model::TrackId, ins: &soundcraft_model::Insert) -> Option<(&'static str, Value)> {
+pub fn preset_extra(ctx: &egui::Context, track: soundcraft_model::TrackId, ins: &soundcraft_model::Insert) -> Option<(&'static str, Value)> {
     guides_as_var(&cc::state_of(ctx, track, ins).guides).map(|v| ("cleanq", v))
 }
 
 // ============================================================================ the editor
-fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) {
+/// The Learns: the host's, else the editor's own.
+fn learns<'a>(app: &'a mut dyn EditorHost, own: &'a mut cc::Learns) -> &'a mut cc::Learns {
+    match app.ceiling_learns() {
+        Some(l) => l,
+        None => own,
+    }
+}
+
+fn editor_ui(st: &mut Editor, app: &mut dyn EditorHost, ui: &mut Ui, host: &Host<'_>) {
     let ed = host.rect;
     let ins = host.ins;
     let track = host.track;
@@ -653,10 +655,10 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
         st.presets.extra_key = "cleanq";
         st.presets.category = "All".into();
     }
-    let streams = soundcraft_editors::chain_view::streams_for(ui, track, ins, crate::module_graphs::graph_kind(&ins.plugin), host.meters);
-    let readouts = host.meters.and_then(|m| m.modules.iter().find(|x| x.module == module)).map(soundcraft_editors::chain_view::live_values);
+    let streams = crate::chain_view::streams_for(ui, track, ins, crate::module_graphs::GraphKind::CleanQ, host.meters);
+    let readouts = host.meters.and_then(|m| m.modules.iter().find(|x| x.module == module)).map(crate::chain_view::live_values);
     let mut pending_paste = None;
-    if let Some((_, _, tab)) = app.ui.drawer_tab.take_if(|(t, m, _)| *t == track && *m == module) {
+    if let Some(tab) = app.take_script_tab(host) {
         if tab.trim_start().starts_with('{') {
             // `ui.mix.drawer {tab: <amorph-eq JSON>}`: Paste by command (scripts, Scout).
             pending_paste = Some(tab);
@@ -717,12 +719,13 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
             hold_peaks(&mut st.held_post, &s.post);
         }
         let analysis = host.meters.and_then(|m| m.analysis.iter().find(|(m, _)| *m == module)).map(|(_, a)| a);
-        app.ui.cq_learn.entry((track, module)).or_default();
-        cc::feed(app, ui, track, ins, analysis, host.sr as f32);
+        let ls = learns(app, &mut st.learns);
+        ls.entry((track, module)).or_default();
+        cc::feed(ls, ui, track, ins, analysis, host.sr as f32);
     }
     st.trace.clear();
-    if let Some(l) = app.ui.cq_learn.get(&(track, module)) {
-        st.trace.extend_from_slice(l.trace());
+    if let Some(t) = learns(app, &mut st.learns).get(&(track, module)).map(|l| l.trace().to_vec()) {
+        st.trace.extend_from_slice(&t);
     }
     prune_generated(app, &cx);
 
@@ -789,7 +792,7 @@ fn editor_ui(st: &mut Editor, app: &mut SoundApp, ui: &mut Ui, host: &Host<'_>) 
 
 /// What the preset browser asked: a recall's guides join its undo step (`loadPreset`: a preset
 /// that carries none leaves yours alone), Copy and Paste.
-fn apply_browser(app: &mut SoundApp, cx: &Cx, st: &mut Editor, ui: &Ui, out: presets::BrowserOut) {
+fn apply_browser(app: &mut dyn EditorHost, cx: &Cx, st: &mut Editor, ui: &Ui, out: presets::BrowserOut) {
     if let Some(extra) = out.recalled {
         if let Some(v) = extra {
             let guides = Guides::from_json(v.get("guides").unwrap_or(&Value::Null));
@@ -831,21 +834,21 @@ fn hold_peaks(held: &mut Vec<f32>, db: &[f32]) {
 }
 
 /// `pruneGenerated`: a slot Conform wrote that has since been freed is no longer Conform's.
-fn prune_generated(app: &mut SoundApp, cx: &Cx) {
+fn prune_generated(app: &mut dyn EditorHost, cx: &Cx) {
     if cx.ceil.generated.iter().any(|s| cx.bands.get(*s as usize).is_none_or(|b| b.on == q::ON_FREE)) {
         let mut s = (*cx.ceil).clone();
         s.generated.retain(|g| cx.bands.get(*g as usize).is_some_and(|b| b.on != q::ON_FREE));
         // Bookkeeping, not an edit (the C++ pushes no undo step): the plain, non-undoable
         // `mix.module_state`, so undoing the band's removal brings the list back with it.
         let b64 = soundcraft_model::b64::encode(&s.write());
-        if let Err(e) = app.run("mix.module_state", json!({"track": cx.host.track.0, "module": cx.ins().id.0, "state": b64})) {
-            app.ui.status = e;
+        if let Err(e) = app.command(cx.host, "mix.module_state", json!({"track": cx.host.track.0, "module": cx.ins().id.0, "state": b64}), None) {
+            app.status(e);
         }
     }
 }
 
 // ============================================================================ the top bar
-fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, bar: Rect) {
+fn top_bar(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor, bar: Rect) {
     let p = ui.painter().clone();
     paint_bar(&p, bar);
 
@@ -869,7 +872,7 @@ fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, bar: Rect)
     analyser_buttons(ui, st, analyser);
     take(BTN_GAP);
     let (ur, rr) = (take(26.0), take(26.0));
-    undo_redo(app, ui, ur, rr);
+    undo_redo(app, ui, cx.host, ur, rr);
     take(BTN_GAP);
     let (ab, abc) = (take(28.0), take(38.0));
     ab_buttons(app, ui, cx, st, ab, abc);
@@ -923,7 +926,7 @@ fn paint_cq_title(p: &egui::Painter, title: Rect) {
 }
 
 /// "+ Band": a bell at 1 kHz, selected.
-fn add_band_button(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, r: Rect) {
+fn add_band_button(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor, r: Rect) {
     if card_button(ui, r, "add", &PALETTE, Btn::new("+ Band"), Sense::click()).clicked() {
         add_band(app, cx, st, q::TYPE_BELL, 1000.0, 0.0);
     }
@@ -944,23 +947,27 @@ fn analyser_buttons(ui: &mut Ui, st: &mut Editor, r: [Rect; 3]) {
 }
 
 /// Undo and Redo (the DAW's: the VST's undo is the session's).
-fn undo_redo(app: &mut SoundApp, ui: &mut Ui, ur: Rect, rr: Rect) {
+fn undo_redo(app: &mut dyn EditorHost, ui: &mut Ui, host: &Host, ur: Rect, rr: Rect) {
+    if !app.has_undo() {
+        // a plug-in host: undo is the host's own
+        return;
+    }
     let pal = &PALETTE;
     let p = ui.painter().clone();
     let u = card_button(ui, ur, "undo", pal, Btn::new("").edge(Edge::Left), Sense::click());
     turn_arrow(&p, ur, false, ink_of(pal, &u, false));
     if u.clicked() {
-        let _ = app.run("edit.undo", json!({}));
+        let _ = app.command(host, "edit.undo", json!({}), None);
     }
     let rd = card_button(ui, rr, "redo", pal, Btn::new("").edge(Edge::Right), Sense::click());
     turn_arrow(&p, rr, true, ink_of(pal, &rd, false));
     if rd.clicked() {
-        let _ = app.run("edit.redo", json!({}));
+        let _ = app.command(host, "edit.redo", json!({}), None);
     }
 }
 
 /// A / A->B: the editor's two snapshots (`toggleAb`, `copyAbToOther`).
-fn ab_buttons(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, ab: Rect, abr: Rect) {
+fn ab_buttons(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor, ab: Rect, abr: Rect) {
     let pal = &PALETTE;
     let p = ui.painter().clone();
     if card_button(ui, ab, "ab", pal, Btn::new(if st.on_b { "B" } else { "A" }).on(true).edge(Edge::Left), Sense::click()).clicked() {
@@ -987,17 +994,20 @@ fn ab_buttons(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, ab: Rec
 }
 
 /// The drawer's fold (the DAW's, not the VST's).
-fn fold_button(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, fold: Rect) {
+fn fold_button(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, fold: Rect) {
+    if !app.can_close() {
+        return;
+    }
     let fresp = ui.interact(fold, ui.id().with("cqw-fold"), Sense::click());
     fresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Fold the drawer"));
     cross(ui.painter(), fold.center(), 4.0, if fresp.hovered() { TEXT_BRIGHT } else { TEXT_FAINT });
     if fresp.clicked() {
-        app.ui.drawers.remove(&cx.host.track);
+        app.close_editor(cx.host);
     }
 }
 
 /// Byp: the engine's bypass.
-fn bypass_button(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, r: Rect) {
+fn bypass_button(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, r: Rect) {
     let byp = pv(cx.ins(), "bypass") > 0.5;
     if card_button(ui, r, "byp", &PALETTE, Btn::new("Byp").on(byp).warn(), Sense::click()).clicked() {
         params(app, cx, &[("bypass", if byp { 0.0 } else { 1.0 })]);
@@ -1005,7 +1015,7 @@ fn bypass_button(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, r: Rect) {
 }
 
 /// The polarity (a slashed O).
-fn invert_button(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, r: Rect) {
+fn invert_button(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, r: Rect) {
     let inv = pv(cx.ins(), "invert") > 0.5;
     if card_button(ui, r, "inv", &PALETTE, Btn::new("\u{00D8}").on(inv).warn(), Sense::click()).clicked() {
         params(app, cx, &[("invert", if inv { 0.0 } else { 1.0 })]);
@@ -1013,7 +1023,7 @@ fn invert_button(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, r: Rect) {
 }
 
 /// Auto: the auto gain.
-fn auto_button(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, r: Rect) {
+fn auto_button(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, r: Rect) {
     let auto = pv(cx.ins(), "autoGain") > 0.5;
     if card_button(ui, r, "auto", &PALETTE, Btn::new("Auto").on(auto), Sense::click()).clicked() {
         params(app, cx, &[("autoGain", if auto { 0.0 } else { 1.0 })]);
@@ -1021,7 +1031,7 @@ fn auto_button(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, r: Rect) {
 }
 
 /// The Out box: border, OUT, the slider (a drag is one undo step), the readout.
-fn out_box(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, out_box: Rect) {
+fn out_box(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, out_box: Rect) {
     let p = ui.painter().clone();
     p.rect_filled(out_box, CornerRadius::same(5), PANEL);
     p.rect_stroke(out_box, CornerRadius::same(5), Stroke::new(1.0, BORDER), StrokeKind::Inside);
@@ -1043,7 +1053,7 @@ fn out_box(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, out_box: Rect) {
 }
 
 /// Copy | Paste | Clear (the Amorph-format clipboard, and every band freed).
-fn clipboard_buttons(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, r: [Rect; 3]) {
+fn clipboard_buttons(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor, r: [Rect; 3]) {
     let pal = &PALETTE;
     // Laid out right to left in the full bar: Clear, Paste, Copy.
     let clear = card_button(ui, r[2], "clear", pal, Btn::new("Clear").edge(Edge::Right), Sense::click());
@@ -1069,7 +1079,7 @@ fn clipboard_buttons(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, 
 const PRESETS_LABEL: &str = "Presets    ";
 
 /// "Presets" with its triangle opens FireStation's preset browser over the editor.
-fn presets_button(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, pr: Rect) {
+fn presets_button(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor, pr: Rect) {
     let presp = card_button(ui, pr, "presets", &PALETTE, Btn::new(PRESETS_LABEL), Sense::click());
     tri_down(ui.painter(), pos2(pr.right() - 12.0, pr.center().y), ink_of(&PALETTE, &presp, false));
     if presp.clicked() {
@@ -1078,7 +1088,7 @@ fn presets_button(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, pr:
 }
 
 // ============================================================================ graph edge buttons
-fn graph_edges(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
+fn graph_edges(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
     let pal = &PALETTE;
     let g = cx.graph;
     let h = 18.0;
@@ -1252,7 +1262,7 @@ fn overlays(ui: &mut Ui, cx: &Cx, st: &mut Editor, ed: Rect, auto_db: Option<f32
 }
 
 // ============================================================================ keyPressed
-fn keys(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
+fn keys(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
     if ui.ctx().egui_wants_keyboard_input() {
         return;
     }
@@ -1281,6 +1291,3 @@ fn keys(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

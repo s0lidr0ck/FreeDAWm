@@ -30,7 +30,7 @@ pub(super) fn layout(st: &Editor, ed: Rect) -> (Rect, Rect, Option<Rect>) {
 
 /// The top bar on two rows: CLEANQ, + Band ... Presets, the fold; then Undo / Redo, A / A->B,
 /// the polarity and Byp.
-pub(super) fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, bar: Rect) {
+pub(super) fn top_bar(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor, bar: Rect) {
     let p = ui.painter().clone();
     paint_bar(&p, bar);
     let (x0, x1) = (bar.left() + SIDE, bar.right() - SIDE);
@@ -46,7 +46,7 @@ pub(super) fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor,
     fold_button(app, ui, cx, fold);
 
     let y2 = y1 + BTN_H + 6.0;
-    undo_redo(app, ui, at(x0, y2, 26.0), at(x0 + 26.0, y2, 26.0));
+    undo_redo(app, ui, cx.host, at(x0, y2, 26.0), at(x0 + 26.0, y2, 26.0));
     let ab_x = ((x0 + x1) / 2.0 - (28.0 + 38.0) / 2.0).round();
     ab_buttons(app, ui, cx, st, at(ab_x, y2, 28.0), at(ab_x + 28.0, y2, 38.0));
     let bw = pref_w(ui, "Byp", 18.0);
@@ -57,7 +57,7 @@ pub(super) fn top_bar(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor,
 
 /// Everything under the graph: the Ceiling strip (while open), the bands and their card (or the
 /// guide being written), and More. Records the editor's height.
-pub(super) fn under_graph(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, strip: Option<Rect>) {
+pub(super) fn under_graph(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor, strip: Option<Rect>) {
     let ed = cx.host.rect;
     let x0 = ed.left() + SIDE;
     let w = ed.width() - 2.0 * SIDE;

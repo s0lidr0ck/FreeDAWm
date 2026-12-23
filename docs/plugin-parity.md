@@ -71,8 +71,9 @@ Infrastructure that came with the ports:
   its measured frequency response, computed off the UI thread, cached, and asked for at most once
   per 100 ms per module.
 - **Editors** (2026-10-20): each of the 18 FireStation modules opens, in the Mix window, a wide
-  drawer translated from its JUCE editor (`crates/ui-egui/src/editors/`, on the kit in
-  `editor_kit/`): the VST's size and palette, every gesture, the preset browser with favourites,
+  drawer translated from its JUCE editor (`crates/editors/src/editors/`, on the kit in
+  `crates/editors/src/editor_kit/`, drawn against the `EditorHost` trait so the same editor runs
+  in a plug-in; the app's side is `crates/ui-egui/src/editor_kit/app_host.rs`): the VST's size and palette, every gesture, the preset browser with favourites,
   Copy / Paste of FireStation preset text, the editor's own Undo and A/B, the dirty star, the
   tooltips, and the live meters the editors read (`Analysis::live`). Interaction inventories:
   `docs/superpowers/editors/`. The narrow generic drawer stays behind `ui.mix.wide_editors`.

@@ -96,7 +96,7 @@ fn num(o: &Value, keys: &[&str], fallback: f64) -> Option<f64> {
 }
 
 /// Paste: FireStation preset text first, else the Amorph text (`amorph::parse` + `loadAmorphText`).
-pub(super) fn paste_text(app: &mut SoundApp, cx: &Cx, st: &mut Editor, text: &str) {
+pub(super) fn paste_text(app: &mut dyn EditorHost, cx: &Cx, st: &mut Editor, text: &str) {
     let info = cx.host.info;
     // FireStation's own preset text first -- unless it is plainly the Amorph text (its `bands` /
     // `markers` arrays), which the FireStation reader would take as an empty preset.
@@ -116,7 +116,7 @@ pub(super) fn paste_text(app: &mut SoundApp, cx: &Cx, st: &mut Editor, text: &st
     st.message = Some((msg, 0.0));
 }
 
-fn load_amorph(app: &mut SoundApp, cx: &Cx, st: &mut Editor, text: &str) -> Result<String, String> {
+fn load_amorph(app: &mut dyn EditorHost, cx: &Cx, st: &mut Editor, text: &str) -> Result<String, String> {
     let json: Value = serde_json::from_str(&extract_json(text)).map_err(|_| "Not a preset: not JSON".to_string())?;
     if !json.is_object() {
         return Err("Not a preset: not JSON".into());
@@ -265,7 +265,7 @@ fn load_amorph(app: &mut SoundApp, cx: &Cx, st: &mut Editor, text: &str) -> Resu
 }
 
 // ============================================================================ file drop
-pub(super) fn file_drop(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, ed: Rect) {
+pub(super) fn file_drop(app: &mut dyn EditorHost, ui: &mut Ui, cx: &Cx, st: &mut Editor, ed: Rect) {
     let (hovering, dropped, pointer) = ui.input(|i| {
         (
             i.raw.hovered_files.iter().any(|f| f.path.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")))),
