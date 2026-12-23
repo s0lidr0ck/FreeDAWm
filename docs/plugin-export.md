@@ -196,10 +196,10 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   | CleanQ | its ceiling, edited in its editor (session state) | works from the ceiling in the plug-in's state (saved in the blob); the editor will set it |
   | Amp | impulse responses chosen in the app | two of the app's IRs compiled in (see below); the editor's Load IR… loads a file per amp |
   | Burley, Steeple | — | everything (sounds come from code) |
-  | Cicada | a user wavetable drawn in its editor (`set_asset`, prepared) | its thirteen built-in banks (made in code); no user table yet |
-  | Lift | the sample (`set_sample`, session audio) | **silent**: no sample can be loaded until the editor offers a file |
-  | Pantry | the instrument's samples (`set_asset`, session audio or library) | **silent**, as Lift |
-  | Juke | pad samples (`set_asset` `p{pad}.v{layer}.r{robin}`): imported files, or the app's rendered starter kits (`soundcraft-engine`'s `juke_kits`, rendered from Juke's own synth voices into session audio) | its synthesized voices on every pad (the defaults); samples and the rendered kits not yet. |
+  | Cicada | a user wavetable drawn in its editor (`set_asset`, prepared) | its thirteen built-in banks, or a user table imported from a file in its window (fixed frames) |
+  | Lift | the sample (`set_sample`, session audio) | the sample loaded from a file in its window (silent until one is) |
+  | Pantry | the instrument's samples (`set_asset`, session audio or library) | samples loaded from files named by note and velocity (silent until then) |
+  | Juke | pad samples (`set_asset` `p{pad}.v{layer}.r{robin}`): imported files, or the app's rendered starter kits (`soundcraft-engine`'s `juke_kits`, rendered from Juke's own synth voices into session audio) | its synthesized voices on every pad; pad samples loaded from files in its window; the rendered starter kits not yet (rendered in `soundcraft-engine`). |
   | VST3 instruments | controllers and pitch bend (the app's MIDI) | notes only (no `IMidiMapping`); CLAP takes them all |
 
   Making instances of one plug-in file share a link group (chosen by a parameter, through a
@@ -275,9 +275,22 @@ without the app's engine, playback, networking or ML); everything that touches i
   edit. The paths are kept in the state (an `FDAS` section after the `FDUI` trailer; older
   states load) and loaded again on restore and on every activation; a missing file keeps its
   path and the built-in cabinet plays.
-- **Not in the plug-in (yet)**: editor actions that need a FreeDAWm session, sample loading
-  for Lift and Pantry, and the editor size/scale are not saved (the host's scale is applied on
-  open).
+- **Instruments**: the six (Burley, Steeple, Cicada, Lift, Pantry, Juke) open their FreeDAWm
+  windows (`soundcraft_editors::instruments`, drawn against `InstrumentHost`; sizes from
+  `instruments::size`). Their parameter edits are gestures as above. A sample (Lift, key
+  `sample`, handed with `set_sample`), notes named by note and velocity (Pantry: `Piano C3
+  v95.wav`, `060_C3_v095_rr1.wav`, as FreeDAWm's Import reads them), a pad cell's sample (Juke,
+  `p{pad}.v{layer}.r{robin}`) or a user wavetable (Cicada: fixed frames, the size from a `clm`
+  chunk or guessed) is picked in the window or dropped on it, decoded on a thread of its own
+  (`src/assets.rs`, `soundcraft-audio-io`) and goes the same way as Amp's IRs
+  (`Shared::set_user_asset`, the `FDAS` paths, restore and activation; a cleared slot is emptied
+  in the engine). Samples play at their own rate. Drag-and-drop works where the plug-in window
+  delivers dropped files (`soundcraft-plugin-window` does not yet on any OS, so for now: file
+  pick). Not in the plug-in: the modulation matrix and macros (the synths play without them),
+  Juke's step sequencer, kit folders, drum-take import, starter/recorded kits and kit presets,
+  Lift's recording from a selection and sample edits, Pantry's Library save/load.
+- **Not in the plug-in (yet)**: editor actions that need a FreeDAWm session, and the editor
+  size/scale are not saved (the host's scale is applied on open).
 
 ## Tests
 

@@ -14,11 +14,12 @@
 //! with the old value, the rest with the new one (sample-accurate automation).
 
 use crate::Export;
+use crate::assets::{self, Loaded};
 use soundcraft_dsp::analysis::Analysis;
 use soundcraft_dsp::{MidiOut, MidiOutEvent, ParamInfo, Plugin, PluginInfo, SampleSource, Taper, Transport, Unit};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Most channels on a main or sidechain bus (mono or stereo).
 pub const MAX_CHANNELS: usize = 2;
@@ -68,8 +69,9 @@ pub struct UiMemory {
 /// swapped in by the audio thread before its next block.
 #[derive(Default)]
 struct UserAssets {
-    /// Waiting for the audio thread (it reads them, never drops them).
-    pending: Vec<(String, Arc<dyn SampleSource>)>,
+    /// Waiting for the audio thread (it reads them, never drops them). `None` empties an
+    /// instrument's slot (a cleared sample).
+    pending: Vec<(String, Option<Arc<dyn SampleSource>>)>,
     /// What the engine was last handed, per key, and every asset it was handed since the last
     /// activation: kept alive here, so the audio thread never frees one.
     current: BTreeMap<String, Arc<dyn SampleSource>>,
@@ -291,6 +293,13 @@ pub struct Shared {
     /// Loaded files for the engine (see [`UserAssets`]); `assets_fresh` while some wait.
     user_assets: Mutex<UserAssets>,
     assets_fresh: AtomicBool,
+    /// An instrument's loaded samples by key, with what its window shows of them.
+    loaded: Mutex<BTreeMap<String, Loaded>>,
+    /// What the last background load said (for the editor), and loads still running.
+    load_note: Mutex<Option<String>>,
+    loading: AtomicUsize,
+    /// This instance (for the loader threads).
+    me: Weak<Shared>,
     /// Edits from the editor for the host (CLAP output events).
     pub edits: EditQueue,
     /// The engine's own state (`Plugin::save_state` / `load_state`; empty: the engine's
@@ -326,7 +335,7 @@ impl Shared {
             true => soundcraft_dsp::create(export.id)?.extra_outputs().into_iter().take(MAX_EXTRA_OUTPUTS).collect(),
             false => Box::default(),
         };
-        Some(Arc::new(Shared {
+        Some(Arc::new_cyclic(|me| Shared {
             export,
             info,
             values: info.params.iter().map(|p| AtomicU32::new(p.default.to_bits())).collect(),
@@ -343,6 +352,10 @@ impl Shared {
             ui: Mutex::new(UiMemory::default()),
             user_assets: Mutex::new(UserAssets::default()),
             assets_fresh: AtomicBool::new(false),
+            loaded: Mutex::new(BTreeMap::new()),
+            load_note: Mutex::new(None),
+            loading: AtomicUsize::new(0),
+            me: me.clone(),
             edits: EditQueue::new(4096),
             engine_state: Mutex::new(Vec::new()),
             prepared: Mutex::new(Prepared::default()),
@@ -683,12 +696,8 @@ impl Shared {
             push_long(&mut out, k.as_bytes());
             out.extend_from_slice(&v.to_le_bytes());
         }
-        out.extend_from_slice(ASSETS_MAGIC);
-        out.extend_from_slice(&u32::try_from(ui.assets.len()).unwrap_or(0).to_le_bytes());
-        for (k, path) in &ui.assets {
-            push_long(&mut out, k.as_bytes());
-            push_long(&mut out, path.as_bytes());
-        }
+        let files: Vec<(String, String)> = ui.assets.into_iter().collect();
+        out.extend_from_slice(&assets::encode_paths(&files));
         out
     }
 
@@ -698,10 +707,16 @@ impl Shared {
     /// that cannot be read or decoded changes nothing.
     pub fn set_user_asset(&self, key: &str, path: Option<&str>) -> Result<(), String> {
         let rate = f64::from(self.sample_rate());
-        let asset = match path {
-            Some(p) => Some(crate::irs::user_asset(key, p, rate)?),
-            None if self.export.id == "fs_amp" => crate::irs::amp_assets(rate).into_iter().find(|(k, _)| *k == key).map(|(_, a)| a),
-            None => None,
+        let instrument = self.info.is_instrument;
+        // An instrument's samples and user wavetable (see `crate::assets`): rate-independent.
+        let (asset, shown) = match path {
+            Some(p) if instrument => {
+                let l = assets::load(key, p)?;
+                (Some(Arc::clone(&l.asset)), Some(l))
+            }
+            Some(p) => (Some(crate::irs::user_asset(key, p, rate)?), None),
+            None if self.export.id == "fs_amp" => (crate::irs::amp_assets(rate).into_iter().find(|(k, _)| *k == key).map(|(_, a)| a), None),
+            None => (None, None),
         };
         self.edit_ui_memory(|m| match path {
             Some(p) => {
@@ -711,7 +726,19 @@ impl Shared {
                 m.assets.remove(key);
             }
         });
-        if let Some(a) = asset {
+        if instrument {
+            let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+            match shown {
+                Some(l) => {
+                    loaded.insert(key.to_string(), l);
+                }
+                None => {
+                    loaded.remove(key);
+                }
+            }
+        }
+        // A cleared instrument slot is emptied in the engine too.
+        if asset.is_some() || instrument {
             let mut u = self.user_assets.lock().unwrap_or_else(PoisonError::into_inner);
             if !self.assets_fresh.load(Ordering::Acquire) {
                 u.pending.clear();
@@ -719,13 +746,85 @@ impl Shared {
             // What no engine holds any more is freed here, on this thread.
             u.retired.retain(|a| Arc::strong_count(a) > 1);
             u.pending.retain(|(k, _)| k != key);
-            u.pending.push((key.to_string(), Arc::clone(&a)));
-            if let Some(old) = u.current.insert(key.to_string(), a) {
+            u.pending.push((key.to_string(), asset.clone()));
+            let old = match asset {
+                Some(a) => u.current.insert(key.to_string(), a),
+                None => u.current.remove(key),
+            };
+            if let Some(old) = old {
                 u.retired.push(old);
             }
             self.assets_fresh.store(true, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Frees the assets no engine holds any more (the editor calls it from its frames; never
+    /// waits).
+    pub fn collect_released(&self) {
+        if let Ok(mut u) = self.user_assets.try_lock() {
+            u.retired.retain(|a| Arc::strong_count(a) > 1);
+        }
+    }
+
+    /// An instrument's loaded samples now, by key (what its window shows).
+    pub fn held_assets(&self) -> BTreeMap<String, Loaded> {
+        self.loaded.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The files the engine works from, by key (saved with the state).
+    pub fn asset_paths(&self) -> Vec<(String, String)> {
+        self.ui_memory().assets.into_iter().collect()
+    }
+
+    /// Loads each `(key, path)` with [`Shared::set_user_asset`] on a thread of its own (off
+    /// the UI and audio threads); what went wrong is kept for the editor
+    /// ([`Shared::take_load_note`]). `done` runs on that thread for each file loaded.
+    pub fn load_files(&self, items: Vec<(String, String)>, done: Option<Box<dyn Fn(&str) + Send>>) {
+        let Some(me) = self.me.upgrade() else { return };
+        if items.is_empty() {
+            return;
+        }
+        me.loading.fetch_add(1, Ordering::AcqRel);
+        let spawned = std::thread::Builder::new().name("plugin-sample-load".into()).spawn({
+            let me = Arc::clone(&me);
+            move || {
+                let mut failed = Vec::new();
+                let n = items.len();
+                for (key, path) in items {
+                    match me.set_user_asset(&key, Some(&path)) {
+                        Ok(()) => {
+                            if let Some(d) = &done {
+                                d(&key);
+                            }
+                        }
+                        Err(e) => failed.push(e),
+                    }
+                }
+                let note = match failed.first() {
+                    Some(e) if failed.len() == 1 => e.clone(),
+                    Some(e) => format!("{e} (and {} more not loaded)", failed.len() - 1),
+                    None if n == 1 => String::new(),
+                    None => format!("Loaded {n} samples"),
+                };
+                *me.load_note.lock().unwrap_or_else(PoisonError::into_inner) = (!note.is_empty()).then_some(note);
+                me.loading.fetch_sub(1, Ordering::AcqRel);
+            }
+        });
+        if spawned.is_err() {
+            me.loading.fetch_sub(1, Ordering::AcqRel);
+            *me.load_note.lock().unwrap_or_else(PoisonError::into_inner) = Some("The file could not be loaded (no thread)".into());
+        }
+    }
+
+    /// Whether files are still loading.
+    pub fn is_loading(&self) -> bool {
+        self.loading.load(Ordering::Acquire) > 0
+    }
+
+    /// What the last background load said, once.
+    pub fn take_load_note(&self) -> Option<String> {
+        self.load_note.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     /// Restores a [`Shared::save_state`] blob: every parameter it names (unknown ones are
@@ -775,6 +874,10 @@ impl Shared {
         for (i, v) in values.into_iter().enumerate() {
             self.store(i, v);
         }
+        // An instrument's samples the new state does not name are let go of.
+        for key in self.held_assets().into_keys().filter(|k| !files.contains_key(k)) {
+            let _ = self.set_user_asset(&key, None);
+        }
         // The files the state names, made ready again (a missing one keeps its path, so it
         // loads once the file is back, and the built-in plays meanwhile).
         for (key, path) in &files {
@@ -787,6 +890,16 @@ impl Shared {
         self.set_engine_state(engine_state.clone());
         self.generation.fetch_add(1, Ordering::Release);
         Some(engine_state)
+    }
+}
+
+/// Hands asset `key` to the engine: Lift's one sample ([`assets::SAMPLE`]) by `set_sample`,
+/// every other by `set_asset`. The shared store keeps each one alive, so nothing is freed here.
+fn hand_asset(dsp: &mut dyn Plugin, key: &str, a: Option<Arc<dyn SampleSource>>) {
+    if key == assets::SAMPLE {
+        dsp.set_sample(a);
+    } else {
+        dsp.set_asset(key, a);
     }
 }
 
@@ -998,6 +1111,8 @@ impl Engine {
         // made ready again at this rate (the old engine is gone: nothing it held is in use).
         {
             let mut u = self.shared.user_assets.lock().unwrap_or_else(PoisonError::into_inner);
+            // An instrument's samples do not depend on the rate: the ones made are kept.
+            let made = std::mem::take(&mut u.current);
             *u = UserAssets::default();
             self.shared.assets_fresh.store(false, Ordering::Release);
             if self.shared.export.id == "fs_amp" {
@@ -1007,11 +1122,17 @@ impl Engine {
                 }
             }
             for (key, path) in self.shared.ui_memory().assets {
-                if let Ok(a) = crate::irs::user_asset(&key, &path, f64::from(sr as f32)) {
-                    dsp.set_asset(&key, Some(Arc::clone(&a)));
+                let a = match made.get(&key) {
+                    Some(a) if self.shared.info.is_instrument => Ok(Arc::clone(a)),
+                    _ if self.shared.info.is_instrument => assets::load(&key, &path).map(|l| l.asset),
+                    _ => crate::irs::user_asset(&key, &path, f64::from(sr as f32)),
+                };
+                if let Ok(a) = a {
+                    hand_asset(dsp.as_mut(), &key, Some(Arc::clone(&a)));
                     u.current.insert(key, a);
                 }
             }
+            drop(made);
         }
         // The engine's own state (CleanQ, CopyQ): its `load_state` also takes in what
         // `set_prepared_state` would, so a pending hand-over is done with.
@@ -1176,7 +1297,7 @@ impl Engine {
             && let Ok(u) = self.shared.user_assets.try_lock()
         {
             for (key, a) in &u.pending {
-                dsp.set_asset(key, Some(Arc::clone(a)));
+                hand_asset(dsp.as_mut(), key, a.clone());
             }
             self.shared.assets_fresh.store(false, Ordering::Release);
         }

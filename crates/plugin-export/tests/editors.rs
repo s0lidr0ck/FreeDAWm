@@ -8,7 +8,12 @@
 //! - a host-side parameter change (automation) redraws the dial, and changing it back restores
 //!   the picture;
 //! - 20 open/close cycles in each host, two editors open at once, and the plug-ins without an
-//!   editor offer none (the host's generic editor).
+//!   editor offer none (the host's generic editor);
+//! - the six instruments open their FreeDAWm windows in both hosts; a drag on a control reaches
+//!   the host as one gesture and the notes that follow play bit-identical to the engine with the
+//!   new value; a state that names sample files (Lift's sample, a Juke pad, Pantry's notes,
+//!   Cicada's wavetable) loads them again, and the instrument then plays bit-identical to the
+//!   engine given the same samples.
 //!
 //! Needs an X server (or `Xvfb` on `PATH`) and a Vulkan or GL driver (Mesa's lavapipe/llvmpipe
 //! is enough). Without an X server it says so and exits 0.
@@ -600,6 +605,282 @@ mod linux {
         panic!("{}: no dial in the open editor", e.id);
     }
 
+    const INSTRUMENTS: [&str; 6] = ["subtractive_synth", "fm_synth", "wavetable_synth", "sampler", "multisampler", "juke"];
+
+    /// A decaying stereo tone as a 48 kHz WAV called `name` (in the test's folder); its path.
+    fn tone(name: &str, freq: f32) -> String {
+        let n = 24_000;
+        let one: Vec<f32> = (0..n).map(|i| 0.5 * (std::f32::consts::TAU * freq * i as f32 / 48_000.0).sin() * (1.0 - i as f32 / n as f32)).collect();
+        let buf = soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![one.clone(), one] };
+        let opts = soundcraft_audio_io::EncodeOptions {
+            format: soundcraft_audio_io::FileFormat::Wav,
+            bit_depth: soundcraft_audio_io::BitDepth::Float32,
+            dither: false,
+            bwf: None,
+            bitrate_kbps: 0,
+        };
+        let dir = installed().0.parent().unwrap().join("samples");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, soundcraft_audio_io::encode(&buf, &opts).unwrap()).unwrap();
+        path.display().to_string()
+    }
+
+    /// The audio after one silent block, with the instrument's notes (shifted past that block),
+    /// from the host, and from the engine with `changes` from that block on and `prepare` run
+    /// on it first (samples handed over).
+    fn after_one_block(
+        p: &mut dyn Plugin,
+        e: &Export,
+        changes: &[(&'static str, f32)],
+        prepare: &dyn Fn(&mut dyn Plugin),
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        after_blocks(p, e, 1, changes, prepare)
+    }
+
+    /// As [`after_one_block`], after `lead` silent blocks (what the host's instance ran before).
+    fn after_blocks(
+        p: &mut dyn Plugin,
+        e: &Export,
+        lead: usize,
+        changes: &[(&'static str, f32)],
+        prepare: &dyn Fn(&mut dyn Plugin),
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let notes = melody(e);
+        let input = vec![vec![0.0f32; FRAMES]; 2];
+        let got = run_host(p, &input, None, &[], &notes);
+        let pad = lead * BLOCK;
+        let shifted: Vec<Note> = notes.iter().map(|(at, m)| (at + pad, *m)).collect();
+        let padded = vec![vec![0.0f32; FRAMES + pad]; 2];
+        let mut d = reference(e, 2, &[]);
+        prepare(d.as_mut());
+        let cs: Vec<Change> = changes.iter().map(|(param, value)| Change { at: pad, param, value: *value }).collect();
+        let want = run_reference(d.as_mut(), false, &padded, None, &cs, &shifted).into_iter().map(|c| c[pad..].to_vec()).collect();
+        (got, want)
+    }
+
+    /// The sample an instrument plays in the tests (Lift's, Juke's first pad, a Pantry note,
+    /// Cicada's user table): its key, its file, and the parameters a load sets with it.
+    fn content(id: &str) -> Option<(&'static str, String, Vec<(&'static str, f32)>)> {
+        match id {
+            "sampler" => Some((soundcraft_plugin_export::assets::SAMPLE, tone("Kick.wav", 90.0), vec![])),
+            "juke" => Some(("p1.v1.r1", tone("Kick.wav", 90.0), vec![("p1_source", 0.0)])),
+            "multisampler" => Some(("n60.v100.r1", tone("Keys C3 v100.wav", 130.81), vec![])),
+            "wavetable_synth" => Some((soundcraft_dsp::PREPARED_ASSET_KEY, tone("Table.wav", 187.5), vec![])),
+            _ => None,
+        }
+    }
+
+    /// Hands `id`'s test sample (see [`content`]) to a reference engine, as the plug-in does.
+    fn prepare(id: &str, d: &mut dyn Plugin) {
+        let Some((key, path, params)) = content(id) else { return };
+        let asset: std::sync::Arc<dyn soundcraft_dsp::SampleSource> = if key == soundcraft_dsp::PREPARED_ASSET_KEY {
+            soundcraft_plugin_export::assets::wavetable(&path).unwrap()
+        } else {
+            std::sync::Arc::new(soundcraft_plugin_export::assets::decode(&path).unwrap())
+        };
+        if key == soundcraft_plugin_export::assets::SAMPLE {
+            d.set_sample(Some(asset));
+        } else {
+            d.set_asset(key, Some(asset));
+        }
+        for (k, v) in &params {
+            d.set_param(k, *v);
+        }
+    }
+
+    /// A host's instance of `e` given `content(e.id)` (Cicada keeps its built-in tables for the
+    /// drags): through a state naming the file, as a reopened project gives it.
+    fn with_content(host: Host, e: &Export) -> Box<dyn Plugin> {
+        let mut p = host_plugin(host, e);
+        let Some((key, path, params)) = content(e.id).filter(|c| c.0 != soundcraft_dsp::PREPARED_ASSET_KEY) else { return p };
+        for (k, v) in &params {
+            assert!(p.set_param(&host_param(k), *v));
+        }
+        p.set_transport(&transport());
+        p.process(&mut vec![vec![0.0f32; BLOCK]; 2], BLOCK);
+        let blob = with_files(p.save_state().expect("state"), &soundcraft_plugin_export::assets::encode_paths(&[(key.to_string(), path)]));
+        assert!(p.load_state(&blob), "{}: the state with its file was refused", e.id);
+        // The file loads on a thread of its own.
+        pause(400);
+        p
+    }
+
+    fn instruments_in_both_hosts(x: &X) {
+        let only = std::env::var("EDITOR_TEST_ONLY").unwrap_or_default();
+        for id in INSTRUMENTS.into_iter().filter(|id| only.is_empty() || only.split(',').any(|o| o == *id)) {
+            let e = export(id);
+            assert!(editor::has_editor(id), "{id}: no editor");
+            let (w, h) = expected_size(e);
+            // Lift, Pantry and Juke play their samples (silent without one): the same loaded
+            // through the state's files section, and handed to the engine the test compares with.
+            // The silent blocks the host's instance ran before the notes (one more to load a file).
+            let lead = if content(id).is_some_and(|c| c.0 != soundcraft_dsp::PREPARED_ASSET_KEY) { 2 } else { 1 };
+            let prep = |d: &mut dyn Plugin| {
+                if id != "wavetable_synth" {
+                    prepare(id, d);
+                }
+            };
+            let mut found: Option<(i32, i32)> = None;
+            let mut pictures = Vec::new();
+            for host in [Host::Vst3, Host::Clap] {
+                let what = format!("{id} via {}", host.name());
+                let mut tried = 0;
+                'scan: for fy in [0.3f32, 0.4, 0.5, 0.6, 0.7, 0.2, 0.8] {
+                    for fx in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] {
+                        let at = found.unwrap_or(((w as f32 * fx) as i32, (h as f32 * fy) as i32));
+                        tried += 1;
+                        let mut p = with_content(host, e);
+                        p.set_transport(&transport());
+                        p.process(&mut vec![vec![0.0f32; BLOCK]; 2], BLOCK);
+                        let mut ed = p.editor().unwrap_or_else(|| panic!("{what}: no editor"));
+                        ed.open().unwrap_or_else(|err| panic!("{what}: open: {err}"));
+                        let first = drawn(ed.as_mut(), &what);
+                        assert_eq!((first.0, first.1), (w, h), "{what}: the window is the window's size");
+                        let win = window(x, e);
+                        drag(x, ed.as_mut(), win, at, false);
+                        let mut g = ed.take_gestures();
+                        // CLAP reports the editor's gestures from `process`; run the notes.
+                        let (got, want_with) = match one_gesture(&g) {
+                            Some((host_id, last)) => {
+                                let param = dsp_param(e, &host_id);
+                                let (got, want) = after_blocks(p.as_mut(), e, lead, &[(param, last)], &prep);
+                                (got, Some((param, last, want)))
+                            }
+                            None => {
+                                let (got, _) = after_blocks(p.as_mut(), e, lead, &[], &prep);
+                                g.extend(ed.take_gestures());
+                                match one_gesture(&g) {
+                                    Some((host_id, last)) => {
+                                        let param = dsp_param(e, &host_id);
+                                        let (_, want) = {
+                                            let mut q = with_content(host, e);
+                                            after_blocks(q.as_mut(), e, lead, &[(param, last)], &prep)
+                                        };
+                                        (got, Some((param, last, want)))
+                                    }
+                                    None => (got, None),
+                                }
+                            }
+                        };
+                        ed.close();
+                        pump(ed.as_mut(), 30);
+                        let Some((param, last, want)) = want_with else {
+                            assert!(found.is_none(), "{what}: the drag at {at:?} found no control in this host");
+                            continue;
+                        };
+                        let (_, plain) = {
+                            let mut q = with_content(host, e);
+                            after_blocks(q.as_mut(), e, lead, &[], &prep)
+                        };
+                        if want == plain {
+                            assert!(found.is_none(), "{what}: {param} is not audible here");
+                            eprintln!("{what}: {param} at {at:?} is not audible with the defaults; looking on");
+                            continue;
+                        }
+                        assert!(got == want, "{what}: the audio is not bit-identical to the engine with {param} = {last}");
+                        eprintln!("{what}: drag at {at:?} → {param} = {last}, the notes play bit-identical");
+                        found = Some(at);
+                        pictures.push(first);
+                        break 'scan;
+                    }
+                }
+                assert!(found.is_some(), "{what}: no control found in {tried} drags");
+                assert!(x.editor_windows(e.name).is_empty(), "{what}: the window outlived close");
+            }
+            if let [v, c] = pictures.as_slice() {
+                let d = differ(v, c, w as i32 / 2, h as i32 / 2, w.max(h) as i32);
+                assert!(d < 0.01, "{id}: the VST3 and CLAP windows draw differently ({d})");
+            }
+        }
+    }
+
+    /// The plug-in's own state `b` with its files section (empty: the last 8 bytes, `FDAS` and
+    /// a zero count) replaced by `files`.
+    fn swap_files(mut b: Vec<u8>, files: &[u8]) -> Vec<u8> {
+        assert!(b.ends_with(b"FDAS\0\0\0\0"), "the state ends with an empty files section");
+        b.truncate(b.len() - 8);
+        b.extend_from_slice(files);
+        b
+    }
+
+    /// `blob` (a host's saved state) naming `files` (an encoded files section): inside the VST3
+    /// host's container (`SCV3`, component state, controller state), else the blob itself.
+    fn with_files(blob: Vec<u8>, files: &[u8]) -> Vec<u8> {
+        let Some(rest) = blob.strip_prefix(b"SCV3") else {
+            return swap_files(blob, files);
+        };
+        let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let comp = swap_files(rest[4..4 + n].to_vec(), files);
+        let m = u32::from_le_bytes(rest[4 + n..8 + n].try_into().unwrap()) as usize;
+        let ctrl = rest[8 + n..8 + n + m].to_vec();
+        soundcraft_vst3_host::vstpreset::pack_state(&comp, &ctrl).unwrap()
+    }
+
+    /// The sample-playing instruments: a state naming files loads them again, and the instrument
+    /// plays as the engine does given the same samples; saved again, it names them still.
+    fn instrument_samples_come_back_with_the_state(_x: &X) {
+        use soundcraft_dsp::SampleSource;
+        use std::sync::Arc;
+        let kick = tone("Kick.wav", 90.0);
+        let c3 = tone("Keys C3 v100.wav", 130.81);
+        let table = tone("Table.wav", 187.5);
+        let decoded = |p: &str| -> Arc<dyn SampleSource> { Arc::new(soundcraft_plugin_export::assets::decode(p).unwrap()) };
+        for (id, key, path) in [
+            ("sampler", soundcraft_plugin_export::assets::SAMPLE, kick.clone()),
+            ("juke", "p1.v1.r1", kick.clone()),
+            ("multisampler", "n60.v100.r1", c3.clone()),
+            ("wavetable_synth", soundcraft_dsp::PREPARED_ASSET_KEY, table.clone()),
+        ] {
+            let e = export(id);
+            for host in [Host::Vst3, Host::Clap] {
+                let what = format!("{id} via {}", host.name());
+                let mut a = host_plugin(host, e);
+                // Juke's pad plays its sample (as loading one into it sets).
+                if id == "juke" {
+                    assert!(a.set_param(&host_param("p1_source"), 0.0));
+                    a.process(&mut vec![vec![0.0f32; BLOCK]; 2], BLOCK);
+                }
+                let mut blob = a.save_state().unwrap_or_else(|| panic!("{what}: no state"));
+                let files = soundcraft_plugin_export::assets::encode_paths(&[(key.to_string(), path.clone())]);
+                blob = with_files(blob, &files);
+                let mut b = host_plugin(host, e);
+                assert!(b.load_state(&blob), "{what}: the state with its files was refused");
+                // The files load on a thread of their own.
+                pause(400);
+                b.set_transport(&transport());
+                b.process(&mut vec![vec![0.0f32; BLOCK]; 2], BLOCK);
+                let asset: Arc<dyn SampleSource> =
+                    if id == "wavetable_synth" { soundcraft_plugin_export::assets::wavetable(&path).unwrap() } else { decoded(&path) };
+                let params: Vec<(&'static str, f32)> = if id == "juke" { vec![("p1_source", 0.0)] } else { vec![] };
+                let prepare = |d: &mut dyn Plugin| {
+                    if key == soundcraft_plugin_export::assets::SAMPLE {
+                        d.set_sample(Some(asset.clone()));
+                    } else {
+                        d.set_asset(key, Some(asset.clone()));
+                    }
+                    for (k, v) in &params {
+                        d.set_param(k, *v);
+                    }
+                };
+                let (got, want) = after_one_block(b.as_mut(), e, &[], &prepare);
+                let (_, plain) = {
+                    let mut q = host_plugin(host, e);
+                    after_one_block(q.as_mut(), e, &[], &|d: &mut dyn Plugin| {
+                        for (k, v) in &params {
+                            d.set_param(k, *v);
+                        }
+                    })
+                };
+                assert!(want != plain, "{what}: the sample is not audible in the test");
+                assert!(got == want, "{what}: not bit-identical to the engine given the same sample");
+                let again = b.save_state().unwrap_or_default();
+                assert!(again.windows(path.len()).any(|w| w == path.as_bytes()), "{what}: the saved state forgot the file");
+                eprintln!("{what}: the state's file loaded again, the notes play bit-identical");
+            }
+        }
+    }
+
     fn others_have_no_editor(_x: &X) {
         for e in EXPORTS.iter().filter(|e| !editor::has_editor(e.id)) {
             assert!(!editor::has_editor(e.id), "{}", e.id);
@@ -627,6 +908,8 @@ mod linux {
             ("open_close_20_times", open_close_20_times),
             ("two_editors_at_once", two_editors_at_once),
             ("others_have_no_editor", others_have_no_editor),
+            ("instruments_draw_drag_and_play_in_both_hosts", instruments_in_both_hosts),
+            ("instrument_samples_come_back_with_the_state", instrument_samples_come_back_with_the_state),
         ];
         let x = X::connect();
         let mut failed = 0;

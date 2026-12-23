@@ -14,6 +14,7 @@
 //!   parameter editor.
 //! - `vst3` and `clap`: the two formats' C ABI (the only modules with `unsafe`).
 
+pub mod assets;
 pub mod core;
 #[cfg(feature = "editor")]
 pub mod editor;

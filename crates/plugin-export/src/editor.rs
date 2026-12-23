@@ -16,14 +16,24 @@
 //!   (`<FreeDAWm settings folder>/Presets/<plugin>`, the same files the app lists and writes).
 //! - **The editor's own state** (preset name, its stored UI state, the derived-parameter memory)
 //!   lives in [`Shared`] and is saved with the plug-in's state.
+//! - **Instruments** (Burley, Steeple, Cicada, Lift, Pantry, Juke) draw their FreeDAWm windows
+//!   (`soundcraft_editors::instruments`) against an `InstrumentHost` made of the same store: their
+//!   parameter changes are gestures as above; a sample, a Pantry note, a Juke cell or Cicada's
+//!   user wavetable is loaded from a file picked in the window (or dropped on it, where the
+//!   window receives drops) off the UI thread and handed to the engine as Amp's impulse
+//!   responses are ([`Shared::set_user_asset`], [`crate::assets`]), its path saved with the state.
+//!   What needs a whole FreeDAWm session (the modulation matrix, the step sequencer, recording
+//!   from a selection, kit downloads) says so.
 
 use crate::core::Shared;
 use serde_json::{Map, Value};
 use soundcraft_editors::editor_kit::presets::DirtyRef;
 use soundcraft_editors::editor_kit::standalone::{StandaloneEditor, fonts_and_theme};
 use soundcraft_editors::editor_kit::{EditorHost, GestureEvent, Host, ParamGestures};
+use soundcraft_editors::instrument_host::{DropTarget, InstOp, InstrumentHost, WindowSwitches};
+use soundcraft_editors::instruments;
 use soundcraft_editors::meters::{Meters, ModuleMeter};
-use soundcraft_model::{Insert, ModuleId};
+use soundcraft_model::{Insert, ModuleId, SourceAudio, SourceId, TrackId};
 use soundcraft_plugin_window::{Driver, PluginWindow, RawParent, ResizeFn, UiFn, WindowOptions, egui, request_resize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -71,15 +81,24 @@ pub const EDITORS: &[&str] = &[
 /// The module id the editor's snapshot carries (a plug-in has one module).
 const MODULE: ModuleId = ModuleId(1);
 
+/// The track an instrument window draws for (a plug-in has one).
+const TRACK: TrackId = TrackId(1);
+
 /// How often an open editor redraws without input (meters, automation).
 const REFRESH: Duration = Duration::from_millis(33);
 
 /// How long a status message stays up.
 const STATUS_FOR: Duration = Duration::from_secs(4);
 
-/// Whether `id` opens its own editor.
+/// Whether `id` opens its own editor: an effect of [`EDITORS`], or one of the instruments with a
+/// window (`soundcraft_editors::instruments::INSTRUMENTS`).
 pub fn has_editor(id: &str) -> bool {
-    EDITORS.contains(&id)
+    EDITORS.contains(&id) || instruments::has_window(id)
+}
+
+/// Whether `id` draws an instrument window.
+fn is_instrument(id: &str) -> bool {
+    instruments::has_window(id)
 }
 
 /// What the editor tells the plug-in's host. Called on the host's UI thread (from inside a
@@ -108,6 +127,9 @@ pub fn wanted_size(shared: &Shared, scale: f32) -> Option<(u32, u32)> {
     if !has_editor(shared.export.id) {
         return None;
     }
+    if is_instrument(shared.export.id) {
+        return instruments::size(shared.export.id).map(|s| to_host(s, scale));
+    }
     let ed = StandaloneEditor::new(shared.export.id)?;
     Some(to_host(ed.size(&snapshot(shared)), scale))
 }
@@ -116,6 +138,9 @@ pub fn wanted_size(shared: &Shared, scale: f32) -> Option<(u32, u32)> {
 pub fn default_size(id: &str, scale: f32) -> Option<(u32, u32)> {
     if !has_editor(id) {
         return None;
+    }
+    if is_instrument(id) {
+        return instruments::size(id).map(|s| to_host(s, scale));
     }
     let ed = StandaloneEditor::new(id)?;
     Some(to_host(ed.size(&Insert::new(id)), scale))
@@ -206,9 +231,166 @@ struct PlugHost {
     dirty: Option<DirtyRef>,
     status: Option<(String, Instant)>,
     presets: Option<PathBuf>,
+    /// An instrument's samples as the window sees them: the source id it is shown under, its
+    /// key, the audio made once for the waveform, and the sample that audio was made from.
+    sources: Vec<(SourceId, String, Option<Arc<SourceAudio>>, Arc<dyn soundcraft_dsp::SampleSource>)>,
+    /// Where files dropped on the window go, this frame.
+    drops: Vec<(egui::Rect, DropTarget)>,
+    /// Juke cells loaded since the last frame (their pad then plays its sample).
+    loaded: Arc<Mutex<Vec<String>>>,
+}
+
+/// The system's open dialog (rfd, as the app uses it), modal on the editor's thread: one file,
+/// or with `many` several. Empty when cancelled.
+fn pick_files(title: &str, exts: &[&str], many: bool) -> Vec<String> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if !exts.is_empty() {
+        dialog = dialog.add_filter("Supported files", exts);
+    }
+    let picked = if many { dialog.pick_files().unwrap_or_default() } else { dialog.pick_file().into_iter().collect() };
+    picked.into_iter().map(|p| p.display().to_string()).collect()
 }
 
 impl PlugHost {
+    /// Puts `msg` on the status line (empty: clears it).
+    fn say(&mut self, msg: String) {
+        self.status = (!msg.is_empty()).then(|| (msg, Instant::now()));
+    }
+
+    fn new(shared: Arc<Shared>, link: Arc<dyn Link>) -> PlugHost {
+        PlugHost {
+            ins: snapshot(&shared),
+            shared,
+            link,
+            gestures: ParamGestures::default(),
+            dirty: None,
+            status: None,
+            presets: preset_root(),
+            sources: Vec::new(),
+            drops: Vec::new(),
+            loaded: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// The instrument as its window draws it: the shared store, and its samples by the source
+    /// ids it shows them under (Lift's `sample`, the keyed ones in `samples`).
+    fn instrument_now(&mut self) -> Insert {
+        refresh(&mut self.ins, &self.shared);
+        let mut ins = self.ins.clone();
+        let held = self.shared.held_assets();
+        let mut sources = Vec::with_capacity(held.len());
+        for (next, (key, l)) in (1u64..).zip(held.iter()) {
+            let id = SourceId(next);
+            // The waveform's audio, made once per sample.
+            let audio = self
+                .sources
+                .iter()
+                .find(|(_, k, a, from)| k == key && a.is_some() && Arc::ptr_eq(from, &l.asset))
+                .and_then(|(_, _, a, _)| a.clone())
+                .or_else(|| {
+                    l.audio.as_ref().map(|b| {
+                        let buf = soundcraft_audio_io::AudioBuffer { sample_rate: b.sample_rate.max(1.0) as u32, channels: b.channels.clone() };
+                        Arc::new(SourceAudio::new(buf))
+                    })
+                });
+            sources.push((id, key.clone(), audio, Arc::clone(&l.asset)));
+            if key == crate::assets::SAMPLE {
+                ins.sample = Some(id);
+            } else if key != soundcraft_dsp::PREPARED_ASSET_KEY {
+                ins.samples.insert(key.clone(), id);
+            }
+        }
+        self.sources = sources;
+        ins
+    }
+
+    /// Loads `items` (`(key, path)`) off this thread; the status line says what happened.
+    fn load(&mut self, items: Vec<(String, String)>) {
+        if items.is_empty() {
+            return;
+        }
+        let what = if items.len() == 1 {
+            std::path::Path::new(&items[0].1).file_name().and_then(|n| n.to_str()).unwrap_or("the file").to_string()
+        } else {
+            format!("{} files", items.len())
+        };
+        self.say(format!("Loading {what}…"));
+        let loaded = Arc::clone(&self.loaded);
+        let juke = self.shared.export.id == "juke";
+        let done: Option<Box<dyn Fn(&str) + Send>> = juke.then(|| {
+            Box::new(move |key: &str| loaded.lock().unwrap_or_else(PoisonError::into_inner).push(key.to_string())) as Box<dyn Fn(&str) + Send>
+        });
+        self.shared.load_files(items, done);
+    }
+
+    /// What happened since the last frame: Juke pads given a sample play it (as FreeDAWm's
+    /// `mix.kit_sample_load` does, one edit for the host), and the load's message.
+    fn after_loads(&mut self) {
+        let keys = std::mem::take(&mut *self.loaded.lock().unwrap_or_else(PoisonError::into_inner));
+        for key in keys {
+            if let Some((pad, _, _)) = soundcraft_dsp::plugins::juke::parse_sample_key(&key) {
+                let id = format!("p{}_source", pad + 1);
+                if self.shared.index_of_name(&id).is_some_and(|i| self.shared.value(i).round() as i64 == 1) {
+                    let list = [(id.as_str(), 0.0f32)];
+                    self.apply(&list);
+                    self.gestures.set(&list);
+                    self.forward();
+                }
+            }
+        }
+        if let Some(note) = self.shared.take_load_note() {
+            self.say(note);
+        } else if self.status.as_ref().is_some_and(|(m, _)| m.starts_with("Loading ")) && !self.shared.is_loading() {
+            self.status = None;
+        }
+        self.shared.collect_released();
+    }
+
+    /// The keys of the instrument's samples whose key starts with `prefix`.
+    fn keys_with(&self, prefix: &str) -> Vec<String> {
+        self.shared.held_assets().into_keys().filter(|k| k.starts_with(prefix)).collect()
+    }
+
+    /// Files dropped on the window this frame, routed to the drop target under the pointer (else
+    /// to the instrument's own place for a file: Lift's sample, Pantry's notes, Cicada's table).
+    fn take_drops(&mut self, ctx: &egui::Context) {
+        let (files, at) = ctx.input(|i| (i.raw.dropped_files.clone(), i.pointer.latest_pos()));
+        let paths: Vec<String> = files.iter().map(|f| f.path().display().to_string()).filter(|p| !p.is_empty()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        let target = at.and_then(|p| self.drops.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, t)| *t)).or(match self.shared.export.id {
+            "sampler" => Some(DropTarget::Sample),
+            "multisampler" => Some(DropTarget::Multisample),
+            "wavetable_synth" => Some(DropTarget::Wavetable),
+            _ => None,
+        });
+        let first = paths.first().cloned().unwrap_or_default();
+        match target {
+            Some(DropTarget::Sample) => self.load(vec![(crate::assets::SAMPLE.into(), first)]),
+            Some(DropTarget::Wavetable) => self.load(vec![(soundcraft_dsp::PREPARED_ASSET_KEY.into(), first)]),
+            Some(DropTarget::Multisample) => self.import_notes(&paths),
+            Some(DropTarget::KitCell { pad, layer, robin }) => self.load(vec![(soundcraft_dsp::plugins::juke::sample_key(pad, layer, robin), first)]),
+            Some(DropTarget::KitImport { .. }) => {
+                self.say("Importing a kit folder or a drum take is in FreeDAWm: drop a sample on a pad's cell".into())
+            }
+            None => self.say("Drop the file on a pad's sample cell".into()),
+        }
+    }
+
+    /// Pantry: `paths` placed by their names (as FreeDAWm's Import), loaded.
+    fn import_notes(&mut self, paths: &[String]) {
+        let held = self.keys_with("n");
+        let (placed, left) = crate::assets::pantry_places(paths, &held);
+        if placed.is_empty() {
+            self.say("No sample there says its note and velocity in its name (as `Piano C3 v95.wav` or `060_C3_v095_rr1.wav`)".into());
+            return;
+        }
+        self.load(placed);
+        if left > 0 {
+            self.say(format!("Loading {} samples ({left} without a note in the name, or more than fit, left out)…", paths.len() - left));
+        }
+    }
     /// Applies `list` to the store (the engine takes it before its next block) and the snapshot.
     fn apply(&mut self, list: &[(&str, f32)]) {
         for (id, v) in list {
@@ -373,7 +555,7 @@ impl EditorHost for PlugHost {
     fn action(&mut self, _host: &Host, name: &str) {
         // The engine's one-off actions (a meter's reset…) run before its next block.
         if !self.shared.request_action(name) {
-            self.status(format!("{name}: not available in the plug-in"));
+            self.say(format!("{name}: not available in the plug-in"));
         }
     }
 
@@ -398,9 +580,9 @@ impl EditorHost for PlugHost {
                     self.set_params(host, &[(cab.id, 1.0)]);
                 }
                 let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
-                self.status(format!("Impulse response loaded: {name}"));
+                self.say(format!("Impulse response loaded: {name}"));
             }
-            Err(err) => self.status(format!("Could not load the impulse response: {err}")),
+            Err(err) => self.say(format!("Could not load the impulse response: {err}")),
         }
     }
 
@@ -423,7 +605,7 @@ impl EditorHost for PlugHost {
     }
 
     fn status(&mut self, msg: String) {
-        self.status = (!msg.is_empty()).then(|| (msg, Instant::now()));
+        self.say(msg);
     }
 
     /// The system's open-file dialog (rfd, as the app uses it), modal on the editor's thread.
@@ -432,17 +614,15 @@ impl EditorHost for PlugHost {
     fn pick_open(&mut self, purpose: &str, exts: &[&str]) -> Option<String> {
         let title = match purpose {
             "mix.module_ir" => "Load Impulse Response",
+            "mix.sampler_load" | "mix.kit_sample_load" => "Load Sample",
+            "mix.wavetable_import" => "Import Wavetable",
             _ => "Open File",
         };
-        let mut dialog = rfd::FileDialog::new().set_title(title);
-        if !exts.is_empty() {
-            dialog = dialog.add_filter("Supported files", exts);
-        }
-        let picked = dialog.pick_file();
+        let picked = pick_files(title, exts, false).into_iter().next();
         if picked.is_none() && !file_dialog_available() {
-            self.status("No file dialog on this system: install xdg-desktop-portal (or zenity) to load files".into());
+            self.say("No file dialog on this system: install xdg-desktop-portal (or zenity) to load files".into());
         }
-        picked.map(|p| p.display().to_string())
+        picked
     }
 
     fn take_script_tab(&mut self, _host: &Host) -> Option<String> {
@@ -458,9 +638,188 @@ impl EditorHost for PlugHost {
     }
 }
 
-/// What the window's UI closure owns: the editor, its host, and the size last asked for.
+/// The instrument windows' host: the same store, and the instrument's samples.
+impl InstrumentHost for PlugHost {
+    fn op(&mut self, _track: TrackId, op: InstOp, merge: Option<&str>) -> Result<Value, String> {
+        use soundcraft_dsp::plugins::juke;
+        let juke_key = |p: &Value| -> Option<String> {
+            let n = |k: &str, d: u64| p.get(k).and_then(Value::as_u64).unwrap_or(d) as usize;
+            let (pad, layer, robin) = (n("pad", 0), n("layer", 1), n("robin", 1));
+            (pad >= 1 && layer >= 1 && robin >= 1).then(|| juke::sample_key(pad - 1, layer - 1, robin - 1))
+        };
+        match op {
+            InstOp::Param { param, value } => {
+                let list = [(param.as_str(), value)];
+                self.apply(&list);
+                match merge {
+                    Some(_) => self.gestures.merged(&list),
+                    None => self.gestures.set(&list),
+                }
+                self.forward();
+                Ok(Value::Null)
+            }
+            InstOp::Recall { params, preset, modulation, .. } => {
+                let owned = Self::owned(&params);
+                let list: Vec<(&str, f32)> = owned.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                self.apply(&list);
+                self.gestures.set(&list);
+                self.forward();
+                let name = preset.clone();
+                self.set_ui(|m| m.preset = name);
+                if modulation.as_ref().is_some_and(|m| !m.is_null()) {
+                    self.say(format!("{preset}: its modulation patch plays in FreeDAWm (the plug-in takes its settings)"));
+                }
+                Ok(Value::Null)
+            }
+            InstOp::SampleLoad { path } => {
+                self.load(vec![(crate::assets::SAMPLE.into(), path)]);
+                Ok(Value::Null)
+            }
+            InstOp::SampleClear => {
+                self.shared.set_user_asset(crate::assets::SAMPLE, None)?;
+                Ok(Value::Null)
+            }
+            InstOp::WavetableClear => {
+                self.shared.set_user_asset(soundcraft_dsp::PREPARED_ASSET_KEY, None)?;
+                Ok(Value::Null)
+            }
+            InstOp::Command { id: "mix.kit_sample_load", params } => {
+                let key = juke_key(&params).ok_or("no such pad")?;
+                let path = params.get("path").and_then(Value::as_str).ok_or("no file")?.to_string();
+                self.load(vec![(key, path)]);
+                Ok(Value::Null)
+            }
+            InstOp::Command { id: "mix.kit_sample_clear", params } => {
+                let pad = params.get("pad").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let prefix = match (params.get("layer").and_then(Value::as_u64), params.get("robin").and_then(Value::as_u64)) {
+                    (Some(l), Some(r)) => juke_key(&serde_json::json!({"pad": pad, "layer": l, "robin": r})).unwrap_or_default(),
+                    (Some(l), None) => format!("p{pad}.v{l}."),
+                    _ => format!("p{pad}."),
+                };
+                for key in self.keys_with(&prefix) {
+                    self.shared.set_user_asset(&key, None)?;
+                }
+                Ok(Value::Null)
+            }
+            InstOp::Command { id: "mix.multisample_import", params } => {
+                let paths: Vec<String> = params
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                self.import_notes(&paths);
+                Ok(Value::Null)
+            }
+            InstOp::Command { id: "mix.multisample_clear", .. } => {
+                for key in self.keys_with("n") {
+                    self.shared.set_user_asset(&key, None)?;
+                }
+                Ok(Value::Null)
+            }
+            InstOp::Command { id, .. } => Err(format!("{}: in FreeDAWm (not in the plug-in)", command_name(id))),
+            InstOp::Surprise
+            | InstOp::ModAdd { .. }
+            | InstOp::ModSet { .. }
+            | InstOp::ModRemove { .. }
+            | InstOp::MacroAssign { .. }
+            | InstOp::MacroName { .. } => Err("The modulation matrix and macros play in FreeDAWm: the plug-in plays the synth without them".into()),
+            InstOp::SampleFromSelection | InstOp::SampleEdit { .. } => {
+                Err("Recording from a selection and editing the sample are in FreeDAWm".into())
+            }
+        }
+    }
+
+    fn end_gesture(&mut self) {
+        self.gestures.end();
+        self.forward();
+    }
+
+    fn status(&mut self, msg: String) {
+        self.say(msg);
+    }
+
+    fn instrument(&self, track: TrackId) -> Option<Insert> {
+        (track == TRACK).then(|| {
+            let mut ins = self.ins.clone();
+            refresh(&mut ins, &self.shared);
+            for (id, key, _, _) in &self.sources {
+                if key == crate::assets::SAMPLE {
+                    ins.sample = Some(*id);
+                } else if key != soundcraft_dsp::PREPARED_ASSET_KEY {
+                    ins.samples.insert(key.clone(), *id);
+                }
+            }
+            ins
+        })
+    }
+
+    fn source(&self, id: SourceId) -> Option<Arc<SourceAudio>> {
+        self.sources.iter().find(|s| s.0 == id).and_then(|s| s.2.clone())
+    }
+
+    fn source_name(&self, id: SourceId) -> Option<String> {
+        let key = &self.sources.iter().find(|s| s.0 == id)?.1;
+        self.shared.held_assets().get(key).map(|l| l.name.clone())
+    }
+
+    fn preset_root(&self) -> Option<PathBuf> {
+        self.presets.clone()
+    }
+
+    fn can_pick_open(&self) -> bool {
+        EditorHost::can_pick_open(self)
+    }
+
+    fn pick_open(&mut self, purpose: &str, exts: &[&str]) -> Option<String> {
+        EditorHost::pick_open(self, purpose, exts)
+    }
+
+    fn drop_target(&mut self, r: egui::Rect, _track: TrackId, target: DropTarget) {
+        self.drops.push((r, target));
+    }
+
+    fn window_switches(&self, _track: TrackId) -> Option<WindowSwitches> {
+        None
+    }
+
+    fn import_wavetable(&mut self, _track: TrackId, path: Option<String>) {
+        let path = path.or_else(|| EditorHost::pick_open(self, "mix.wavetable_import", crate::assets::AUDIO_EXTS));
+        if let Some(p) = path {
+            self.load(vec![(soundcraft_dsp::PREPARED_ASSET_KEY.into(), p)]);
+        }
+    }
+
+    fn pantry_dialog(&mut self, _track: TrackId, save: bool) {
+        if save {
+            self.say("Saving an instrument to the Library is in FreeDAWm".into());
+            return;
+        }
+        let paths = pick_files("Load Samples (named by note and velocity)", crate::assets::AUDIO_EXTS, true);
+        if paths.is_empty() && !file_dialog_available() {
+            self.say("No file dialog on this system: install xdg-desktop-portal (or zenity) to load files".into());
+        }
+        if !paths.is_empty() {
+            self.import_notes(&paths);
+        }
+    }
+
+    fn instrument_levels(&self, _track: TrackId) -> Option<[f32; 8]> {
+        let r = self.shared.meters.take();
+        (r.blocks > 0).then_some(r.readouts)
+    }
+}
+
+/// A FreeDAWm command's id as the user reads it (`mix.kit_import_folder` → "kit import folder").
+fn command_name(id: &str) -> String {
+    let s = id.split('.').next_back().unwrap_or(id).replace('_', " ");
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// What the window's UI closure owns: the editor (none for an instrument window), its host, and
+/// the size last asked for.
 struct Frame {
-    ed: StandaloneEditor,
+    ed: Option<StandaloneEditor>,
     host: PlugHost,
     frame: u64,
     asked: Option<egui::Vec2>,
@@ -487,9 +846,13 @@ impl Frame {
             return;
         }
         ui.set_style(ui.ctx().global_style());
+        let Some(ed) = self.ed.as_mut() else {
+            self.draw_instrument(ui);
+            return;
+        };
         refresh(&mut self.host.ins, &self.host.shared);
         let ins = self.host.ins.clone();
-        let want = self.ed.size(&ins);
+        let want = ed.size(&ins);
         let have = ui.ctx().content_rect().size();
         if ((want - have).abs().max_elem() > 0.5) && self.asked != Some(want) {
             self.asked = Some(want);
@@ -497,7 +860,25 @@ impl Frame {
         }
         let meters = self.meters();
         let sr = f64::from(self.host.shared.sample_rate());
-        let rect = self.ed.ui(&mut self.host, ui, &ins, meters.as_ref(), sr);
+        let Some(ed) = self.ed.as_mut() else { return };
+        let rect = ed.ui(&mut self.host, ui, &ins, meters.as_ref(), sr);
+        self.status_line(ui, rect);
+        ui.ctx().request_repaint_after(REFRESH);
+    }
+
+    /// An instrument's window: the store's values and samples, the meters the engine published.
+    fn draw_instrument(&mut self, ui: &mut egui::Ui) {
+        self.host.after_loads();
+        let ins = self.host.instrument_now();
+        self.host.drops.clear();
+        let rect = instruments::ui(&mut self.host, ui, TRACK, &ins, false);
+        self.host.take_drops(ui.ctx());
+        self.status_line(ui, rect);
+        ui.ctx().request_repaint_after(REFRESH);
+    }
+
+    /// The status line along the editor's bottom edge, while a message is fresh.
+    fn status_line(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         if let Some((msg, at)) = &self.host.status {
             if at.elapsed() < STATUS_FOR {
                 let r = egui::Rect::from_min_size(rect.left_bottom() - egui::vec2(0.0, 22.0), egui::vec2(rect.width(), 22.0));
@@ -514,7 +895,6 @@ impl Frame {
                 self.host.status = None;
             }
         }
-        ui.ctx().request_repaint_after(REFRESH);
     }
 }
 
@@ -541,9 +921,11 @@ impl Gui {
         if !has_editor(shared.export.id) {
             return Err(format!("{} has no editor", shared.export.id));
         }
-        let ed = StandaloneEditor::new(shared.export.id).ok_or_else(|| format!("{} has no standalone editor", shared.export.id))?;
-        let host =
-            PlugHost { ins: snapshot(&shared), shared, link, gestures: ParamGestures::default(), dirty: None, status: None, presets: preset_root() };
+        let ed = match is_instrument(shared.export.id) {
+            true => None,
+            false => Some(StandaloneEditor::new(shared.export.id).ok_or_else(|| format!("{} has no standalone editor", shared.export.id))?),
+        };
+        let host = PlugHost::new(shared, link);
         let mut frame = Frame { ed, host, frame: 0, asked: None };
         let ui: UiFn = Box::new(move |ui: &mut egui::Ui| frame.draw(ui));
         let opts = WindowOptions {
@@ -943,7 +1325,7 @@ mod tests {
     fn every_editor_runs_standalone_and_every_other_plug_in_has_none() {
         for e in &crate::EXPORTS {
             let s = Shared::new(e).unwrap();
-            let want = soundcraft_editors::editor_kit::standalone::PLUGINS.contains(&e.id) && has_editor(e.id);
+            let want = (soundcraft_editors::editor_kit::standalone::PLUGINS.contains(&e.id) && has_editor(e.id)) || instruments::has_window(e.id);
             assert_eq!(wanted_size(&s, 1.0).is_some(), want, "{}", e.id);
         }
         for id in EDITORS {
@@ -971,15 +1353,7 @@ mod tests {
         for id in ["fs_shale", "autopitch"] {
             let shared = Shared::new(crate::export(id).unwrap()).unwrap();
             let seen = Arc::new(Seen::default());
-            let mut ph = PlugHost {
-                ins: snapshot(&shared),
-                shared: Arc::clone(&shared),
-                link: seen.clone(),
-                gestures: ParamGestures::default(),
-                dirty: None,
-                status: None,
-                presets: None,
-            };
+            let mut ph = PlugHost { presets: None, ..PlugHost::new(Arc::clone(&shared), seen.clone()) };
             let ins = ph.ins.clone();
             let host = Host {
                 track: soundcraft_model::TrackId(0),
@@ -1016,15 +1390,7 @@ mod tests {
             fn perform(&self, _: usize, _: f32) {}
             fn end(&self, _: usize) {}
         }
-        let mut ph = PlugHost {
-            ins: snapshot(&shared),
-            shared: Arc::clone(&shared),
-            link: Arc::new(Quiet),
-            gestures: ParamGestures::default(),
-            dirty: None,
-            status: None,
-            presets: None,
-        };
+        let mut ph = PlugHost { presets: None, ..PlugHost::new(Arc::clone(&shared), Arc::new(Quiet)) };
         let ins = ph.ins.clone();
         let host = Host {
             track: soundcraft_model::TrackId(0),
@@ -1035,7 +1401,7 @@ mod tests {
             rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0)),
             session: Arc::new(soundcraft_model::Session::default()),
         };
-        assert!(ph.can_pick_open() || cfg!(target_os = "linux"));
+        assert!(EditorHost::can_pick_open(&ph) || cfg!(target_os = "linux"));
         let name = factory_profiles()[0].name.clone();
         let m = ph.command(&host, "mix.copyq_measure", serde_json::json!({"factory": name}), None).unwrap();
         let r = ph.command(&host, "mix.module_copyq", serde_json::json!({"targets": [{"profile": m["profile"], "weight": 0.5}]}), None).unwrap();
@@ -1070,15 +1436,7 @@ mod tests {
             fn perform(&self, _: usize, _: f32) {}
             fn end(&self, _: usize) {}
         }
-        let mut ph = PlugHost {
-            ins: snapshot(&shared),
-            shared: Arc::clone(&shared),
-            link: Arc::new(Quiet),
-            gestures: ParamGestures::default(),
-            dirty: None,
-            status: None,
-            presets: None,
-        };
+        let mut ph = PlugHost { presets: None, ..PlugHost::new(Arc::clone(&shared), Arc::new(Quiet)) };
         let ins = ph.ins.clone();
         let host = Host {
             track: soundcraft_model::TrackId(0),
@@ -1115,6 +1473,228 @@ mod tests {
         assert_eq!(ph.command(&host, "mix.module_state", serde_json::json!({"state": b64}), None).unwrap()["bytes"], serde_json::json!(before.len()));
         assert_eq!(shared.engine_state(), before);
         assert!(ph.command(&host, "edit.undo", serde_json::json!({}), None).is_err(), "undo is the host's");
+    }
+
+    /// The instruments' windows: host operations load samples off the UI thread into the running
+    /// engine, which then plays exactly what `soundcraft_dsp`'s engine plays given the same
+    /// sample; the state names the files and loads them again.
+    mod instruments_host {
+        use super::super::*;
+        use crate::core::Engine;
+        use soundcraft_dsp::SampleSource;
+
+        #[derive(Debug)]
+        struct Dropped(std::path::PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|e| e.to_string())
+            }
+        }
+
+        struct NoLink;
+        impl Link for NoLink {
+            fn begin(&self, _: usize) {}
+            fn perform(&self, _: usize, _: f32) {}
+            fn end(&self, _: usize) {}
+        }
+
+        const BLOCK: usize = 256;
+
+        fn dir() -> std::path::PathBuf {
+            let d = std::env::temp_dir().join(format!("plugin-export-inst-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&d);
+            d
+        }
+
+        /// A decaying stereo tone, written as a 48 kHz WAV named `name`; its path.
+        fn tone(name: &str, freq: f32) -> String {
+            let n = 24_000;
+            let one: Vec<f32> =
+                (0..n).map(|i| 0.5 * (std::f32::consts::TAU * freq * i as f32 / 48_000.0).sin() * (1.0 - i as f32 / n as f32)).collect();
+            let buf = soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![one.clone(), one] };
+            let opts = soundcraft_audio_io::EncodeOptions {
+                format: soundcraft_audio_io::FileFormat::Wav,
+                bit_depth: soundcraft_audio_io::BitDepth::Float32,
+                dither: false,
+                bwf: None,
+                bitrate_kbps: 0,
+            };
+            let path = dir().join(name);
+            std::fs::write(&path, soundcraft_audio_io::encode(&buf, &opts).unwrap()).unwrap();
+            path.display().to_string()
+        }
+
+        fn shared(id: &str) -> Arc<Shared> {
+            Shared::new(crate::EXPORTS.iter().find(|e| e.id == id).unwrap()).unwrap()
+        }
+
+        fn wait(s: &Shared) {
+            let t = Instant::now();
+            while s.is_loading() && t.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!s.is_loading(), "the load never finished");
+        }
+
+        /// Notes the instrument plays (Juke's first pad, else a chord).
+        fn notes(id: &str) -> Vec<(usize, [u8; 3])> {
+            match id {
+                "juke" => vec![(300, [0x99, 36, 110]), (9_000, [0x89, 36, 0]), (12_000, [0x99, 36, 64])],
+                _ => vec![(300, [0x90, 48, 100]), (311, [0x90, 60, 95]), (300 + 9_000, [0x80, 48, 0]), (311 + 9_000, [0x80, 60, 0])],
+            }
+        }
+
+        const FRAMES: usize = 24_000;
+
+        /// The shell's engine over `FRAMES` frames, in `BLOCK` blocks, playing `notes`.
+        fn run_shell(e: &mut Engine, notes: &[(usize, [u8; 3])]) -> Vec<Vec<f32>> {
+            let mut out = vec![Vec::new(), Vec::new()];
+            let mut start = 0;
+            while start < FRAMES {
+                for (at, m) in notes.iter().filter(|(at, _)| (start..start + BLOCK).contains(at)) {
+                    e.queue_midi((at - start) as u32, *m);
+                }
+                e.run(BLOCK, false, true);
+                for (c, o) in out.iter_mut().enumerate() {
+                    o.extend_from_slice(e.output(c).unwrap());
+                }
+                start += BLOCK;
+            }
+            out
+        }
+
+        /// `soundcraft_dsp`'s engine with `samples` handed over and `params` set, playing `notes`.
+        fn run_dsp(id: &str, samples: &[(&str, Arc<dyn SampleSource>)], params: &[(&str, f32)], notes: &[(usize, [u8; 3])]) -> Vec<Vec<f32>> {
+            let _ftz = soundcraft_sysmem::FlushDenormals::new();
+            let mut d = soundcraft_dsp::create(id).unwrap();
+            d.prepare(48_000.0, BLOCK, 2);
+            for (k, a) in samples {
+                if *k == crate::assets::SAMPLE {
+                    d.set_sample(Some(a.clone()));
+                } else {
+                    d.set_asset(k, Some(a.clone()));
+                }
+            }
+            for (k, v) in params {
+                d.set_param(k, *v);
+            }
+            let mut out = vec![Vec::new(), Vec::new()];
+            let mut start = 0;
+            while start < FRAMES {
+                for (at, m) in notes.iter().filter(|(at, _)| (start..start + BLOCK).contains(at)) {
+                    d.midi_raw(at - start, *m);
+                }
+                let mut io = vec![vec![0.0f32; BLOCK]; 2];
+                d.process(&mut io, BLOCK);
+                for (o, i) in out.iter_mut().zip(&io) {
+                    o.extend_from_slice(i);
+                }
+                start += BLOCK;
+            }
+            out
+        }
+
+        fn decoded(path: &str) -> Arc<dyn SampleSource> {
+            Arc::new(crate::assets::decode(path).unwrap()) as Arc<dyn SampleSource>
+        }
+
+        fn audible(o: &[Vec<f32>]) -> bool {
+            o.iter().flatten().any(|v| v.abs() > 1e-3)
+        }
+
+        #[test]
+        fn sample_loads_through_the_host_play_as_the_engine_does_and_come_back_with_the_state() {
+            let kick = tone("kick.wav", 90.0);
+            let c3 = tone("Keys C3 v100.wav", 130.81);
+            let c4 = tone("Keys C4 v100.wav", 261.63);
+            let table = tone("table.wav", 187.5);
+            for id in ["sampler", "juke", "multisampler", "wavetable_synth"] {
+                let s = shared(id);
+                // The engine runs (activated) before the load: the samples reach it between blocks.
+                let mut e = Engine::new(Arc::clone(&s));
+                assert!(e.activate(48_000.0, BLOCK, 2));
+                let plain = {
+                    let mut p = Engine::new(shared(id));
+                    assert!(p.activate(48_000.0, BLOCK, 2));
+                    run_shell(&mut p, &notes(id))
+                };
+                let mut host = PlugHost::new(Arc::clone(&s), Arc::new(NoLink));
+                let (samples, params): (Vec<(&str, Arc<dyn SampleSource>)>, Vec<(&str, f32)>) = match id {
+                    "sampler" => {
+                        host.op(TRACK, InstOp::SampleLoad { path: kick.clone() }, None).unwrap();
+                        (vec![(crate::assets::SAMPLE, decoded(&kick))], vec![])
+                    }
+                    "juke" => {
+                        let p = serde_json::json!({"pad": 1, "layer": 1, "robin": 1, "path": kick});
+                        host.op(TRACK, InstOp::Command { id: "mix.kit_sample_load", params: p }, None).unwrap();
+                        (vec![("p1.v1.r1", decoded(&kick))], vec![("p1_source", 0.0)])
+                    }
+                    "multisampler" => {
+                        let p = serde_json::json!({"paths": [c3, c4]});
+                        host.op(TRACK, InstOp::Command { id: "mix.multisample_import", params: p }, None).unwrap();
+                        (vec![("n60.v100.r1", decoded(&c3)), ("n72.v100.r1", decoded(&c4))], vec![])
+                    }
+                    _ => {
+                        host.import_wavetable(TRACK, Some(table.clone()));
+                        (vec![(soundcraft_dsp::PREPARED_ASSET_KEY, crate::assets::wavetable(&table).unwrap())], vec![])
+                    }
+                };
+                wait(&s);
+                // The frame after a load: Juke's pad now plays its sample (one host edit).
+                host.after_loads();
+                assert_eq!(s.asset_paths().len(), samples.len(), "{id}: {:?}", s.asset_paths());
+                let got = run_shell(&mut e, &notes(id));
+                let want = run_dsp(id, &samples, &params, &notes(id));
+                assert!(audible(&got), "{id}: silent after the load");
+                assert!(got != plain, "{id}: the load changed nothing");
+                assert!(got == want, "{id}: not bit-identical to the engine given the same samples");
+                // The state names the files; a new instance loads them again and plays the same.
+                let blob = s.save_state(&[]);
+                let s2 = shared(id);
+                assert!(s2.load_state(&blob).is_some(), "{id}: state refused");
+                wait(&s2);
+                assert_eq!(s2.asset_paths(), s.asset_paths(), "{id}: paths");
+                let mut e2 = Engine::new(Arc::clone(&s2));
+                assert!(e2.activate(48_000.0, BLOCK, 2));
+                assert!(run_shell(&mut e2, &notes(id)) == want, "{id}: the reloaded state plays differently");
+                // Clearing lets the samples go (and the state forgets them).
+                match id {
+                    "sampler" => host.op(TRACK, InstOp::SampleClear, None).map(|_| ()),
+                    "juke" => host.op(TRACK, InstOp::cmd("mix.kit_sample_clear", serde_json::json!({"pad": 1})), None).map(|_| ()),
+                    "multisampler" => host.op(TRACK, InstOp::cmd("mix.multisample_clear", serde_json::json!({})), None).map(|_| ()),
+                    _ => host.op(TRACK, InstOp::WavetableClear, None).map(|_| ()),
+                }
+                .unwrap();
+                assert!(s.asset_paths().is_empty() && s.held_assets().is_empty(), "{id}: cleared");
+                eprintln!("{id}: loaded through the host, bit-identical to the engine, restored by the state");
+            }
+        }
+
+        #[test]
+        fn files_dropped_on_the_window_go_where_they_are_dropped() {
+            let kick = tone("drop.wav", 110.0);
+            let s = shared("sampler");
+            let host = PlugHost::new(Arc::clone(&s), Arc::new(NoLink));
+            let mut frame = Frame { ed: None, host, frame: 0, asked: None };
+            let ctx = egui::Context::default();
+            for k in 0..3 {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))),
+                    ..Default::default()
+                };
+                raw.events.push(egui::Event::PointerMoved(egui::pos2(300.0, 200.0)));
+                if k == 2 {
+                    raw.dropped_files.push(Arc::new(Dropped(kick.clone().into())));
+                }
+                let mut out = ctx.run_ui(raw, |ui| frame.draw(ui));
+                out.textures_delta.clear();
+            }
+            wait(&s);
+            assert_eq!(s.asset_paths(), vec![(crate::assets::SAMPLE.to_string(), kick)]);
+        }
     }
 
     #[test]
