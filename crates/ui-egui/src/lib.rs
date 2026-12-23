@@ -45,6 +45,7 @@ pub mod hit_picker;
 mod hw_insert_ui;
 pub mod icons;
 mod imprint_ui;
+pub mod instrument_host;
 pub mod juke_fx;
 pub mod juke_kits_ui;
 pub mod juke_window;

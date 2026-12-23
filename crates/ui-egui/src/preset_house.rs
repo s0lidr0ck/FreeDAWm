@@ -22,9 +22,8 @@ use std::path::PathBuf;
 
 /// The folder of a plug-in's user presets (`None`: no preset folder, e.g. a bare app).
 pub fn user_dir(app: &SoundApp, plugin: &str) -> Option<PathBuf> {
-    app.preset_dir.as_ref().map(|d| d.join(crate::preset_folder_name(plugin)))
+    soundcraft_editors::preset_house::user_dir_in(app.preset_dir.as_deref(), plugin)
 }
-
 fn defaults_file(app: &SoundApp) -> Option<PathBuf> {
     app.preset_dir.as_ref().map(|d| d.join(".defaults.json"))
 }
@@ -39,41 +38,13 @@ pub use soundcraft_editors::preset_house::write_user_in;
 
 /// The names of a plug-in's user presets, sorted.
 pub fn user_names(app: &SoundApp, plugin: &str) -> Vec<String> {
-    let Some(dir) = user_dir(app, plugin) else { return Vec::new() };
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
-                .filter_map(|p| p.file_stem().and_then(|x| x.to_str()).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort_by_key(|n| n.to_lowercase());
-    names
+    soundcraft_editors::preset_house::user_names_in(app.preset_dir.as_deref(), plugin)
 }
-
 /// A user preset's parameters, as the module takes them: only the plug-in's own, never Bypass
 /// or what its editor keeps out of presets, finite values only.
 pub fn user_params(app: &SoundApp, info: &PluginInfo, name: &str) -> Option<Map<String, Value>> {
-    let text = std::fs::read_to_string(user_dir(app, info.id)?.join(format!("{name}.json"))).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    let skip = crate::editors::not_in_presets(info.id);
-    Some(
-        v.get("params")?
-            .as_object()?
-            .iter()
-            .filter(|(k, val)| {
-                info.params.iter().any(|p| p.id == k.as_str())
-                    && k.as_str() != "bypass"
-                    && !skip.contains(&k.as_str())
-                    && val.as_f64().is_some_and(f64::is_finite)
-            })
-            .map(|(k, val)| (k.clone(), val.clone()))
-            .collect(),
-    )
+    soundcraft_editors::preset_house::user_params_in(app.preset_dir.as_deref(), info, name, crate::editors::not_in_presets(info.id))
 }
-
 /// A factory preset's parameters by name.
 fn factory_params(info: &PluginInfo, name: &str) -> Option<Map<String, Value>> {
     crate::fs_presets::factory_groups(info)
