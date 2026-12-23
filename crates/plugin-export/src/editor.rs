@@ -65,6 +65,7 @@ pub const EDITORS: &[&str] = &[
     "fs_shale",
     "fs_levelup",
     "fs_copyq",
+    "fs_cleanq",
 ];
 
 /// The module id the editor's snapshot carries (a plug-in has one module).
@@ -335,6 +336,22 @@ impl EditorHost for PlugHost {
                 Ok(out)
             }
             "mix.copyq_measure" => copyq::measure(&params),
+            "mix.module_guides" | "mix.module_ceiling" if self.shared.export.id == "fs_cleanq" => {
+                let (st, out) = cleanq::edit(id, &self.shared.engine_state(), &params)?;
+                self.set_state(host, &st, None);
+                Ok(out)
+            }
+            // The plain store of the module's state (CleanQ's bookkeeping).
+            "mix.module_state" if engine_owns_state(&self.shared) => {
+                let bytes = match params.get("state") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::String(b)) => soundcraft_model::b64::decode(b).ok_or("`state` must be base64")?,
+                    Some(_) => return Err("`state` must be base64 or null".into()),
+                };
+                let n = bytes.len();
+                self.set_state(host, &bytes, None);
+                Ok(serde_json::json!({"bytes": n}))
+            }
             "mix.module_add" => Err("Adding a module works inside FreeDAWm".into()),
             _ => Err("This works inside FreeDAWm".into()),
         }
@@ -734,6 +751,90 @@ impl Slot {
     }
 }
 
+/// CleanQ's DAW commands, done inside the plug-in (`crates/engine/src/cmd/module_ceiling.rs`
+/// does them in FreeDAWm): the guides and the ceiling, kept in its state next to each other.
+/// The editor's Learn lays its ceiling through `mix.module_ceiling` too.
+mod cleanq {
+    use serde_json::{Value, json};
+    use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling::{self as cl, Ceiling, GRID_N, NUM_NODES, Point};
+    use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling_state::CeilingState;
+    use soundcraft_dsp::plugins::fs::cleanq::clean_q_guide_templates::{self as templates, TEMPLATES};
+    use soundcraft_dsp::plugins::fs::cleanq::clean_q_guides::Guides;
+
+    /// `mix.module_guides` or `mix.module_ceiling` on `state`: the new state and the answer.
+    pub fn edit(id: &str, state: &[u8], p: &Value) -> Result<(Vec<u8>, Value), String> {
+        let mut st = CeilingState::read(state).unwrap_or_default();
+        let out = if id == "mix.module_guides" { guides(&mut st, p)? } else { ceiling(&mut st, p)? };
+        Ok((st.write(), out))
+    }
+
+    fn guides(st: &mut CeilingState, p: &Value) -> Result<Value, String> {
+        let template = match p.get("template") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(k)) => Some(templates::template(k).ok_or_else(|| {
+                let ids: Vec<&str> = TEMPLATES.iter().map(|t| t.id).collect();
+                format!("no guide template `{k}` (one of: {})", ids.join(", "))
+            })?),
+            Some(_) => return Err("`template` must be a template's id or name".into()),
+        };
+        let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(false);
+        let mut out = json!({});
+        match (template, p.get("guides")) {
+            (Some(_), Some(g)) if !g.is_null() => return Err("give `guides` or `template`, not both".into()),
+            (Some(tpl), _) => {
+                let a = templates::apply(&mut st.guides, tpl, replace);
+                out = json!({"added": a.added, "skipped": a.skipped, "full": a.full});
+            }
+            (None, Some(Value::Null)) => st.guides = Guides::default(),
+            (None, Some(v @ Value::Array(_))) => st.guides = Guides::from_json(v),
+            (None, _) => return Err("`guides` (an array, or null) or a `template` required".into()),
+        }
+        out["guides"] = json!(st.guides.list.len());
+        Ok(out)
+    }
+
+    fn ceiling(st: &mut CeilingState, p: &Value) -> Result<Value, String> {
+        st.shape = match (p.get("learn"), p.get("points")) {
+            (Some(_), Some(_)) => return Err("give `learn` or `points`, not both".into()),
+            (Some(l), None) => {
+                let grid: Vec<f64> =
+                    l.as_array().ok_or("`learn` must be an array of numbers")?.iter().filter_map(Value::as_f64).filter(|d| d.is_finite()).collect();
+                if grid.is_empty() {
+                    return Err("Nothing captured yet: play something first.".into());
+                }
+                if grid.len() != GRID_N {
+                    return Err(format!("`learn` must hold {GRID_N} finite values"));
+                }
+                let c = cl::auto_ceiling(&grid);
+                if !c.is_valid() {
+                    return Err("Not enough signal to generate from.".into());
+                }
+                c
+            }
+            (None, Some(Value::Null)) => Ceiling::default(),
+            (None, Some(v)) => {
+                let arr = v.as_array().filter(|a| a.len() == NUM_NODES).ok_or_else(|| format!("a ceiling is always {NUM_NODES} [hz, db] nodes"))?;
+                let mut c = Ceiling::default();
+                for pt in arr {
+                    let pair = pt.as_array().filter(|a| a.len() == 2).ok_or("each point is [hz, db]")?;
+                    let (Some(hz), Some(db)) = (pair.first().and_then(Value::as_f64), pair.get(1).and_then(Value::as_f64)) else {
+                        return Err("each point is [hz, db]".into());
+                    };
+                    if !hz.is_finite() || !db.is_finite() {
+                        return Err("points must be finite".into());
+                    }
+                    c.pts.push(Point { hz: hz.clamp(cl::GRID_LO, cl::GRID_HI), db: db.clamp(-120.0, 0.0) });
+                }
+                c.sort();
+                c
+            }
+            (None, None) => return Err("`learn` or `points` required".into()),
+        };
+        let points = if st.shape.pts.is_empty() { Value::Null } else { json!(st.shape.pts.iter().map(|p| [p.hz, p.db]).collect::<Vec<_>>()) };
+        Ok(json!({"points": points}))
+    }
+}
+
 /// CopyQ's DAW commands, done inside the plug-in (`crates/engine/src/cmd/copyq.rs` does them
 /// in FreeDAWm): the same parameters and answers.
 mod copyq {
@@ -954,6 +1055,66 @@ mod tests {
         assert!(ph.command(&host, "mix.copyq_measure", serde_json::json!({}), None).is_err());
         assert!(ph.command(&host, "mix.module_add", serde_json::json!({"plugin": "fs_cleanq"}), None).is_err());
         assert!(ph.load_reference(&host, 0, Some("/nonexistent.wav")).is_err(), "CopyQ has no reference slots");
+    }
+
+    /// CleanQ's guides and ceiling are edited in the plug-in's state (what Learn and Draw write),
+    /// made ready for the audio thread, and the plain state store works.
+    #[test]
+    fn cleanq_edits_its_state_inside_the_plug_in() {
+        use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling::{GRID_N, NUM_NODES};
+        use soundcraft_dsp::plugins::fs::cleanq::clean_q_ceiling_state::CeilingState;
+        let shared = Shared::new(crate::export("fs_cleanq").unwrap()).unwrap();
+        struct Quiet;
+        impl Link for Quiet {
+            fn begin(&self, _: usize) {}
+            fn perform(&self, _: usize, _: f32) {}
+            fn end(&self, _: usize) {}
+        }
+        let mut ph = PlugHost {
+            ins: snapshot(&shared),
+            shared: Arc::clone(&shared),
+            link: Arc::new(Quiet),
+            gestures: ParamGestures::default(),
+            dirty: None,
+            status: None,
+            presets: None,
+        };
+        let ins = ph.ins.clone();
+        let host = Host {
+            track: soundcraft_model::TrackId(0),
+            ins: &ins,
+            info: shared.info,
+            meters: None,
+            sr: 48_000.0,
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0)),
+            session: Arc::new(soundcraft_model::Session::default()),
+        };
+        let r = ph.command(&host, "mix.module_guides", serde_json::json!({"template": "male_vocal"}), Some("g")).unwrap();
+        assert!(r["added"].as_u64().unwrap() > 0);
+        let st = CeilingState::read(&shared.engine_state()).unwrap();
+        assert_eq!(st.guides.list.len() as u64, r["guides"].as_u64().unwrap());
+        // Learn: a capture that turns lays a ceiling; the guides stay.
+        let grid: Vec<f64> = (0..GRID_N).map(|i| -40.0 - 20.0 * ((i as f64) / 40.0).sin().abs()).collect();
+        let r = ph.command(&host, "mix.module_ceiling", serde_json::json!({"learn": grid}), None).unwrap();
+        assert_eq!(r["points"].as_array().unwrap().len(), NUM_NODES);
+        let st = CeilingState::read(&shared.engine_state()).unwrap();
+        assert!(st.shape.is_valid());
+        assert!(!st.guides.list.is_empty());
+        assert!(shared.prepared.lock().unwrap().fresh, "the ceiling is made ready for the audio thread");
+        assert_eq!(ph.ins.state_bytes(), Some(shared.engine_state()));
+        // Draw, then Clear.
+        let pts: Vec<[f64; 2]> = (0..NUM_NODES).map(|i| [20.0 * 1.5f64.powi(i as i32), -30.0]).collect();
+        ph.command(&host, "mix.module_ceiling", serde_json::json!({"points": pts}), Some("ceiling")).unwrap();
+        assert!(CeilingState::read(&shared.engine_state()).unwrap().shape.is_valid());
+        let r = ph.command(&host, "mix.module_ceiling", serde_json::json!({"points": null}), None).unwrap();
+        assert!(r["points"].is_null());
+        assert!(ph.command(&host, "mix.module_ceiling", serde_json::json!({"points": [[1.0, 2.0]]}), None).is_err());
+        // The plain store.
+        let before = shared.engine_state();
+        let b64 = soundcraft_model::b64::encode(&before);
+        assert_eq!(ph.command(&host, "mix.module_state", serde_json::json!({"state": b64}), None).unwrap()["bytes"], serde_json::json!(before.len()));
+        assert_eq!(shared.engine_state(), before);
+        assert!(ph.command(&host, "edit.undo", serde_json::json!({}), None).is_err(), "undo is the host's");
     }
 
     #[test]

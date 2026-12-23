@@ -21,7 +21,7 @@ The fifth group is the instruments: **Burley** (`subtractive_synth`), **Steeple*
 The plug-in side of both formats is written here by hand: no plug-in framework, no SDK files.
 The VST3 interfaces are declared in `src/vst3.rs` from the SDK's documented ABI; CLAP uses the
 `clap-sys` bindings FreeDAWm's CLAP host already uses. The 17 FireStation effects,
-Rez, Lull, Sprawl, Keel, Heft, Plumb (`autopitch`), Shale, LevelUp, CopyQ and the four meters (Spectrum,
+Rez, Lull, Sprawl, Keel, Heft, Plumb (`autopitch`), Shale, LevelUp, CopyQ, CleanQ and the four meters (Spectrum,
 Loudness Meter, Phase Meter, Tuner) open **FreeDAWm's own editors** inside the DAW (see [Editors](#editors)); the others show the host's generic
 parameter controls until their editor is wired (one line each, `EDITORS` in `src/editor.rs`).
 
@@ -187,7 +187,7 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
 
   | Plug-in | Needs from a FreeDAWm session | Standalone |
   |---|---|---|
-  | every export with an editor display (Manners, Sift, Transient, Vint, Rez, CleanQ, CopyQ, LevelUp, Shale, Plumb, the four meters) | its `Plugin::analysis` / `readouts`, shown by its editor | shown in the plug-in's editor, published from the audio thread through the shared store (CleanQ, CopyQ and LevelUp have no editor in the plug-in yet); the sound is the same |
+  | every export with an editor display (Manners, Sift, Transient, Vint, Rez, CleanQ, CopyQ, LevelUp, Shale, Plumb, the four meters) | its `Plugin::analysis` / `readouts`, shown by its editor | shown in the plug-in's editor, published from the audio thread through the shared store ; the sound is the same |
   | Spectrum, Loudness Meter, Phase Meter, Tuner | (meters: their value is the readout) | pass the audio through untouched (Tuner: or mutes it, its Mute switch); show nothing yet; Loudness's and Phase Meter's Reset are actions for the editor |
   | Plumb (`autopitch`) | the song's Key ruler (`follows_song_key`, `set_song_keys`) | its own **Key** (13 choices) and **Scale** parameters; Key = "Follow the song" (the default) has no song to follow and corrects to C in the chosen Scale. Choose a key on the plug-in |
   | CopyQ | link groups (`set_link`: one track's measurement matched on others) | unlinked: works as a single module on its own measurement and its saved targets (its own state, saved in the blob). Its editor sets the targets (`mix.module_copyq`, done in the plug-in: written into its state) and measures profiles from a file or a factory slope (`mix.copyq_measure`); measuring the edit selection, Freeze and Send to CleanQ need a session and say so |
@@ -222,8 +222,8 @@ table). They come from `soundcraft-editors` (the editors split out of the app's 
 without the app's engine, playback, networking or ML); everything that touches it is
 `src/editor.rs`.
 
-- **Which plug-ins**: `EDITORS` in `src/editor.rs` (30 plug-ins: the 17 FireStation effects, Rez, Lull, Sprawl, Keel, Heft, Spectrum, Loudness
-  Meter, Phase Meter, Tuner, Plumb, Shale, LevelUp, CopyQ; CleanQ next). Adding one
+- **Which plug-ins**: `EDITORS` in `src/editor.rs` (31 plug-ins: the 17 FireStation effects, Rez, Lull, Sprawl, Keel, Heft, Spectrum, Loudness
+  Meter, Phase Meter, Tuner, Plumb, Shale, LevelUp, CopyQ, CleanQ). Adding one
   whose editor is on `EditorHost` is one line there; the others return no view (VST3
   `createView` gives null, CLAP has no `gui` extension) and hosts show generic controls.
 - **VST3**: `IEditController::createView("editor")` returns an `IPlugView` (with
@@ -261,6 +261,10 @@ without the app's engine, playback, networking or ML); everything that touches i
   `Insert::state` is that state and `set_state` hands it to the engine
   (`Shared::set_engine_state`, made ready off the audio thread); other editors keep their UI
   state there (the `FDUI` trailer).
+- **CleanQ** edits its guides and ceiling in its own state (`mix.module_guides`,
+  `mix.module_ceiling` with `points` or `learn`, and the plain `mix.module_state`, done in the
+  plug-in as `crates/engine/src/cmd/module_ceiling.rs` does them); its Learn → Auto Generate
+  writes the ceiling the same way. Undo is the host's (the editor's own Undo is not drawn).
 - **Files.** The editors' open dialogs are `rfd`'s, as in the app (modal on the editor's
   thread; on Linux the desktop portal through a `dlopen`ed libdbus, else zenity; with neither
   the status line says so). Amp's Load IR… decodes the file there (`irs::user_impulse`, any

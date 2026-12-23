@@ -290,7 +290,13 @@ mod linux {
 
     /// A drag up from `at` (window coordinates): press, eight steps of 5 px with the editor
     /// serviced between them, release.
-    fn drag(x: &X, ed: &mut dyn PluginEditor, win: u32, at: (i32, i32)) {
+    /// Whether a plug-in's editor is driven by horizontal drags here: CleanQ's one continuous
+    /// control at its defaults is the top bar's Out slider (its graph has no band yet).
+    fn horizontal(e: &Export) -> bool {
+        e.id == "fs_cleanq"
+    }
+
+    fn drag(x: &X, ed: &mut dyn PluginEditor, win: u32, at: (i32, i32), sideways: bool) {
         let (ox, oy) = x.origin(win);
         let (px, py) = (i32::from(ox) + at.0, i32::from(oy) + at.1);
         x.motion(px as i16, py as i16);
@@ -298,7 +304,8 @@ mod linux {
         x.button(true);
         pump(ed, 60);
         for k in 1..=8 {
-            x.motion(px as i16, (py - 5 * k) as i16);
+            let (mx, my) = if sideways { (px + 5 * k, py) } else { (px, py - 5 * k) };
+            x.motion(mx as i16, my as i16);
             pump(ed, 40);
         }
         x.button(false);
@@ -334,15 +341,20 @@ mod linux {
     /// ends one parameter's edit.
     fn find_dial(x: &X, e: &Export) -> (i32, i32) {
         let (w, h) = expected_size(e);
-        for fy in [0.35f32, 0.45, 0.55, 0.65, 0.75, 0.85, 0.25] {
-            for fx in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] {
-                let at = ((w as f32 * fx) as i32, (h as f32 * fy) as i32);
+        let grid = [0.35f32, 0.45, 0.55, 0.65, 0.75, 0.85, 0.25].into_iter().flat_map(|fy| {
+            [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9].into_iter().map(move |fx| ((w as f32 * fx) as i32, (h as f32 * fy) as i32))
+        });
+        // The top bar (20 host px down, scaled like the editor): finer steps, for its sliders.
+        let scale = h as f32 / editor::default_size(e.id, 1.0).map_or(h as f32, |s| s.1 as f32);
+        let bar = (1..40).map(|k| ((w as f32 * k as f32 / 40.0) as i32, (20.0 * scale) as i32));
+        for at in grid.chain(bar) {
+            {
                 let mut p = host_plugin(Host::Vst3, e);
                 let mut ed = p.editor().expect("editor");
                 ed.open().expect("open");
                 drawn(ed.as_mut(), e.id);
                 let win = window(x, e);
-                drag(x, ed.as_mut(), win, at);
+                drag(x, ed.as_mut(), win, at, horizontal(e));
                 let g = ed.take_gestures();
                 ed.close();
                 // A dial whose new value is audible on the test signal (some act only in a mode
@@ -379,7 +391,7 @@ mod linux {
         let win = window(x, e);
 
         // A drag on the dial: nothing processed yet, so the engine starts from the new value.
-        drag(x, ed.as_mut(), win, at);
+        drag(x, ed.as_mut(), win, at, horizontal(e));
         let mut g = ed.take_gestures();
         let changed = drawn(ed.as_mut(), &what);
         // Where the picture changed: the dial, its value readout, or both (Sift's band controls
@@ -579,7 +591,7 @@ mod linux {
         for fy in [0.35f32, 0.45, 0.55, 0.65, 0.75] {
             for fx in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] {
                 let at = ((w as f32 * fx) as i32, (h as f32 * fy) as i32);
-                drag(x, ed, win, at);
+                drag(x, ed, win, at, horizontal(e));
                 if one_gesture(&ed.take_gestures()).is_some() {
                     return at;
                 }

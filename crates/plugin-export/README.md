@@ -76,7 +76,7 @@ Good to know
 ------------
 
 - The FireStation effects (Comp … Vint), Rez, Lull, Sprawl, Keel, Heft, Plumb, Shale, LevelUp,
-  CopyQ, Spectrum, Loudness Meter, Phase Meter and Tuner open the same editor window as in
+  CopyQ, CleanQ, Spectrum, Loudness Meter, Phase Meter and Tuner open the same editor window as in
   FreeDAWm. The other plug-ins show your DAW's own generic controls for now.
 - LevelUp's reference tracks and CopyQ's profiles load from audio files you pick (keep the files
   where they are: the project remembers their location). CopyQ's Freeze and measuring from a
@@ -107,5 +107,5 @@ Good to know
   own samples onto pads needs the custom window, which is coming.
 - Lift and Pantry play samples you load, and loading needs the custom window, which is coming:
   until then they are silent.
-- Meters and analysis displays show in the editors above. CleanQ's window is coming.
+- Meters and analysis displays show in the editors above.
 - Projects save every parameter; reopening a project restores the exact sound.
