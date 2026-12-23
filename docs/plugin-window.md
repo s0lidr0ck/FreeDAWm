@@ -53,8 +53,9 @@ scale.
 
 The UI closure gets the window's root `egui::Ui` (egui 0.36's `Context::run_ui`); `ui.ctx()` is
 the context. It must be `Send`: with `Driver::Internal` on Linux it runs on the window's own thread.
-Fonts are the caller's: pass the app's set (`soundcraft_ui_egui::fonts::definitions()`) in
-`WindowOptions::fonts`, or egui's defaults are used.
+Fonts are the caller's: pass the editors' set (`soundcraft_editors::fonts::definitions_with(true)`,
+the same fonts the app draws them in, without linking the app) in `WindowOptions::fonts`, or egui's
+defaults are used.
 
 ## How the shell maps the host calls
 
