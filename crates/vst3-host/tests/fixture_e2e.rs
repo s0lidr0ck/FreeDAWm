@@ -359,8 +359,9 @@ fn host_set_controller_param_survives_state_round_trip() {
 fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     let id = id_of("Fixture Gain");
     let mut p = soundcraft_vst3_host::instantiate_plugin(&id).unwrap();
-    // Editor windows are hosted on macOS and Windows; elsewhere the probe reports "unsupported".
-    if cfg!(any(target_os = "macos", windows)) {
+    // Editor windows are hosted on macOS, Windows and Linux (X11); elsewhere the probe reports
+    // "unsupported".
+    if cfg!(any(target_os = "macos", windows, target_os = "linux")) {
         assert_eq!(p.editor_size(), Ok((320, 240)));
     } else {
         assert!(p.editor_size().is_err());
@@ -371,6 +372,12 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     assert!(ed.idle().is_empty());
     if cfg!(any(target_os = "macos", windows)) {
         assert!(ed.open().unwrap_err().contains("main thread"), "test threads are not the main thread");
+    } else if cfg!(target_os = "linux") {
+        // An X11 window needs a display (opening one is tested with Xvfb by
+        // crates/plugin-export/tests/editors.rs, so none is opened here).
+        if std::env::var_os("DISPLAY").is_none() {
+            assert!(ed.open().is_err(), "no X display");
+        }
     } else {
         assert!(ed.open().is_err(), "unsupported elsewhere");
     }
