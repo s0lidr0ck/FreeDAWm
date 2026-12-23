@@ -871,7 +871,13 @@ impl Frame {
         self.host.after_loads();
         let ins = self.host.instrument_now();
         self.host.drops.clear();
-        let rect = instruments::ui(&mut self.host, ui, TRACK, &ins, false);
+        // A window drawn taller than it opens (Lift with more rows showing) scrolls rather than
+        // hiding its lower controls.
+        let rect = egui::ScrollArea::both()
+            .id_salt("instrument-window")
+            .auto_shrink([false, false])
+            .show(ui, |ui| instruments::ui(&mut self.host, ui, TRACK, &ins, false))
+            .inner;
         self.host.take_drops(ui.ctx());
         self.status_line(ui, rect);
         ui.ctx().request_repaint_after(REFRESH);

@@ -15,13 +15,15 @@ pub fn has_window(plugin: &str) -> bool {
     INSTRUMENTS.contains(&plugin)
 }
 
-/// The size `plugin`'s window opens at (the app's instrument window's default size).
+/// The size `plugin`'s window opens at: what it draws at its defaults.
 pub fn size(plugin: &str) -> Option<Vec2> {
     match plugin {
         crate::juke_window::JUKE => Some(crate::juke_window::WINDOW_SIZE),
-        crate::sampler_window::SAMPLER => Some(vec2(crate::lift::W + 24.0, 640.0)),
-        crate::pantry::PANTRY => Some(vec2(crate::pantry::W + 24.0, 660.0)),
-        _ => crate::synth_face::size(plugin).map(|s| s + vec2(24.0, 24.0)),
+        // What each window draws at its defaults (checked by ui-egui's standalone_instruments
+        // test), so a plug-in window shows all of it with no empty margin.
+        crate::sampler_window::SAMPLER => Some(vec2(crate::lift::W - 16.0, 860.0)),
+        crate::pantry::PANTRY => Some(vec2(crate::pantry::W - 16.0, 600.0)),
+        _ => crate::synth_face::size(plugin).map(|s| s + vec2(8.0, 12.0)),
     }
 }
 

@@ -1622,6 +1622,17 @@ mod tests {
         out
     }
 
+    /// Plumb starts on Key C in a plug-in (no song to follow), and says so to the host.
+    #[test]
+    fn plumb_starts_on_key_c() {
+        let s = Shared::new(crate::export("autopitch").unwrap()).unwrap();
+        let k = s.index_of_name("key").unwrap();
+        assert_eq!(s.info.params[k].default, 1.0);
+        assert_eq!(s.info.params[k].format(s.info.params[k].default), "C");
+        assert_eq!(soundcraft_dsp::plugin_info("autopitch").unwrap().params[k].default, 0.0, "FreeDAWm's own Plumb still follows the song");
+        assert_eq!(s.value(k), 1.0, "a fresh Plumb is on C");
+    }
+
     /// Clearing a LevelUp reference reaches the engine: the slot is handed over empty, not left
     /// playing the old file until the project reopens.
     #[test]

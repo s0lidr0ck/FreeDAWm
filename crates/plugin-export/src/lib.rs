@@ -315,10 +315,33 @@ pub const EXPORTS: [Export; 37] = [
 
 impl Export {
     /// The engine's parameter table and description.
+    /// The engine's parameter table and description, with the defaults a plug-in starts from
+    /// where they differ from FreeDAWm's ([`PLUG_IN_DEFAULTS`]).
     pub fn info(&self) -> Option<&'static PluginInfo> {
-        soundcraft_dsp::plugin_info(self.id)
+        static PLUMB: std::sync::OnceLock<Option<&'static PluginInfo>> = std::sync::OnceLock::new();
+        let base = soundcraft_dsp::plugin_info(self.id)?;
+        let changes: Vec<&(&str, &str, f32)> = PLUG_IN_DEFAULTS.iter().filter(|(id, _, _)| *id == self.id).collect();
+        if changes.is_empty() {
+            return Some(base);
+        }
+        // Only Plumb has one so far; a second engine needs its own cell.
+        debug_assert_eq!(self.id, "autopitch");
+        *PLUMB.get_or_init(|| {
+            let mut params = base.params.to_vec();
+            for (_, param, value) in changes {
+                params.iter_mut().find(|p| p.id == *param)?.default = *value;
+            }
+            let mut info = base.clone();
+            info.params = Box::leak(params.into_boxed_slice());
+            Some(&*Box::leak(Box::new(info)))
+        })
     }
 }
+
+/// Parameter defaults a plug-in starts from instead of FreeDAWm's: `(engine, parameter, value)`.
+/// Plumb's Key follows the song in FreeDAWm; a plug-in has no song, so it starts on C (Major, the
+/// Scale's default), shown as such rather than as "Follow the song".
+pub const PLUG_IN_DEFAULTS: &[(&str, &str, f32)] = &[("autopitch", "key", 1.0)];
 
 /// The export with this `soundcraft_dsp` id.
 pub fn export(id: &str) -> Option<&'static Export> {

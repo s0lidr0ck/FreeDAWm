@@ -126,7 +126,11 @@ fn wav(freq: f32, secs: f32) -> Vec<u8> {
 }
 
 fn dir() -> PathBuf {
-    let d = std::env::temp_dir().join(format!("sc-standalone-inst-{}", std::process::id()));
+    // A folder per call: the tests run in parallel, and one rewriting a file another is reading
+    // made that read fail now and then.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("sc-standalone-inst-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap_or_else(|e| panic!("{e}"));
     for (n, f, s) in [("tone.wav", 220.0, 1.0), ("Piano C3 v95.wav", 130.8, 0.8), ("Piano C4 v95.wav", 261.6, 0.8), ("Piano C5 v95.wav", 523.3, 0.8)]
     {
@@ -300,6 +304,9 @@ fn the_instrument_windows_draw_standalone_as_in_the_app() {
         settle(&mut hs);
         let rect = hs.state().rect.intersect(Rect::from_min_size(Pos2::ZERO, SCREEN));
         assert!(rect.width() > 300.0 && rect.height() > 200.0, "{plugin}: drew {rect:?}");
+        // A plug-in window opens at `size`: it must hold the whole window, with no empty margin.
+        let want = soundcraft_editors::instruments::size(plugin).unwrap();
+        assert!((rect.size() - want).abs().max_elem() <= 1.0, "{plugin}: drew {:?}, but its window opens at {want:?}", rect.size());
         let alone = hs.render().unwrap_or_else(|e| panic!("{plugin}: {e}"));
         let (a, b) = (crop(&in_app, rect), crop(&alone, rect));
         let (mean, max, share) = diff(&a, &b);
