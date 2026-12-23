@@ -737,8 +737,9 @@ impl Shared {
                 }
             }
         }
-        // A cleared instrument slot is emptied in the engine too.
-        if asset.is_some() || instrument {
+        // A cleared slot is emptied in the engine too (an instrument's sample, a LevelUp
+        // reference); Amp's cleared IR is its built-in cabinet, handed over like any other.
+        {
             let mut u = self.user_assets.lock().unwrap_or_else(PoisonError::into_inner);
             if !self.assets_fresh.load(Ordering::Acquire) {
                 u.pending.clear();
@@ -1619,6 +1620,27 @@ mod tests {
             out.extend_from_slice(engine.output(0).unwrap());
         }
         out
+    }
+
+    /// Clearing a LevelUp reference reaches the engine: the slot is handed over empty, not left
+    /// playing the old file until the project reopens.
+    #[test]
+    fn a_cleared_reference_is_emptied_in_the_engine() {
+        let dir = std::env::temp_dir().join(format!("plugin-export-ref-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ref.wav");
+        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        write_wav(&file, 48_000, &tone);
+        let s = Shared::new(crate::export("fs_levelup").unwrap()).unwrap();
+        s.set_user_asset("ref0", Some(&file.display().to_string())).unwrap();
+        assert!(s.user_assets.lock().unwrap().current.contains_key("ref0"));
+        s.set_user_asset("ref0", None).unwrap();
+        let u = s.user_assets.lock().unwrap();
+        assert!(!u.current.contains_key("ref0"), "the cleared reference is still held as current");
+        assert!(matches!(u.pending.iter().find(|(k, _)| k == "ref0"), Some((_, None))), "the engine is not told to empty ref0");
+        drop(u);
+        assert!(!s.ui_memory().assets.contains_key("ref0"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
