@@ -18,22 +18,24 @@ crate-type = ["cdylib", "rlib"]
 # window). Without it every plug-in shows the host's generic parameter editor; `xtask` builds
 # without it (it reads only the export table).
 default = ["editor"]
-editor = ["dep:soundcraft-editors", "dep:soundcraft-plugin-window", "dep:soundcraft-model", "dep:serde_json", "dep:egui"]
+editor = ["dep:soundcraft-editors", "dep:soundcraft-plugin-window", "dep:soundcraft-model", "dep:serde_json", "dep:egui", "dep:rfd"]
 
 [dependencies]
 soundcraft-dsp.workspace = true
 soundcraft-sysmem.workspace = true
+soundcraft-audio-io.workspace = true
 clap-sys = "0.5"
 soundcraft-editors = { workspace = true, optional = true }
 soundcraft-plugin-window = { workspace = true, optional = true }
 soundcraft-model = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
+# The editors' file dialogs (Amp's Load IR…), as the app uses it.
+rfd = { workspace = true, optional = true }
 
 [dev-dependencies]
 soundcraft-vst3-host.workspace = true
 soundcraft-clap-host.workspace = true
-soundcraft-audio-io.workspace = true
 
 # The editor test drives the editors with XTEST and reads their pictures back.
 [target.'cfg(all(unix, not(target_vendor = "apple")))'.dev-dependencies]

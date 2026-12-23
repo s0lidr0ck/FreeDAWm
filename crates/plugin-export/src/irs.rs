@@ -58,6 +58,73 @@ pub fn amp_assets(rate: f64) -> Vec<(&'static str, Arc<dyn SampleSource>)> {
     out
 }
 
+/// The largest impulse response file read (a few seconds of 192 kHz stereo float is under 10 MB).
+const MAX_IR_FILE_BYTES: u64 = 32 << 20;
+
+/// An impulse response file chosen by the user (any format FreeDAWm reads), its first channel
+/// made ready at `rate` as the app makes it (`mix.module_ir`). Never on the audio thread.
+pub fn user_impulse(path: &str, rate: f64) -> Result<Arc<dyn SampleSource>, String> {
+    let p = std::path::Path::new(path);
+    let len = std::fs::metadata(p).map_err(|e| format!("{path}: {e}"))?.len();
+    if len > MAX_IR_FILE_BYTES {
+        return Err(format!("{path}: too large for an impulse response"));
+    }
+    let bytes = std::fs::read(p).map_err(|e| format!("{path}: {e}"))?;
+    let ext = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let (info, buf) = soundcraft_audio_io::decode(&bytes, ext.as_deref()).map_err(|e| format!("{path}: {e}"))?;
+    let first = buf.channels.first().filter(|c| !c.is_empty()).ok_or_else(|| format!("{path}: no audio"))?;
+    let ir = ImpulseAsset::new(first, f64::from(info.sample_rate), rate).map_err(|e| format!("{path}: {e}"))?;
+    Ok(Arc::new(ir))
+}
+
+/// The largest reference file read (a long mix as 32-bit float WAV at 96 kHz fits).
+const MAX_REFERENCE_FILE_BYTES: u64 = 2 << 30;
+/// The most samples (frames x channels) a reference holds at the engine's rate: 30 minutes of
+/// stereo at 96 kHz.
+const MAX_REFERENCE_SAMPLES: usize = 30 * 60 * 96_000 * 2;
+
+/// A reference track chosen by the user (LevelUp's Reference tab), made ready as the app makes it
+/// (`mix.module_reference`): decoded whole, resampled to `rate`, measured. Never on the audio
+/// thread.
+pub fn user_reference(path: &str, rate: f64) -> Result<Arc<dyn SampleSource>, String> {
+    let p = std::path::Path::new(path);
+    let len = std::fs::metadata(p).map_err(|e| format!("{path}: {e}"))?.len();
+    if len > MAX_REFERENCE_FILE_BYTES {
+        return Err(format!("{path}: too large for a reference"));
+    }
+    let bytes = std::fs::read(p).map_err(|e| format!("{path}: {e}"))?;
+    let ext = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let rate_hz = rate.round().max(1.0) as u32;
+    let too_long = || format!("{path}: too long for a reference (at most 30 minutes of stereo at 96 kHz)");
+    if let Ok(info) = soundcraft_audio_io::probe(&bytes, ext.as_deref()) {
+        let samples = info.frames as f64 * f64::from(info.channels);
+        if samples.max(samples * rate / f64::from(info.sample_rate.max(1))) > MAX_REFERENCE_SAMPLES as f64 {
+            return Err(too_long());
+        }
+    }
+    let (_, buf) = soundcraft_audio_io::decode(&bytes, ext.as_deref()).map_err(|e| format!("{path}: {e}"))?;
+    drop(bytes);
+    if buf.frames() == 0 || buf.channels.is_empty() {
+        return Err(format!("{path}: no audio"));
+    }
+    let from = buf.sample_rate.max(1);
+    let channels = if from == rate_hz { buf.channels } else { soundcraft_dsp::offline::resample(&buf.channels, from, rate_hz) };
+    if channels.iter().map(Vec::len).sum::<usize>() > MAX_REFERENCE_SAMPLES {
+        return Err(too_long());
+    }
+    if channels.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(format!("{path}: the audio holds non-finite samples"));
+    }
+    let r = soundcraft_dsp::plugins::fs::levelup::ReferenceAudio::new(rate_hz as f32, channels).map_err(|e| format!("{path}: {e}"))?;
+    Ok(Arc::new(r))
+}
+
+/// The file `path` made ready as the engine's asset `key`: a reference track for
+/// [`soundcraft_dsp::REFERENCE_KEYS`], else an impulse response.
+pub fn user_asset(key: &str, path: &str, rate: f64) -> Result<Arc<dyn SampleSource>, String> {
+    if soundcraft_dsp::REFERENCE_KEYS.contains(&key) { user_reference(path, rate) } else { user_impulse(path, rate) }
+}
+
 /// One bundled WAV as an [`ImpulseAsset`] at `rate`.
 fn impulse(wav: &[u8], rate: f64) -> Option<Arc<dyn SampleSource>> {
     let (file_rate, ch0) = decode_wav_first_channel(wav)?;

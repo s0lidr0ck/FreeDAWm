@@ -75,10 +75,16 @@ Then rescan plug-ins in your DAW. They appear under the vendor "FreeDAWm".
 Good to know
 ------------
 
-- The 17 FireStation effects (Comp … Vint) open the same editor window as in FreeDAWm. The
-  other plug-ins show your DAW's own generic controls for now.
+- The FireStation effects (Comp … Vint), Rez, Lull, Sprawl, Keel, Heft, Plumb, Shale, LevelUp,
+  CopyQ, CleanQ, Spectrum, Loudness Meter, Phase Meter and Tuner open the same editor window as in
+  FreeDAWm. The other plug-ins show your DAW's own generic controls for now.
+- LevelUp's reference tracks and CopyQ's profiles load from audio files you pick (keep the files
+  where they are: the project remembers their location). CopyQ's Freeze and measuring from a
+  selection need FreeDAWm.
 - Your user presets are saved in FreeDAWm's preset folder, so they show up in FreeDAWm too.
-- Amp's "Load IR" file picker is not available in the plug-in yet.
+- Amp's "Load IR…" loads your own impulse response files (WAV or AIFF); the project
+  remembers the file's location, so keep the file where it is. On Linux the file dialog needs
+  xdg-desktop-portal (standard on GNOME/KDE) or zenity.
 - On Linux the editors need a working OpenGL/Vulkan driver (Mesa is fine).
 - The FireStation plug-ins (Comp … Vint, CleanQ, CopyQ, LevelUp, Shale) have a Bypass parameter,
   which DAWs use as their bypass switch; for the others use your DAW's own bypass.
@@ -90,8 +96,7 @@ Good to know
 - Plumb: pick the Key and Scale on the plug-in ("Follow the song" means C there, as a plug-in
   cannot read the song's key).
 - What needs a FreeDAWm session does not work in a plug-in: links between tracks (CopyQ,
-  LevelUp's IN/OUT pair, Shale's kit link: each plug-in works on its own) and LevelUp's
-  reference tracks (none can be loaded yet).
+  LevelUp's IN/OUT pair, Shale's kit link: each plug-in works on its own).
 - Delay, Filter, Reverb (pre-delay), Mod and Swale follow your DAW's tempo when synced.
 - Instruments play MIDI notes from your DAW. The CLAP versions also take pitch bend and
   controllers (mod wheel…); the VST3 versions take notes only for now.
@@ -102,8 +107,5 @@ Good to know
   own samples onto pads needs the custom window, which is coming.
 - Lift and Pantry play samples you load, and loading needs the custom window, which is coming:
   until then they are silent.
-- Meters and analysis displays of Manners, Sift, Transient and Vint show in their editors. The
-  displays of Spectrum, Loudness Meter, Phase Meter, Tuner, Rez, CleanQ, CopyQ and LevelUp need
-  their custom window, which is coming: until then the meter plug-ins pass the sound through
-  and show nothing.
+- Meters and analysis displays show in the editors above.
 - Projects save every parameter; reopening a project restores the exact sound.

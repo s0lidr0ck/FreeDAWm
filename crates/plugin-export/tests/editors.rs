@@ -110,9 +110,20 @@ mod linux {
         std::thread::sleep(Duration::from_millis(ms));
     }
 
+    /// Whether display `:n` is in use: its lock names a running process (a lock left by a server
+    /// that died is stale, and Xvfb takes the display over).
+    fn display_in_use(n: u32) -> bool {
+        std::fs::read_to_string(format!("/tmp/.X{n}-lock"))
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+            .is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+    }
+
+    /// An Xvfb server on a free display (`DISPLAY` set to it); `None` when Xvfb is not
+    /// installed. One that is installed but does not start fails the run.
     fn start_xvfb() -> Option<Child> {
-        for n in 70..100 {
-            if std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() || std::path::Path::new(&format!("/tmp/.X{n}-lock")).exists() {
+        for n in 70..200 {
+            if display_in_use(n) {
                 continue;
             }
             let child = Command::new("Xvfb")
@@ -123,7 +134,9 @@ mod linux {
                 .ok()?;
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(10) {
-                if std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() {
+                // Ready: the lock is this server's and its socket is there.
+                let ours = std::fs::read_to_string(format!("/tmp/.X{n}-lock")).ok().and_then(|p| p.trim().parse::<u32>().ok()) == Some(child.id());
+                if ours && std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() {
                     // SAFETY: single-threaded here (harness = false, before any window or thread).
                     unsafe { std::env::set_var("DISPLAY", format!(":{n}")) };
                     pause(200);
@@ -131,9 +144,9 @@ mod linux {
                 }
                 pause(50);
             }
-            return None;
+            panic!("editors: Xvfb did not start on :{n}");
         }
-        None
+        panic!("editors: no free X display for Xvfb");
     }
 
     fn installed() -> &'static (PathBuf, PathBuf) {
@@ -158,8 +171,26 @@ mod linux {
             Host::Clap => soundcraft_clap_host::create(&clap_id(e)),
         }
         .unwrap_or_else(|| panic!("{} does not instantiate", e.id));
+        if let Some(state) = engine_state(e) {
+            let shared = soundcraft_plugin_export::export(e.id).and_then(soundcraft_plugin_export::core::Shared::new).expect("shared");
+            shared.set_engine_state(state);
+            assert!(p.load_state(&shared.save_state(&shared.engine_state())), "{}: state refused", e.id);
+        }
         p.prepare(RATE, BLOCK, 2);
         p
+    }
+
+    /// The engine's own state a plug-in starts from here: CopyQ matches a bright target (with
+    /// none it passes its input through, whatever its controls say).
+    fn engine_state(e: &Export) -> Option<Vec<u8>> {
+        use soundcraft_dsp::plugins::fs::copyq::profile::{CopyQState, Profile};
+        (e.id == "fs_copyq")
+            .then(|| CopyQState { targets: vec![(1.0, Profile::tilt("Bright", 6.0))], source: Some(Profile::tilt("Flat", 0.0)) }.write())
+    }
+
+    /// The engine as the plug-in runs it, from the same state as [`host_plugin`].
+    fn with_state(e: &Export, params: &[(&'static str, f32)]) -> Box<dyn Plugin> {
+        reference_with_state(e, 2, params, &engine_state(e).unwrap_or_default())
     }
 
     /// Services the editor (the host's per-frame `idle`) for `ms`.
@@ -184,10 +215,26 @@ mod linux {
         let t = Instant::now();
         loop {
             pump(ed, 50);
-            if let Some(p) = ed.capture().filter(|p| colours(p) >= 24) {
-                // Two more frames, so the picture is settled (fonts, first layout).
-                pump(ed, 150);
-                return ed.capture().unwrap_or(p);
+            if let Some(mut p) = ed.capture().filter(|p| colours(p) >= 24) {
+                // Settled: the picture unchanged for 1.5 s (fonts, first layout, displays an
+                // editor works out on a worker thread, such as Sat's harmonics, and a busy
+                // machine that draws late). An editor that never holds still (a running
+                // animation) gives its picture after a while.
+                let since = Instant::now();
+                let mut still = Instant::now();
+                loop {
+                    pump(ed, 150);
+                    let Some(q) = ed.capture() else { return p };
+                    if q != p {
+                        still = Instant::now();
+                        p = q;
+                    } else if still.elapsed() >= Duration::from_millis(1500) {
+                        return p;
+                    }
+                    if since.elapsed() > Duration::from_secs(20) {
+                        return p;
+                    }
+                }
             }
             assert!(t.elapsed() < Duration::from_secs(30), "{what}: the editor never drew");
         }
@@ -243,7 +290,13 @@ mod linux {
 
     /// A drag up from `at` (window coordinates): press, eight steps of 5 px with the editor
     /// serviced between them, release.
-    fn drag(x: &X, ed: &mut dyn PluginEditor, win: u32, at: (i32, i32)) {
+    /// Whether a plug-in's editor is driven by horizontal drags here: CleanQ's one continuous
+    /// control at its defaults is the top bar's Out slider (its graph has no band yet).
+    fn horizontal(e: &Export) -> bool {
+        e.id == "fs_cleanq"
+    }
+
+    fn drag(x: &X, ed: &mut dyn PluginEditor, win: u32, at: (i32, i32), sideways: bool) {
         let (ox, oy) = x.origin(win);
         let (px, py) = (i32::from(ox) + at.0, i32::from(oy) + at.1);
         x.motion(px as i16, py as i16);
@@ -251,7 +304,8 @@ mod linux {
         x.button(true);
         pump(ed, 60);
         for k in 1..=8 {
-            x.motion(px as i16, (py - 5 * k) as i16);
+            let (mx, my) = if sideways { (px + 5 * k, py) } else { (px, py - 5 * k) };
+            x.motion(mx as i16, my as i16);
             pump(ed, 40);
         }
         x.button(false);
@@ -278,20 +332,29 @@ mod linux {
         info.params.iter().find(|p| host_param(p.id) == host_id).map(|p| p.id).unwrap_or_else(|| panic!("{}: no parameter {host_id}", e.id))
     }
 
+    /// The meters: their output is their input, whatever their controls say; their editors are
+    /// displays (checked by [`meter_in_host`]).
+    const METERS: [&str; 4] = ["spectrum", "loudness", "phase_meter", "tuner"];
+
     /// Where the dials are, per plug-in (window coordinates), found once with the VST3 host by
     /// the same scan the standalone editor test uses: the first spot a drag begins, moves and
     /// ends one parameter's edit.
     fn find_dial(x: &X, e: &Export) -> (i32, i32) {
         let (w, h) = expected_size(e);
-        for fy in [0.35f32, 0.45, 0.55, 0.65, 0.75, 0.85, 0.25] {
-            for fx in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] {
-                let at = ((w as f32 * fx) as i32, (h as f32 * fy) as i32);
+        let grid = [0.35f32, 0.45, 0.55, 0.65, 0.75, 0.85, 0.25].into_iter().flat_map(|fy| {
+            [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9].into_iter().map(move |fx| ((w as f32 * fx) as i32, (h as f32 * fy) as i32))
+        });
+        // The top bar (20 host px down, scaled like the editor): finer steps, for its sliders.
+        let scale = h as f32 / editor::default_size(e.id, 1.0).map_or(h as f32, |s| s.1 as f32);
+        let bar = (1..40).map(|k| ((w as f32 * k as f32 / 40.0) as i32, (20.0 * scale) as i32));
+        for at in grid.chain(bar) {
+            {
                 let mut p = host_plugin(Host::Vst3, e);
                 let mut ed = p.editor().expect("editor");
                 ed.open().expect("open");
                 drawn(ed.as_mut(), e.id);
                 let win = window(x, e);
-                drag(x, ed.as_mut(), win, at);
+                drag(x, ed.as_mut(), win, at, horizontal(e));
                 let g = ed.take_gestures();
                 ed.close();
                 // A dial whose new value is audible on the test signal (some act only in a mode
@@ -299,8 +362,8 @@ mod linux {
                 if let Some((host_id, v)) = one_gesture(&g) {
                     let param = dsp_param(e, &host_id);
                     let input = signal(FRAMES / 8);
-                    let mut a = reference(e, 2, &[(param, v)]);
-                    let mut b = reference(e, 2, &[]);
+                    let mut a = with_state(e, &[(param, v)]);
+                    let mut b = with_state(e, &[]);
                     if run_reference(a.as_mut(), false, &input, None, &[], &[]) != run_reference(b.as_mut(), false, &input, None, &[], &[]) {
                         return at;
                     }
@@ -328,7 +391,7 @@ mod linux {
         let win = window(x, e);
 
         // A drag on the dial: nothing processed yet, so the engine starts from the new value.
-        drag(x, ed.as_mut(), win, at);
+        drag(x, ed.as_mut(), win, at, horizontal(e));
         let mut g = ed.take_gestures();
         let changed = drawn(ed.as_mut(), &what);
         // Where the picture changed: the dial, its value readout, or both (Sift's band controls
@@ -349,9 +412,9 @@ mod linux {
         // The engine: the same silent block, then the dial's value from the next block on.
         let padded: Vec<Vec<f32>> = input.iter().map(|c| [vec![0.0f32; BLOCK], c.clone()].concat()).collect();
         let tail = |o: Vec<Vec<f32>>| -> Vec<Vec<f32>> { o.into_iter().map(|c| c[BLOCK..].to_vec()).collect() };
-        let mut want = reference(e, 2, &[]);
+        let mut want = with_state(e, &[]);
         let want = tail(run_reference(want.as_mut(), false, &padded, None, &[Change { at: BLOCK, param, value: last }], &[]));
-        let mut plain = reference(e, 2, &[]);
+        let mut plain = with_state(e, &[]);
         let plain = tail(run_reference(plain.as_mut(), false, &padded, None, &[], &[]));
         assert!(got != plain, "{what}: the drag on {param} changed nothing audible");
         assert!(got == want, "{what}: the audio is not bit-identical to the engine with {param} = {last}");
@@ -361,18 +424,35 @@ mod linux {
         );
 
         // Host automation: another value redraws the dial, the old one restores it.
-        let settled = drawn(ed.as_mut(), &what);
+        // Live displays (levels, spectra, holds) fed by the run above decay first: silence, a
+        // second at a time, until the picture holds still.
+        let quiet = |p: &mut dyn Plugin, ed: &mut dyn PluginEditor| {
+            let mut last: Option<Picture> = None;
+            for _ in 0..20 {
+                let mut block = vec![vec![0.0f32; BLOCK]; 2];
+                for _ in 0..(RATE as usize / BLOCK) {
+                    p.set_transport(&transport());
+                    p.process(&mut block, BLOCK);
+                    block.iter_mut().for_each(|c| c.fill(0.0));
+                }
+                pump(ed, 400);
+                let now = drawn(ed, "quiet");
+                if last.as_ref() == Some(&now) {
+                    return now;
+                }
+                last = Some(now);
+            }
+            last.unwrap_or_else(|| drawn(ed, "quiet"))
+        };
+        let settled = quiet(p.as_mut(), ed.as_mut());
         let info = soundcraft_dsp::plugin_info(e.id).expect("info");
         let pi = info.param(param).expect("param");
         let other = if (last - pi.min).abs() > (pi.max - last).abs() { pi.min } else { pi.max };
-        let mut block = vec![vec![0.0f32; BLOCK]; 2];
         assert!(p.set_param(&host_id, other), "{what}: set_param");
-        p.process(&mut block, BLOCK);
-        let moved = drawn(ed.as_mut(), &what);
+        let moved = quiet(p.as_mut(), ed.as_mut());
         assert!(differ(&settled, &moved, cx, cy, r) > 0.002, "{what}: automation of {param} to {other} did not redraw the dial");
         assert!(p.set_param(&host_id, last), "{what}: set_param back");
-        p.process(&mut block, BLOCK);
-        let back = drawn(ed.as_mut(), &what);
+        let back = quiet(p.as_mut(), ed.as_mut());
         let d = differ(&settled, &back, cx, cy, r);
         assert!(d < 0.01, "{what}: setting {param} back did not restore the dial ({d})");
 
@@ -383,16 +463,54 @@ mod linux {
         first
     }
 
+    /// A meter's editor: it opens and draws, its display follows the audio the plug-in hears
+    /// (the shared meters and analysis), and the audio passes through as the engine passes it.
+    fn meter_in_host(x: &X, h: Host, e: &Export) -> Picture {
+        let what = format!("{} via {}", e.id, h.name());
+        let mut p = host_plugin(h, e);
+        let mut ed = p.editor().unwrap_or_else(|| panic!("{what}: no editor"));
+        ed.open().unwrap_or_else(|err| panic!("{what}: open: {err}"));
+        let first = drawn(ed.as_mut(), &what);
+        assert_eq!((first.0, first.1), expected_size(e), "{what}: the window is the editor's size");
+        let input = signal(FRAMES / 2);
+        let got = run_host(p.as_mut(), &input, None, &[], &[]);
+        let mut want = with_state(e, &[]);
+        assert!(got == run_reference(want.as_mut(), false, &input, None, &[], &[]), "{what}: the audio is not the engine's");
+        pump(ed.as_mut(), 300);
+        let live = drawn(ed.as_mut(), &what);
+        let (w, hh) = (live.0 as i32, live.1 as i32);
+        let d = differ(&first, &live, w / 2, hh / 2, w.max(hh));
+        assert!(d > 0.002, "{what}: the display did not follow the audio ({d})");
+        eprintln!("{what}: the display follows the audio ({:.1}% of the editor changed), audio as the engine's", d * 100.0);
+        ed.close();
+        pump(ed.as_mut(), 50);
+        assert!(x.editor_windows(e.name).is_empty(), "{what}: the window outlived close");
+        first
+    }
+
     fn every_editor(x: &X) {
         // `EDITOR_TEST_ONLY=fs_sift,…` narrows the run (for debugging one editor).
         let only = std::env::var("EDITOR_TEST_ONLY").unwrap_or_default();
         for &id in editor::EDITORS.iter().filter(|id| only.is_empty() || only.split(',').any(|o| o == **id)) {
             let e = export(id);
-            let at = find_dial(x, e);
-            let v = editor_in_host(x, Host::Vst3, e, at);
-            let c = editor_in_host(x, Host::Clap, e, at);
+            let (v, c) = if METERS.contains(&id) {
+                (meter_in_host(x, Host::Vst3, e), meter_in_host(x, Host::Clap, e))
+            } else {
+                let at = find_dial(x, e);
+                (editor_in_host(x, Host::Vst3, e, at), editor_in_host(x, Host::Clap, e, at))
+            };
             let (w, h) = (v.0 as i32, v.1 as i32);
             let d = differ(&v, &c, w / 2, h / 2, w.max(h));
+            if d >= 0.01 {
+                // Both pictures, for a look (PPM files in the temp folder).
+                for (name, p) in [("vst3", &v), ("clap", &c)] {
+                    let mut out = format!("P6 {} {} 255\n", p.0, p.1).into_bytes();
+                    out.extend(p.2.chunks_exact(4).flat_map(|px| [px[2], px[1], px[0]]));
+                    let path = std::env::temp_dir().join(format!("editor-{id}-{name}.ppm"));
+                    let _ = std::fs::write(&path, out);
+                    eprintln!("{id}: wrote {}", path.display());
+                }
+            }
             assert!(d < 0.01, "{id}: the VST3 and CLAP editors draw differently ({d})");
         }
     }
@@ -413,7 +531,7 @@ mod linux {
             // Still a working plug-in.
             let input = signal(BLOCK * 8);
             let got = run_host(p.as_mut(), &input, None, &[], &[]);
-            let mut want = reference(e, 2, &[]);
+            let mut want = with_state(e, &[]);
             assert!(got == run_reference(want.as_mut(), false, &input, None, &[], &[]), "{}: audio after 20 editor cycles", h.name());
         }
     }
@@ -473,7 +591,7 @@ mod linux {
         for fy in [0.35f32, 0.45, 0.55, 0.65, 0.75] {
             for fx in [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] {
                 let at = ((w as f32 * fx) as i32, (h as f32 * fy) as i32);
-                drag(x, ed, win, at);
+                drag(x, ed, win, at, horizontal(e));
                 if one_gesture(&ed.take_gestures()).is_some() {
                     return at;
                 }
@@ -500,7 +618,7 @@ mod linux {
         if std::env::var_os("DISPLAY").is_none() {
             xvfb = start_xvfb();
             if xvfb.is_none() {
-                println!("editors: no DISPLAY and no Xvfb on PATH: nothing to test here (install xvfb)");
+                println!("editors: no DISPLAY and Xvfb is not installed: nothing to test here (install xvfb)");
                 return;
             }
         }
@@ -523,6 +641,12 @@ mod linux {
             }
         }
         if let Some(mut c) = xvfb {
+            // SIGTERM, so the server removes its lock and socket.
+            let _ = Command::new("kill").arg(c.id().to_string()).status();
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(5) && matches!(c.try_wait(), Ok(None)) {
+                pause(20);
+            }
             let _ = c.kill();
             let _ = c.wait();
         }
