@@ -256,10 +256,10 @@ pub const MAX_MIDI_OUT: usize = 1024;
 /// (`soundcraft_dsp::prepare_state`: CleanQ's ceiling, CopyQ's target and source) and handed over
 /// between blocks (`Plugin::set_prepared_state`, which copies and never allocates).
 #[derive(Default)]
-struct Prepared {
+pub(crate) struct Prepared {
     data: Vec<f64>,
     /// Not yet handed to the engine.
-    fresh: bool,
+    pub(crate) fresh: bool,
 }
 
 /// One instance's parameters, shared between the host's threads.
@@ -299,7 +299,7 @@ pub struct Shared {
     /// a new engine is given at activation. Main thread.
     engine_state: Mutex<Vec<u8>>,
     /// The engine state made ready for the running engine (see [`Prepared`]).
-    prepared: Mutex<Prepared>,
+    pub(crate) prepared: Mutex<Prepared>,
     /// One-off actions asked for (`Plugin::action`), bit `n` for `soundcraft_dsp::plugin_actions`
     /// entry `n`, run before the next block.
     actions: AtomicU32,
@@ -693,13 +693,13 @@ impl Shared {
     }
 
     /// Loads `path` (or, with `None`, goes back to the built-in) as the engine's asset `key`
-    /// (Amp: `ir0`..`ir6`): read and made ready here, at the engine's sample rate, handed to
+    /// (Amp: `ir0`..`ir6`; LevelUp's reference tracks: `ref0`..`ref3`): read and made ready here, at the engine's sample rate, handed to
     /// the audio thread for its next block, and its path kept in the state. Main thread. A file
     /// that cannot be read or decoded changes nothing.
     pub fn set_user_asset(&self, key: &str, path: Option<&str>) -> Result<(), String> {
         let rate = f64::from(self.sample_rate());
         let asset = match path {
-            Some(p) => Some(crate::irs::user_impulse(p, rate)?),
+            Some(p) => Some(crate::irs::user_asset(key, p, rate)?),
             None if self.export.id == "fs_amp" => crate::irs::amp_assets(rate).into_iter().find(|(k, _)| *k == key).map(|(_, a)| a),
             None => None,
         };
@@ -1007,7 +1007,7 @@ impl Engine {
                 }
             }
             for (key, path) in self.shared.ui_memory().assets {
-                if let Ok(a) = crate::irs::user_impulse(&path, f64::from(sr as f32)) {
+                if let Ok(a) = crate::irs::user_asset(&key, &path, f64::from(sr as f32)) {
                     dsp.set_asset(&key, Some(Arc::clone(&a)));
                     u.current.insert(key, a);
                 }

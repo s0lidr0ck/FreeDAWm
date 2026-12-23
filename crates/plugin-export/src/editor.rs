@@ -63,6 +63,8 @@ pub const EDITORS: &[&str] = &[
     "tuner",
     "autopitch",
     "fs_shale",
+    "fs_levelup",
+    "fs_copyq",
 ];
 
 /// The module id the editor's snapshot carries (a plug-in has one module).
@@ -161,9 +163,27 @@ fn refresh(ins: &mut Insert, shared: &Shared) {
     if !ui.preset.is_empty() {
         ins.preset = ui.preset;
     }
-    ins.state = ui.state;
+    ins.state = module_state(shared, ui.state);
     ins.memory = ui.memory;
     ins.assets = ui.assets;
+}
+
+/// Whether the engine's own state is the module's stored state (CopyQ's targets, CleanQ's
+/// ceiling: engines that make it ready for the audio thread), as FreeDAWm keeps it in
+/// `Insert::state`; every other editor keeps its UI state there.
+fn engine_owns_state(shared: &Shared) -> bool {
+    soundcraft_dsp::plugins::fs::engine(shared.export.id).is_some_and(|e| e.prepare_state.is_some())
+}
+
+/// What the editor sees as `Insert::state`: the engine's state for [`engine_owns_state`]
+/// engines, else the editor's own stored state.
+fn module_state(shared: &Shared, ui_state: Option<String>) -> Option<String> {
+    if engine_owns_state(shared) {
+        let st = shared.engine_state();
+        (!st.is_empty()).then(|| soundcraft_model::b64::encode(&st))
+    } else {
+        ui_state
+    }
 }
 
 /// Whether rfd has a dialog to show: always on Windows and macOS; on Linux the desktop portal
@@ -227,8 +247,9 @@ impl PlugHost {
         if !ui.preset.is_empty() {
             self.ins.preset = ui.preset;
         }
-        self.ins.state = ui.state;
+        self.ins.state = module_state(&self.shared, ui.state);
         self.ins.memory = ui.memory;
+        self.ins.assets = ui.assets;
         self.link.state_changed();
     }
 
@@ -280,8 +301,47 @@ impl EditorHost for PlugHost {
     }
 
     fn set_state(&mut self, _host: &Host, bytes: &[u8], _gesture: Option<&str>) {
+        if engine_owns_state(&self.shared) {
+            // Made ready here and handed to the audio thread before its next block.
+            self.shared.set_engine_state(bytes.to_vec());
+            self.set_ui(|_| {});
+            return;
+        }
         let state = soundcraft_model::b64::encode(bytes);
         self.set_ui(|m| m.state = Some(state));
+    }
+
+    /// LevelUp's reference tracks: decoded, resampled and measured here, handed to the engine as
+    /// its `ref0`..`ref3` asset, the path kept in the state (as Amp's impulse responses).
+    fn load_reference(&mut self, _host: &Host, slot: usize, path: Option<&str>) -> Result<(), String> {
+        let key = soundcraft_dsp::REFERENCE_KEYS.get(slot).ok_or_else(|| format!("no reference slot {}", slot + 1))?;
+        if usize::from(self.shared.info.references) <= slot {
+            return Err("This plug-in has no reference tracks".into());
+        }
+        self.shared.set_user_asset(key, path)?;
+        self.set_ui(|_| {});
+        Ok(())
+    }
+
+    /// The DAW commands an editor runs that the plug-in can do on its own: CopyQ's targets
+    /// (`mix.module_copyq`, written into its state) and measuring a profile from a file or a
+    /// factory slope (`mix.copyq_measure`). What needs a FreeDAWm session (measuring the edit
+    /// selection, Freeze, adding a CleanQ) is refused with a message.
+    fn command(&mut self, host: &Host, id: &str, params: Value, _merge: Option<&str>) -> Result<Value, String> {
+        match id {
+            "mix.module_copyq" if self.shared.export.id == "fs_copyq" => {
+                let (st, out) = copyq::set_match(&self.shared.engine_state(), &params)?;
+                self.set_state(host, &st, None);
+                Ok(out)
+            }
+            "mix.copyq_measure" => copyq::measure(&params),
+            "mix.module_add" => Err("Adding a module works inside FreeDAWm".into()),
+            _ => Err("This works inside FreeDAWm".into()),
+        }
+    }
+
+    fn can_pick_open(&self) -> bool {
+        file_dialog_available()
     }
 
     fn set_ui_state(&mut self, _host: &Host, entries: &[(&str, Value)]) {
@@ -674,6 +734,106 @@ impl Slot {
     }
 }
 
+/// CopyQ's DAW commands, done inside the plug-in (`crates/engine/src/cmd/copyq.rs` does them
+/// in FreeDAWm): the same parameters and answers.
+mod copyq {
+    use serde_json::{Value, json};
+    use soundcraft_dsp::plugins::fs::copyq::measure::{MAX_MEASURE_FRAMES, measure_audio};
+    use soundcraft_dsp::plugins::fs::copyq::profile::{ALL, CopyQState, LOUD, MAX_TARGETS, Profile, QUIET, clean_name, factory_profiles};
+
+    /// The largest file measured.
+    const MAX_FILE_BYTES: u64 = 1 << 30;
+
+    fn profile(v: &Value, what: &str) -> Result<Profile, String> {
+        let p = Profile::from_value(v).ok_or_else(|| format!("{what} is not a CopyQ profile"))?;
+        if !p.is_measured() {
+            return Err(format!("{what} was measured from no sound"));
+        }
+        Ok(p)
+    }
+
+    /// `mix.module_copyq`: the new state (from `state`, CopyQ's current one) and the answer.
+    /// Only `targets`: a frozen `source` comes from the session's measuring (Freeze).
+    pub fn set_match(state: &[u8], p: &Value) -> Result<(Vec<u8>, Value), String> {
+        if p.get("source").is_some() {
+            return Err("Freeze works inside FreeDAWm".into());
+        }
+        let targets = match p.get("targets") {
+            None => return Err("No targets given".into()),
+            Some(Value::Null) => Vec::new(),
+            Some(Value::Array(list)) => {
+                if list.len() > MAX_TARGETS {
+                    return Err(format!("at most {MAX_TARGETS} targets"));
+                }
+                let mut out = Vec::with_capacity(list.len());
+                for (i, item) in list.iter().enumerate() {
+                    let what = format!("target {}", i + 1);
+                    let prof = profile(item.get("profile").ok_or_else(|| format!("{what} has no profile"))?, &what)?;
+                    let weight = match item.get("weight") {
+                        None | Some(Value::Null) => 1.0,
+                        Some(w) => w
+                            .as_f64()
+                            .filter(|w| w.is_finite())
+                            .map(|w| w.clamp(0.0, 1.0) as f32)
+                            .ok_or_else(|| format!("{what}'s weight must be a number"))?,
+                    };
+                    out.push((weight, prof));
+                }
+                out
+            }
+            Some(_) => return Err("targets must be a list".into()),
+        };
+        let mut st = CopyQState::read(state).unwrap_or_default();
+        st.targets = targets;
+        let answer = json!({
+            "targets": st.targets.iter().map(|(w, p)| json!({"name": p.name, "weight": w})).collect::<Vec<_>>(),
+            "source": st.source.as_ref().map(|p| p.name.clone()),
+        });
+        Ok((st.write(), answer))
+    }
+
+    /// `mix.copyq_measure` from `{path}` or `{factory}` (a selection needs the session).
+    pub fn measure(p: &Value) -> Result<Value, String> {
+        let gate = p.get("gate").and_then(Value::as_f64).map_or(24.0, |g| g as f32).clamp(6.0, 60.0);
+        let factory: Vec<String> = factory_profiles().into_iter().map(|f| f.name).collect();
+        let given = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
+        let mut profile = if let Some(want) = p.get("factory").and_then(Value::as_str) {
+            factory_profiles().into_iter().find(|f| f.name.eq_ignore_ascii_case(want.trim())).ok_or_else(|| format!("no factory profile `{want}`"))?
+        } else if let Some(path) = p.get("path").and_then(Value::as_str) {
+            let file = std::path::Path::new(path);
+            let shown = file.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+            let len = std::fs::metadata(file).map_err(|e| format!("{shown}: {e}"))?.len();
+            if len > MAX_FILE_BYTES {
+                return Err(format!("{shown}: too large to measure"));
+            }
+            let bytes = std::fs::read(file).map_err(|e| format!("{shown}: {e}"))?;
+            let ext = file.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase);
+            let (_, buf) = soundcraft_audio_io::decode(&bytes, ext.as_deref()).map_err(|e| format!("{shown}: {e}"))?;
+            let stem = file.file_stem().and_then(|n| n.to_str()).unwrap_or("Profile");
+            let channels: Vec<&[f32]> = buf.channels.iter().map(Vec::as_slice).collect();
+            let prof = measure_audio(&channels, f64::from(buf.sample_rate), 0, MAX_MEASURE_FRAMES, gate, given.unwrap_or(stem));
+            if !prof.is_measured() {
+                return Err(format!("`{shown}` is silent or too short to measure"));
+            }
+            prof
+        } else {
+            return Err("Measuring the edit selection works inside FreeDAWm: measure a file".into());
+        };
+        if let Some(n) = given {
+            profile.name = clean_name(n);
+        }
+        Ok(json!({
+            "profile": profile.to_value(),
+            "name": profile.name,
+            "seconds": profile.seconds.get(ALL).copied().unwrap_or(0.0),
+            "stereo": profile.stereo,
+            "loud": profile.has_level(LOUD),
+            "quiet": profile.has_level(QUIET),
+            "factory": factory,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,6 +900,60 @@ mod tests {
                 None => assert!(seen.0.lock().unwrap().is_empty(), "{id}"),
             }
         }
+    }
+
+    /// CopyQ's targets are set in the plug-in: measured from a factory slope, written into the
+    /// engine's state (made ready for the audio thread) and seen by the editor as its module
+    /// state; what needs the session is refused.
+    #[test]
+    fn copyq_matches_inside_the_plug_in() {
+        use soundcraft_dsp::plugins::fs::copyq::profile::{CopyQState, factory_profiles};
+        let shared = Shared::new(crate::export("fs_copyq").unwrap()).unwrap();
+        struct Quiet;
+        impl Link for Quiet {
+            fn begin(&self, _: usize) {}
+            fn perform(&self, _: usize, _: f32) {}
+            fn end(&self, _: usize) {}
+        }
+        let mut ph = PlugHost {
+            ins: snapshot(&shared),
+            shared: Arc::clone(&shared),
+            link: Arc::new(Quiet),
+            gestures: ParamGestures::default(),
+            dirty: None,
+            status: None,
+            presets: None,
+        };
+        let ins = ph.ins.clone();
+        let host = Host {
+            track: soundcraft_model::TrackId(0),
+            ins: &ins,
+            info: shared.info,
+            meters: None,
+            sr: 48_000.0,
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0)),
+            session: Arc::new(soundcraft_model::Session::default()),
+        };
+        assert!(ph.can_pick_open() || cfg!(target_os = "linux"));
+        let name = factory_profiles()[0].name.clone();
+        let m = ph.command(&host, "mix.copyq_measure", serde_json::json!({"factory": name}), None).unwrap();
+        let r = ph.command(&host, "mix.module_copyq", serde_json::json!({"targets": [{"profile": m["profile"], "weight": 0.5}]}), None).unwrap();
+        assert_eq!(r["targets"][0]["name"], serde_json::json!(name));
+        let st = CopyQState::read(&shared.engine_state()).unwrap();
+        assert_eq!(st.targets.len(), 1);
+        assert_eq!(st.targets[0].0, 0.5);
+        assert_eq!(ph.ins.state_bytes(), Some(shared.engine_state()), "the editor sees it as the module's state");
+        assert!(shared.prepared.lock().unwrap().fresh, "made ready for the audio thread");
+        // Saved with the plug-in.
+        let blob = shared.save_state(&shared.engine_state());
+        let t = Shared::new(crate::export("fs_copyq").unwrap()).unwrap();
+        assert!(t.load_state(&blob).is_some());
+        assert_eq!(t.engine_state(), shared.engine_state());
+        // The session's parts are refused.
+        assert!(ph.command(&host, "mix.module_copyq", serde_json::json!({"source": m["profile"]}), None).is_err());
+        assert!(ph.command(&host, "mix.copyq_measure", serde_json::json!({}), None).is_err());
+        assert!(ph.command(&host, "mix.module_add", serde_json::json!({"plugin": "fs_cleanq"}), None).is_err());
+        assert!(ph.load_reference(&host, 0, Some("/nonexistent.wav")).is_err(), "CopyQ has no reference slots");
     }
 
     #[test]

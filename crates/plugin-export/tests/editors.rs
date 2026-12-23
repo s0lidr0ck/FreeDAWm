@@ -110,9 +110,20 @@ mod linux {
         std::thread::sleep(Duration::from_millis(ms));
     }
 
+    /// Whether display `:n` is in use: its lock names a running process (a lock left by a server
+    /// that died is stale, and Xvfb takes the display over).
+    fn display_in_use(n: u32) -> bool {
+        std::fs::read_to_string(format!("/tmp/.X{n}-lock"))
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+            .is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+    }
+
+    /// An Xvfb server on a free display (`DISPLAY` set to it); `None` when Xvfb is not
+    /// installed. One that is installed but does not start fails the run.
     fn start_xvfb() -> Option<Child> {
-        for n in 70..100 {
-            if std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() || std::path::Path::new(&format!("/tmp/.X{n}-lock")).exists() {
+        for n in 70..200 {
+            if display_in_use(n) {
                 continue;
             }
             let child = Command::new("Xvfb")
@@ -123,7 +134,9 @@ mod linux {
                 .ok()?;
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(10) {
-                if std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() {
+                // Ready: the lock is this server's and its socket is there.
+                let ours = std::fs::read_to_string(format!("/tmp/.X{n}-lock")).ok().and_then(|p| p.trim().parse::<u32>().ok()) == Some(child.id());
+                if ours && std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() {
                     // SAFETY: single-threaded here (harness = false, before any window or thread).
                     unsafe { std::env::set_var("DISPLAY", format!(":{n}")) };
                     pause(200);
@@ -131,9 +144,9 @@ mod linux {
                 }
                 pause(50);
             }
-            return None;
+            panic!("editors: Xvfb did not start on :{n}");
         }
-        None
+        panic!("editors: no free X display for Xvfb");
     }
 
     fn installed() -> &'static (PathBuf, PathBuf) {
@@ -158,8 +171,26 @@ mod linux {
             Host::Clap => soundcraft_clap_host::create(&clap_id(e)),
         }
         .unwrap_or_else(|| panic!("{} does not instantiate", e.id));
+        if let Some(state) = engine_state(e) {
+            let shared = soundcraft_plugin_export::export(e.id).and_then(soundcraft_plugin_export::core::Shared::new).expect("shared");
+            shared.set_engine_state(state);
+            assert!(p.load_state(&shared.save_state(&shared.engine_state())), "{}: state refused", e.id);
+        }
         p.prepare(RATE, BLOCK, 2);
         p
+    }
+
+    /// The engine's own state a plug-in starts from here: CopyQ matches a bright target (with
+    /// none it passes its input through, whatever its controls say).
+    fn engine_state(e: &Export) -> Option<Vec<u8>> {
+        use soundcraft_dsp::plugins::fs::copyq::profile::{CopyQState, Profile};
+        (e.id == "fs_copyq")
+            .then(|| CopyQState { targets: vec![(1.0, Profile::tilt("Bright", 6.0))], source: Some(Profile::tilt("Flat", 0.0)) }.write())
+    }
+
+    /// The engine as the plug-in runs it, from the same state as [`host_plugin`].
+    fn with_state(e: &Export, params: &[(&'static str, f32)]) -> Box<dyn Plugin> {
+        reference_with_state(e, 2, params, &engine_state(e).unwrap_or_default())
     }
 
     /// Services the editor (the host's per-frame `idle`) for `ms`.
@@ -185,17 +216,24 @@ mod linux {
         loop {
             pump(ed, 50);
             if let Some(mut p) = ed.capture().filter(|p| colours(p) >= 24) {
-                // Settled: the same picture twice running, several frames apart (fonts, first
-                // layout, and a busy machine that draws late). An editor that never holds still
-                // (a running animation) gives its picture after a while.
+                // Settled: the picture unchanged for 1.5 s (fonts, first layout, displays an
+                // editor works out on a worker thread, such as Sat's harmonics, and a busy
+                // machine that draws late). An editor that never holds still (a running
+                // animation) gives its picture after a while.
                 let since = Instant::now();
+                let mut still = Instant::now();
                 loop {
                     pump(ed, 150);
                     let Some(q) = ed.capture() else { return p };
-                    if q == p || since.elapsed() > Duration::from_secs(10) {
-                        return q;
+                    if q != p {
+                        still = Instant::now();
+                        p = q;
+                    } else if still.elapsed() >= Duration::from_millis(1500) {
+                        return p;
                     }
-                    p = q;
+                    if since.elapsed() > Duration::from_secs(20) {
+                        return p;
+                    }
                 }
             }
             assert!(t.elapsed() < Duration::from_secs(30), "{what}: the editor never drew");
@@ -312,8 +350,8 @@ mod linux {
                 if let Some((host_id, v)) = one_gesture(&g) {
                     let param = dsp_param(e, &host_id);
                     let input = signal(FRAMES / 8);
-                    let mut a = reference(e, 2, &[(param, v)]);
-                    let mut b = reference(e, 2, &[]);
+                    let mut a = with_state(e, &[(param, v)]);
+                    let mut b = with_state(e, &[]);
                     if run_reference(a.as_mut(), false, &input, None, &[], &[]) != run_reference(b.as_mut(), false, &input, None, &[], &[]) {
                         return at;
                     }
@@ -362,9 +400,9 @@ mod linux {
         // The engine: the same silent block, then the dial's value from the next block on.
         let padded: Vec<Vec<f32>> = input.iter().map(|c| [vec![0.0f32; BLOCK], c.clone()].concat()).collect();
         let tail = |o: Vec<Vec<f32>>| -> Vec<Vec<f32>> { o.into_iter().map(|c| c[BLOCK..].to_vec()).collect() };
-        let mut want = reference(e, 2, &[]);
+        let mut want = with_state(e, &[]);
         let want = tail(run_reference(want.as_mut(), false, &padded, None, &[Change { at: BLOCK, param, value: last }], &[]));
-        let mut plain = reference(e, 2, &[]);
+        let mut plain = with_state(e, &[]);
         let plain = tail(run_reference(plain.as_mut(), false, &padded, None, &[], &[]));
         assert!(got != plain, "{what}: the drag on {param} changed nothing audible");
         assert!(got == want, "{what}: the audio is not bit-identical to the engine with {param} = {last}");
@@ -424,7 +462,7 @@ mod linux {
         assert_eq!((first.0, first.1), expected_size(e), "{what}: the window is the editor's size");
         let input = signal(FRAMES / 2);
         let got = run_host(p.as_mut(), &input, None, &[], &[]);
-        let mut want = reference(e, 2, &[]);
+        let mut want = with_state(e, &[]);
         assert!(got == run_reference(want.as_mut(), false, &input, None, &[], &[]), "{what}: the audio is not the engine's");
         pump(ed.as_mut(), 300);
         let live = drawn(ed.as_mut(), &what);
@@ -451,6 +489,16 @@ mod linux {
             };
             let (w, h) = (v.0 as i32, v.1 as i32);
             let d = differ(&v, &c, w / 2, h / 2, w.max(h));
+            if d >= 0.01 {
+                // Both pictures, for a look (PPM files in the temp folder).
+                for (name, p) in [("vst3", &v), ("clap", &c)] {
+                    let mut out = format!("P6 {} {} 255\n", p.0, p.1).into_bytes();
+                    out.extend(p.2.chunks_exact(4).flat_map(|px| [px[2], px[1], px[0]]));
+                    let path = std::env::temp_dir().join(format!("editor-{id}-{name}.ppm"));
+                    let _ = std::fs::write(&path, out);
+                    eprintln!("{id}: wrote {}", path.display());
+                }
+            }
             assert!(d < 0.01, "{id}: the VST3 and CLAP editors draw differently ({d})");
         }
     }
@@ -471,7 +519,7 @@ mod linux {
             // Still a working plug-in.
             let input = signal(BLOCK * 8);
             let got = run_host(p.as_mut(), &input, None, &[], &[]);
-            let mut want = reference(e, 2, &[]);
+            let mut want = with_state(e, &[]);
             assert!(got == run_reference(want.as_mut(), false, &input, None, &[], &[]), "{}: audio after 20 editor cycles", h.name());
         }
     }
@@ -558,7 +606,7 @@ mod linux {
         if std::env::var_os("DISPLAY").is_none() {
             xvfb = start_xvfb();
             if xvfb.is_none() {
-                println!("editors: no DISPLAY and no Xvfb on PATH: nothing to test here (install xvfb)");
+                println!("editors: no DISPLAY and Xvfb is not installed: nothing to test here (install xvfb)");
                 return;
             }
         }
@@ -581,6 +629,12 @@ mod linux {
             }
         }
         if let Some(mut c) = xvfb {
+            // SIGTERM, so the server removes its lock and socket.
+            let _ = Command::new("kill").arg(c.id().to_string()).status();
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(5) && matches!(c.try_wait(), Ok(None)) {
+                pause(20);
+            }
             let _ = c.kill();
             let _ = c.wait();
         }

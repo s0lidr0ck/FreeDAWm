@@ -21,7 +21,7 @@ The fifth group is the instruments: **Burley** (`subtractive_synth`), **Steeple*
 The plug-in side of both formats is written here by hand: no plug-in framework, no SDK files.
 The VST3 interfaces are declared in `src/vst3.rs` from the SDK's documented ABI; CLAP uses the
 `clap-sys` bindings FreeDAWm's CLAP host already uses. The 17 FireStation effects,
-Rez, Lull, Sprawl, Keel, Heft, Plumb (`autopitch`), Shale and the four meters (Spectrum,
+Rez, Lull, Sprawl, Keel, Heft, Plumb (`autopitch`), Shale, LevelUp, CopyQ and the four meters (Spectrum,
 Loudness Meter, Phase Meter, Tuner) open **FreeDAWm's own editors** inside the DAW (see [Editors](#editors)); the others show the host's generic
 parameter controls until their editor is wired (one line each, `EDITORS` in `src/editor.rs`).
 
@@ -190,8 +190,8 @@ with `unsafe`, each block with its `// SAFETY:` note; every exported function ru
   | every export with an editor display (Manners, Sift, Transient, Vint, Rez, CleanQ, CopyQ, LevelUp, Shale, Plumb, the four meters) | its `Plugin::analysis` / `readouts`, shown by its editor | shown in the plug-in's editor, published from the audio thread through the shared store (CleanQ, CopyQ and LevelUp have no editor in the plug-in yet); the sound is the same |
   | Spectrum, Loudness Meter, Phase Meter, Tuner | (meters: their value is the readout) | pass the audio through untouched (Tuner: or mutes it, its Mute switch); show nothing yet; Loudness's and Phase Meter's Reset are actions for the editor |
   | Plumb (`autopitch`) | the song's Key ruler (`follows_song_key`, `set_song_keys`) | its own **Key** (13 choices) and **Scale** parameters; Key = "Follow the song" (the default) has no song to follow and corrects to C in the chosen Scale. Choose a key on the plug-in |
-  | CopyQ | link groups (`set_link`: one track's measurement matched on others) | unlinked: works as a single module on its own measurement and its saved targets (its own state, saved in the blob) |
-  | LevelUp | the IN/OUT pair through a link group; reference tracks (`set_asset` `ref0`..`ref3`, decoded by the app from session audio) | unlinked: an instance with Role IN or OUT behaves as Off (no pair); no reference can be loaded, so the reference slots and Ref Slot do nothing (a file chosen in the editor could feed them later) |
+  | CopyQ | link groups (`set_link`: one track's measurement matched on others) | unlinked: works as a single module on its own measurement and its saved targets (its own state, saved in the blob). Its editor sets the targets (`mix.module_copyq`, done in the plug-in: written into its state) and measures profiles from a file or a factory slope (`mix.copyq_measure`); measuring the edit selection, Freeze and Send to CleanQ need a session and say so |
+  | LevelUp | the IN/OUT pair through a link group; reference tracks (`set_asset` `ref0`..`ref3`, decoded by the app from session audio) | unlinked: an instance with Role IN or OUT behaves as Off (no pair); reference tracks load from a file in its editor (decoded, resampled and measured on the editor's thread as the app's `mix.module_reference` does, handed over as `ref0`..`ref3`, the paths kept in the `FDAS` state section) |
   | Shale | link groups (bleed handling across a kit) | unlinked: each instance gates on its own (sidechain and MIDI out work) |
   | CleanQ | its ceiling, edited in its editor (session state) | works from the ceiling in the plug-in's state (saved in the blob); the editor will set it |
   | Amp | impulse responses chosen in the app | two of the app's IRs compiled in (see below); the editor's Load IR… loads a file per amp |
@@ -222,8 +222,8 @@ table). They come from `soundcraft-editors` (the editors split out of the app's 
 without the app's engine, playback, networking or ML); everything that touches it is
 `src/editor.rs`.
 
-- **Which plug-ins**: `EDITORS` in `src/editor.rs` (28 plug-ins: the 17 FireStation effects, Rez, Lull, Sprawl, Keel, Heft, Spectrum, Loudness
-  Meter, Phase Meter, Tuner, Plumb, Shale). Adding one
+- **Which plug-ins**: `EDITORS` in `src/editor.rs` (30 plug-ins: the 17 FireStation effects, Rez, Lull, Sprawl, Keel, Heft, Spectrum, Loudness
+  Meter, Phase Meter, Tuner, Plumb, Shale, LevelUp, CopyQ; CleanQ next). Adding one
   whose editor is on `EditorHost` is one line there; the others return no view (VST3
   `createView` gives null, CLAP has no `gui` extension) and hosts show generic controls.
 - **VST3**: `IEditController::createView("editor")` returns an `IPlugView` (with
@@ -257,6 +257,10 @@ without the app's engine, playback, networking or ML); everything that touches i
   `~/Library/Application Support/FreeDAWm`, `%APPDATA%\FreeDAWm`), the same files, so presets
   are shared with the app. The current preset name, the editor's state and memory slots are kept
   in the plug-in state (an `FDUI` trailer after the engine state; older states load).
+- **Module state.** For engines whose own state is the module's (CopyQ, CleanQ), the editor's
+  `Insert::state` is that state and `set_state` hands it to the engine
+  (`Shared::set_engine_state`, made ready off the audio thread); other editors keep their UI
+  state there (the `FDUI` trailer).
 - **Files.** The editors' open dialogs are `rfd`'s, as in the app (modal on the editor's
   thread; on Linux the desktop portal through a `dlopen`ed libdbus, else zenity; with neither
   the status line says so). Amp's Load IR… decodes the file there (`irs::user_impulse`, any
